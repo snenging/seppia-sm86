@@ -10,10 +10,19 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace seppia::nn {
 namespace {
+
+bool prefill_int8_enabled() {
+    static const bool enabled = []() {
+        const char* e = std::getenv("QWEN38_NO_INT8_PREFILL");
+        return !(e != nullptr && e[0] == '1');
+    }();
+    return enabled;
+}
 
 void copy_unpad_bf16(__nv_bfloat16* dst, const __nv_bfloat16* src, int rows, int cols, int src_ld,
                      Stream stream) {
@@ -49,9 +58,15 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         step >= 64 && out_cols >= 64 && in_cols >= 256 && (in_cols % 16) == 0;
     const int fp8_n_pad = use_native_fp8 ? math::align_up(out_cols, 16) : out_cols;
     const bool pad_fp8_n = use_native_fp8 && (fp8_n_pad != out_cols);
-    const bool use_small_gemm = !use_gemv && kernels::dense::supports_small_gemm_q8(lin.w, step);
+    const bool want_int8 =
+        prefill_int8_enabled() && !use_gemv && !use_native_fp8 && step >= 192 && step <= 4096 &&
+        lin.w.layout == weights::DenseLayout::s8tc_16x32 && lin.w.row_map == nullptr &&
+        (out_cols % 16) == 0 && (in_cols % 32) == 0 && lin.w.rows == out_cols;
+    const bool use_small_gemm =
+        !use_gemv && !want_int8 && kernels::dense::supports_small_gemm_q8(lin.w, step);
+    const bool use_int8_gemm = want_int8;
     const bool need_dequant =
-        !use_gemv && !use_native_fp8 && !use_small_gemm &&
+        !use_gemv && !use_native_fp8 && !use_small_gemm && !use_int8_gemm &&
         (lin.w.format != weights::DenseFormat::bf16 || lin.w.row_map != nullptr);
     const bool pad_bf16_n =
         !use_gemv && !use_native_fp8 && (out_cols % 8) != 0 && step >= 16 && out_cols <= 1024 &&
@@ -165,6 +180,76 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             } else {
                 kernels::norm::add_f32_to_bf16(slice_dst.data, y_f32.data, y_f32.numel(), c.stream);
             }
+            continue;
+        }
+
+        if (use_int8_gemm && n == step) {
+            // Large prefill chunks: W8A8 per-row int8 tensor-core GEMM (cuBLASLt), weights are
+            // decoded straight from s8tc tiles into int8 (no bf16 materialization).
+            const int m_pad = math::align_up(n, 16);
+            bool int8_ok = true;
+            {
+                auto sc = c.scope();
+                auto w_i8 = c.alloc<int8_t>(out_cols, in_cols);
+                auto w_scales = c.alloc<float>(out_cols, 1);
+                auto x_i8 = c.alloc<int8_t>(m_pad, in_cols);
+                auto x_scales = c.alloc<float>(m_pad, 1);
+                constexpr std::size_t k_max_i32_bytes = std::size_t{48} << 20;
+                const std::size_t row_i32_bytes =
+                    static_cast<std::size_t>(out_cols) * sizeof(int32_t);
+                int m_tile = m_pad;
+                if (row_i32_bytes > 0) {
+                    const int fit = static_cast<int>(k_max_i32_bytes / row_i32_bytes);
+                    m_tile = std::clamp(fit & ~15, 16, m_pad);
+                }
+                auto y_i32 = c.alloc<int32_t>(m_tile, out_cols);
+                Tensor<__nv_bfloat16> dst =
+                    (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;
+                if (!c.is_measuring()) {
+                    kernels::dense::detail::s8tc_dequant_int8_rows(lin.w, w_i8.data, w_scales.data,
+                                                           c.stream);
+                    kernels::dense::quantize_act_int8(in.data, 1, n, m_pad, in_cols, x_i8.data,
+                                                      x_scales.data, c.stream);
+                    for (int r0 = 0; r0 < n; r0 += m_tile) {
+                        const int r_rows = std::min(m_tile, n - r0);
+                        const int r_pad = math::align_up(r_rows, 16);
+                        const bool ok = kernels::blas::int8_gemm(
+                            x_i8.data + static_cast<std::size_t>(r0) * in_cols, in_cols,
+                            w_i8.data, in_cols, y_i32.data, out_cols, r_pad, out_cols, in_cols,
+                            blas_ws.data, blas_ws.bytes, c.stream, paths.prefill_gemm, facts.sms);
+                        if (!ok) {
+                            int8_ok = false;
+                            break;
+                        }
+                        kernels::dense::scale_i32_to_bf16(
+                            y_i32.data, out_cols,
+                            dst.data + static_cast<std::size_t>(r0) * out_cols, out_cols,
+                            x_scales.data + r0, w_scales.data, r_rows, out_cols, c.stream);
+                    }
+                }
+                if (int8_ok && !c.is_measuring() && lin.has_bias()) {
+                    kernels::norm::add_bias(dst.data, lin.bias, n, out_cols, c.stream);
+                }
+            }
+            if (int8_ok) {
+                if (out_kind == detail::OutKind::add_h) add_inplace(c, slice_dst, y_tmp);
+                continue;
+            }
+            perf::state().note("int8_gemm_fallback", "nn::Linear int8_gemm unsupported; using bf16");
+            // Rare fallback: dequantize to bf16 and use cuBLAS BF16 GEMM.
+            auto fb = c.scope();
+            auto w_tmp = c.alloc<__nv_bfloat16>(out_cols, in_cols);
+            if (c.is_measuring()) continue;
+            kernels::dense::dequant_rows(lin.w, w_tmp.data, c.stream);
+            Tensor<__nv_bfloat16> gemm_dst =
+                (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;
+            kernels::blas::bf16_gemm(in.data, in_cols, w_tmp.data, in_cols, gemm_dst.data,
+                                     out_cols, false, n, out_cols, in_cols, blas_ws.data,
+                                     blas_ws.bytes, c.stream, paths.prefill_gemm, facts.sms);
+            if (lin.has_bias()) {
+                kernels::norm::add_bias(gemm_dst.data, lin.bias, n, out_cols, c.stream);
+            }
+            if (out_kind == detail::OutKind::add_h) add_inplace(c, slice_dst, y_tmp);
             continue;
         }
 

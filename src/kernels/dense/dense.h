@@ -214,6 +214,12 @@ constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int 
 void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int cols,
                     void* dst_tiles, Stream stream);
 
+namespace detail {
+// s8tc tiles -> row-major int8 with per-row float scales (W8A8 prefill).
+void s8tc_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
+                            Stream stream);
+}  // namespace detail
+
 bool exl3_supports_gemv(const weights::Dense& w, int rows) noexcept;
 
 constexpr int exl3_gemv_topk_blocks(const weights::Dense& w, int valid_rows) noexcept {

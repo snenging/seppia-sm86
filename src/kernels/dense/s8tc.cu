@@ -899,6 +899,87 @@ __device__ __forceinline__ void write_fp8_range(const uint8_t* __restrict__ tp,
     }
 }
 
+
+
+__device__ __forceinline__ uint32_t f32x4_to_i8x4_bits(const float (&f)[4], float inv) {
+    uint32_t out = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float v = f[j] * inv;
+        v = fminf(fmaxf(v, -127.0f), 127.0f);
+        const uint32_t q = static_cast<uint32_t>(__float2int_rn(v)) & 0xFFu;
+        out |= q << (j * 8);
+    }
+    return out;
+}
+
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ void write_int8_range(const uint8_t* __restrict__ tp,
+                                                 int8_t* __restrict__ dst_i8, int rows, int cols,
+                                                 int blk_begin, int blk_end, int wid, int lane,
+                                                 int gid, int gth, int r0, int r1, float inv0,
+                                                 float inv1) {
+    constexpr std::size_t k_tb = detail::s8tc_tile_bytes_ct<Fmt>();
+    for (int blk = blk_begin + wid; blk < blk_end; blk += 4) {
+        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+        float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
+        detail::unpack_s8tc_tile<Fmt, l2::Evict::none>(tp + static_cast<std::size_t>(blk) * k_tb,
+                                                       lane, gid, 0ULL, a0, a1, a2, a3, dw0, dm0,
+                                                       dw1, dm1);
+        const int k0 = blk * 32 + gth * 4;
+        float f[4];
+        if (r0 < rows) {
+            decode_s8tc_4<Fmt>(a0, dw0, dm0, false, f);
+            *reinterpret_cast<uint32_t*>(dst_i8 + static_cast<std::size_t>(r0) * cols + k0) =
+                f32x4_to_i8x4_bits(f, inv0);
+            decode_s8tc_4<Fmt>(a2, dw0, dm0, true, f);
+            *reinterpret_cast<uint32_t*>(dst_i8 + static_cast<std::size_t>(r0) * cols + k0 + 16) =
+                f32x4_to_i8x4_bits(f, inv0);
+        }
+        if (r1 < rows) {
+            decode_s8tc_4<Fmt>(a1, dw1, dm1, false, f);
+            *reinterpret_cast<uint32_t*>(dst_i8 + static_cast<std::size_t>(r1) * cols + k0) =
+                f32x4_to_i8x4_bits(f, inv1);
+            decode_s8tc_4<Fmt>(a3, dw1, dm1, true, f);
+            *reinterpret_cast<uint32_t*>(dst_i8 + static_cast<std::size_t>(r1) * cols + k0 + 16) =
+                f32x4_to_i8x4_bits(f, inv1);
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt>
+__global__ void __launch_bounds__(128)
+dequant_s8tc_int8_kernel(const uint8_t* __restrict__ w_tiles, int8_t* __restrict__ dst_i8,
+                         float* __restrict__ out_scales, int rows, int cols) {
+    const int tile_idx = static_cast<int>(blockIdx.x);
+    const int n_tiles = (rows + 15) >> 4;
+    if (tile_idx >= n_tiles) return;
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int gid = lane >> 2;
+    const int gth = lane & 3;
+    const int r0 = tile_idx * 16 + gid;
+    const int r1 = r0 + 8;
+    const int n_blks = cols >> 5;
+    constexpr std::size_t k_tb = detail::s8tc_tile_bytes_ct<Fmt>();
+    const uint8_t* tp =
+        w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
+
+    __shared__ float sm_amax[4][16];
+    float amax0 = 0.0f;
+    float amax1 = 0.0f;
+    reduce_fp8_amax_range<Fmt>(tp, 0, n_blks, wid, lane, gid, gth, sm_amax, amax0, amax1);
+
+    const float inv0 = (amax0 > 0.0f) ? (127.0f / amax0) : 0.0f;
+    const float inv1 = (amax1 > 0.0f) ? (127.0f / amax1) : 0.0f;
+    if (wid == 0 && gth == 0) {
+        if (r0 < rows) out_scales[r0] = amax0 * (1.0f / 127.0f);
+        if (r1 < rows) out_scales[r1] = amax1 * (1.0f / 127.0f);
+    }
+    write_int8_range<Fmt>(tp, dst_i8, rows, cols, 0, n_blks, wid, lane, gid, gth, r0, r1, inv0,
+                          inv1);
+}
+
 template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(128)
 dequant_s8tc_fp8_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restrict__ dst_fp8,
@@ -2461,6 +2542,22 @@ int device_sms() {
 }
 
 }  // namespace
+
+
+void s8tc_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
+                            Stream stream) {
+    SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
+                     s8tc_matrix_bytes(w.format, w.rows, w.cols) > 0,
+                 "dense::s8tc_dequant_int8_rows: invalid descriptor");
+    const int n_tiles = (w.rows + 15) >> 4;
+    dispatch_s8tc_fmt(
+        w.format, "dense::s8tc_dequant_int8_rows: unsupported format", [&](auto fmt_c) {
+            constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+            dequant_s8tc_int8_kernel<k_fmt><<<static_cast<unsigned>(n_tiles), 128, 0, stream>>>(
+                static_cast<const uint8_t*>(w.data), out_i8, out_scales, w.rows, w.cols);
+        });
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void s8tc_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
                            Stream stream) {

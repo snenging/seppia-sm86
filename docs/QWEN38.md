@@ -26,8 +26,10 @@ RTX 3080 20 GB, `Qwen3.8-27B-Ultimate-Heretic-...-MTP-Q4_K_M.gguf` (15.4 GiB wei
 - Startup: ~9 s (weights loaded + repacked to s8tc tiles + state + KV), `qwen38 | gguf`
   detected by `doctor`.
 - Short Chinese prompt: coherent reasoning + answer.
-- Prefill: 21-token prompt 0.069 s TTFT (~303 tok/s); 419-token prompt 0.550 s TTFT
-  (~761 tok/s); first request after startup pays ~0.4 s one-time driver module load.
+- Prefill: 21-token prompt 0.069 s TTFT (~303 tok/s, INT8 small-GEMM path); 219-token prompt
+  0.236 s (~928 tok/s, W8A8 GEMM); 419-token prompt 0.287 s warm (~1,463 tok/s, was 0.550 s);
+  724-token prompt 0.525 s (~1,380 tok/s); first request after startup pays ~0.4 s one-time
+  driver module load.
 - Decode: **34.8 tok/s** steady (greedy, graph replay), up from 24.7 tok/s before the
   optimization pass (+40%); per-token stage split at ~30 ms: MLP 17.4 ms, GDN 7.6 ms,
   attention 2.3 ms, norms 1.4 ms, LM head 1.55 ms.
@@ -50,9 +52,16 @@ seppia.exe serve E:/LM_models/.../Qwen3.8-27B-...-Q4_K_M.gguf --ctx 4096 --no-vi
 - **Decode fast paths in `nn`**: `nn::Linear` writes bf16 directly via `gemv_bf16` (no
   float staging + convert); `nn::Mlp` uses the fused gate+up+SwiGLU GEMV
   (`gemv_swiglu_bf16_prepared`, s8tc branch) for rows 1..8.
-- **Prefill fast paths**: `nn::Linear` routes 9..256-row calls through
-  `small_gemm_bf16` (INT8 tensor-core tiles, no whole-matrix dequantization). Prompts
-  ≤256 tokens run as a single small-GEMM chunk; longer prompts use 512-token chunks.
+- **Prefill fast paths**: `nn::Linear` routes 9..191-row calls through `small_gemm_bf16`
+  (INT8 tensor-core tiles, no whole-matrix dequantization). Rows ≥192 use a W8A8 per-row
+  INT8 GEMM: `s8tc_dequant_int8_rows` (in `s8tc.cu`) decodes s8tc tiles straight into
+  row-major int8 with per-row float scales (no bf16 materialization), activations are
+  quantized with `quantize_act_int8`, and `blas::int8_gemm` (cuBLASLt, with the upstream
+  sm_86 tile pin) runs the GEMM, followed by `scale_i32_to_bf16`. Set
+  `QWEN38_NO_INT8_PREFILL=1` to fall back to the previous bf16 path (for A/B or bit-stable
+  prefill; outputs before and after are both coherent, first reasoning tokens can differ
+  slightly due to per-row int8 rounding). Prompts ≤256 tokens run as one chunk; longer
+  prompts run in 512-token chunks.
 - **CUDA Graph decode** (`engine.cpp`, `forward.cpp`): position is passed as a device
   scalar (`dev_pos_`) to RoPE / KV pack / GQA decode, so the whole decode forward is
   captured once (after one warm step) and replayed with `cudaGraphLaunch`. Token id and
@@ -62,10 +71,11 @@ seppia.exe serve E:/LM_models/.../Qwen3.8-27B-...-Q4_K_M.gguf --ctx 4096 --no-vi
   head) via `src/models/qwen38/prof.{h,cpp}`; profiling disables graph capture.
 
 Note: s8tc repack adds ~9% weight footprint (+1.45 GiB) because tiles pad 16×32 rows;
-this fits 20 GB with 24 GB cards having ample headroom. The 419-token long-prompt path
-currently uses the bf16-GEMM fallback (dequant + cuBLAS) because `small_gemm_bf16` is
-tuned for small m; replacing it with a real weight-reuse INT8 GEMM is the next prefill
-lever.
+this fits 20 GB with 24 GB cards having ample headroom. Prefill for ≥192-row chunks uses
+per-row W8A8 int8 GEMM (cuBLASLt), which is memory+compute balanced and ~3–3.6× faster
+than the earlier bf16 fallback on 3080; further gains would need block-scaled W8A8
+(closer to q4_k block scales) or a longer prefill chunk to amortize per-chunk weight
+conversion.
 
 ## Implementation map
 
@@ -93,8 +103,9 @@ lever.
 4. **Weight formats**: GGUF only; q8_0 raw tensors currently rejected; HF safetensors and
    EXL3 loaders are not implemented for this family.
 5. **Performance**: decode is CUDA-Graphed but still dense GEMV at ~35 tok/s (memory
-   bandwidth bound, ~17.3 GiB read/token); no speculative decoding yet. Prefill for
-   prompts >256 tokens falls back to whole-matrix dequant + bf16 GEMM.
+   bandwidth bound, ~17.3 GiB read/token); no speculative decoding yet. Prefill uses
+   W8A8 per-row int8 GEMM for chunks ≥192 tokens (512-token chunks), small-GEMM for
+   shorter chunks.
 6. **Product features**: prefix reuse/parking, logprobs, `validate`/`ppl` integration and
    checkpoint APIs are not exposed yet (engine implements `Engine` directly rather than
    `ModelRuntime` + `LiveEngine`).
