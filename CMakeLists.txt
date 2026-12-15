@@ -219,6 +219,12 @@ seppia_static_library(seppia_model_qwen4_host
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE nlohmann_json::nlohmann_json)
 
+seppia_static_library(seppia_model_qwen38_host
+  src/models/qwen38/probe.cpp
+)
+target_link_libraries(seppia_model_qwen38_host PUBLIC seppia_core_host seppia_text seppia_model_qwen4_host)
+target_link_libraries(seppia_model_qwen38_host PRIVATE nlohmann_json::nlohmann_json)
+
 seppia_static_library(seppia_models_common_host
   src/models/common/dflash2_config.cpp
   src/models/common/logprob_math.cpp
@@ -228,7 +234,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/suffix.cpp
 )
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_edit_host seppia_weights seppia_text)
-target_link_libraries(seppia_models_common_host PRIVATE seppia_model_inkling2_host seppia_model_qwen4_host nlohmann_json::nlohmann_json)
+target_link_libraries(seppia_models_common_host PRIVATE seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_qwen38_host nlohmann_json::nlohmann_json)
 
 seppia_library(seppia_image src/image)
 seppia_link(seppia_image PUBLIC seppia_core_host)
@@ -247,6 +253,7 @@ seppia_link(seppia_engine_host PUBLIC
   seppia_models_common_host
   seppia_model_inkling2_host
   seppia_model_qwen4_host
+  seppia_model_qwen38_host
   seppia_weights
 )
 
@@ -351,6 +358,7 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_kernels_gdn
     src/kernels/gdn/conv1d.cu
     src/kernels/gdn/norm_gated.cu
+    src/kernels/gdn/norm_gated_silu.cu
     src/kernels/gdn/prefill.cu
     src/kernels/gdn/recurrent.cu
   )
@@ -475,6 +483,23 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_kernels_control
   )
 
+  seppia_static_library(seppia_model_qwen38
+    src/models/qwen38/engine.cpp
+    src/models/qwen38/forward.cpp
+    src/models/qwen38/kernels.cu
+    src/models/qwen38/load.cpp
+  )
+  target_link_libraries(seppia_model_qwen38 PUBLIC
+    seppia_model_qwen38_host
+    seppia_models_common
+    seppia_kernels_gdn
+    seppia_kernels_attn
+    seppia_kernels_rope
+    seppia_kernels_norm
+    seppia_kernels_dense
+    seppia_kernels_head
+  )
+
   seppia_static_library(seppia_engine_cuda
     src/engine/live.cpp
     src/engine/validate.cpp
@@ -487,6 +512,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_models_common
     seppia_model_inkling2
     seppia_model_qwen4
+    seppia_model_qwen38
   )
 
   if(SEPPIA_BUILD_CLI)

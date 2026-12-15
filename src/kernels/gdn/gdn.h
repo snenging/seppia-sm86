@@ -229,6 +229,11 @@ bool rms_norm_gated_sigmoid_q8(const __nv_bfloat16* x, const __nv_bfloat16* z, c
                                int rows, int head_dim, float eps, __nv_bfloat16* out,
                                int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
 
+// Qwen3.5/3.8 GDN output gate: RMSNorm(x) * weight * SiLU(z), contiguous rows.
+void rms_norm_gated_silu(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
+                         int rows, int head_dim, float eps, __nv_bfloat16* out,
+                         cudaStream_t stream);
+
 void rms_norm_gated_sigmoid_strided(const __nv_bfloat16* x, const __nv_bfloat16* z,
                                     int z_row_stride, const float* weight, int tokens, int v_heads,
                                     int head_dim, float eps, __nv_bfloat16* out,
