@@ -1,0 +1,476 @@
+#include "core/cuda_check.h"
+#include "core/check.h"
+#include "kernels/blas/blas.h"
+#include "kernels/common/convert.cuh"
+#include "kernels/common/fp8x.cuh"
+#include "kernels/common/mma.cuh"
+#include "models/common/vision_kernels.cuh"
+#include "models/inkling2/kernels/vision/vision.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace seppia::kernels::vision {
+namespace {
+
+namespace vc = vision_common;
+
+constexpr int k_row_threads = 256;
+
+struct InklingFaTraits {
+    static constexpr int k_head_dim = seppia::kernels::vision::k_head_dim;
+    static constexpr int k_head_dim_pad = k_head_dim;
+    static constexpr int k_hidden = seppia::kernels::vision::k_hidden;
+    static constexpr int k_fa_stride = k_head_dim;
+    static constexpr float k_scale_log2 = 0.125f * 1.4426950408889634f;
+
+    __device__ __forceinline__ static int smem_off(int row, int ch) {
+        return swizzle_chunk<k_head_dim / 8>(row, ch);
+    }
+};
+
+__device__ __forceinline__ uint32_t rotate_pack_bf16x2(float a, float b, float cs, float sn) {
+    return pack_bf16x2(__fadd_rn(__fmul_rn(a, cs), __fmul_rn(-b, sn)),
+                       __fadd_rn(__fmul_rn(b, cs), __fmul_rn(a, sn)));
+}
+
+__global__ void __launch_bounds__(k_row_threads)
+patchify_kernel(const uint8_t* __restrict__ rgb, int height, int width, int cols, int patches,
+                uint16_t* __restrict__ out) {
+    const int p = blockIdx.x;
+    uint16_t* dst = out + static_cast<std::size_t>(p) * k_patch_dim;
+    if (p >= patches) {
+        for (int e = threadIdx.x; e < k_patch_dim; e += k_row_threads) dst[e] = 0;
+        return;
+    }
+    int row = 0;
+    int col = 0;
+    vc::patch_position(p, cols, row, col);
+    const int y0 = row * k_patch_px;
+    const int x0 = col * k_patch_px;
+    for (int e = threadIdx.x; e < k_patch_dim; e += k_row_threads) {
+        const int py = e / (k_patch_px * 3);
+        const int rem = e - py * (k_patch_px * 3);
+        const int px = rem / 3;
+        const int c = rem - px * 3;
+        const int y = y0 + py;
+        const int x = x0 + px;
+        const float v = (y < height && x < width)
+                            ? static_cast<float>(rgb[(static_cast<std::size_t>(y) * width + x) * 3 + c])
+                            : -1.0f;
+        dst[e] = f32_to_bf16_bits(__fdiv_rn(__fsub_rn(v, 127.5f), 127.5f));
+    }
+}
+
+__device__ __forceinline__ void axis_taps(int index, int size, int& t0, int& t1, float& w1) {
+    const float src = __fsub_rn(
+        __fdiv_rn(__fmul_rn(__fadd_rn(static_cast<float>(index), 0.5f), static_cast<float>(k_pos_grid)),
+                  static_cast<float>(size)),
+        0.5f);
+    const float low = floorf(src);
+    w1 = __fsub_rn(src, low);
+    const int l = static_cast<int>(low);
+    t0 = min(max(l, 0), k_pos_grid - 1);
+    t1 = min(max(l + 1, 0), k_pos_grid - 1);
+}
+
+__global__ void __launch_bounds__(k_row_threads)
+embed_kernel(const float* __restrict__ patches, const float* __restrict__ pos_table,
+             const float* __restrict__ cls, int rows, int cols, float* __restrict__ h) {
+    const int token = blockIdx.x;
+    const int c = threadIdx.x * 4;
+    const int seq = 1 + 4 * rows * cols;
+    auto* out = reinterpret_cast<float4*>(h + static_cast<std::size_t>(token) * k_hidden + c);
+    if (token >= seq) {
+        *out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    if (token == 0) {
+        *out = *reinterpret_cast<const float4*>(cls + c);
+        return;
+    }
+    const int p = token - 1;
+    int row = 0;
+    int col = 0;
+    vc::patch_position(p, cols, row, col);
+    int r0 = 0, r1 = 0, c0 = 0, c1 = 0;
+    float wr = 0.0f, wc = 0.0f;
+    axis_taps(row, rows * 2, r0, r1, wr);
+    axis_taps(col, cols * 2, c0, c1, wc);
+    const float w00 = __fmul_rn(1.0f - wr, 1.0f - wc);
+    const float w01 = __fmul_rn(1.0f - wr, wc);
+    const float w10 = __fmul_rn(wr, 1.0f - wc);
+    const float w11 = __fmul_rn(wr, wc);
+    auto entry = [&](int r, int cc) {
+        return *reinterpret_cast<const float4*>(
+            pos_table + static_cast<std::size_t>(r * k_pos_grid + cc) * k_hidden + c);
+    };
+    const float4 a = entry(r0, c0);
+    const float4 b = entry(r0, c1);
+    const float4 d = entry(r1, c0);
+    const float4 e = entry(r1, c1);
+    const float4 x = *reinterpret_cast<const float4*>(patches + static_cast<std::size_t>(p) * k_hidden + c);
+    auto blend = [&](float xa, float pa, float pb, float pd, float pe) {
+        return xa + (((pa * w00 + pb * w01) + pd * w10) + pe * w11);
+    };
+    *out = make_float4(blend(x.x, a.x, b.x, d.x, e.x), blend(x.y, a.y, b.y, d.y, e.y),
+                       blend(x.z, a.z, b.z, d.z, e.z), blend(x.w, a.w, b.w, d.w, e.w));
+}
+
+__global__ void __launch_bounds__(k_row_threads)
+qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
+                const float* __restrict__ inv_freq, int cols, int seq_valid, int token_base,
+                int seq_padded, uint16_t* __restrict__ q, uint16_t* __restrict__ k,
+                uint16_t* __restrict__ v) {
+    const int local_t = blockIdx.x;
+    const int token = token_base + local_t;
+    const bool valid = token < seq_valid;
+    float pos_row = 0.0f;
+    float pos_col = 0.0f;
+    if (valid && token > 0) {
+        int row = 0;
+        int col = 0;
+        vc::patch_position(token - 1, cols, row, col);
+        pos_row = static_cast<float>(row + 1);
+        pos_col = static_cast<float>(col + 1);
+    }
+    const float* x = qkv + static_cast<std::size_t>(local_t) * (3 * k_hidden);
+    for (int pair = threadIdx.x; pair < k_hidden / 2; pair += k_row_threads) {
+        const int head = pair >> 5;
+        const int j = pair & 31;
+        const int c = head * k_head_dim + 2 * j;
+        const std::size_t dst =
+            (static_cast<std::size_t>(head) * seq_padded + token) * k_head_dim + 2 * j;
+        if (!valid) {
+            *reinterpret_cast<uint32_t*>(q + dst) = 0u;
+            *reinterpret_cast<uint32_t*>(k + dst) = 0u;
+            *reinterpret_cast<uint32_t*>(v + dst) = 0u;
+            continue;
+        }
+        const float angle =
+            __fmul_rn(j < k_rope_freqs ? pos_col : pos_row, inv_freq[j & (k_rope_freqs - 1)]);
+        float sn = 0.0f;
+        float cs = 0.0f;
+        sincosf(angle, &sn, &cs);
+        const float qa = x[c] + bias[c];
+        const float qb = x[c + 1] + bias[c + 1];
+        const float ka = x[k_hidden + c] + bias[k_hidden + c];
+        const float kb = x[k_hidden + c + 1] + bias[k_hidden + c + 1];
+        const float va = x[2 * k_hidden + c] + bias[2 * k_hidden + c];
+        const float vb = x[2 * k_hidden + c + 1] + bias[2 * k_hidden + c + 1];
+        *reinterpret_cast<uint32_t*>(q + dst) = rotate_pack_bf16x2(qa, qb, cs, sn);
+        *reinterpret_cast<uint32_t*>(k + dst) = rotate_pack_bf16x2(ka, kb, cs, sn);
+        *reinterpret_cast<uint32_t*>(v + dst) = pack_bf16x2(va, vb);
+    }
+}
+
+__device__ __forceinline__ float apply_act(float v, bool gelu) {
+    return gelu ? (0.5f * v * (1.0f + erff(v * vc::k_inv_sqrt2))) : v;
+}
+
+__global__ void __launch_bounds__(k_row_threads)
+bias_act_kernel(const float* __restrict__ x, const float* __restrict__ bias, int cols, bool gelu,
+                uint16_t* __restrict__ out_bf16) {
+    const int row = blockIdx.x;
+    const std::size_t base = static_cast<std::size_t>(row) * cols;
+    for (int c = threadIdx.x * 4; c < cols; c += k_row_threads * 4) {
+        float4 v = *reinterpret_cast<const float4*>(x + base + c);
+        if (bias != nullptr) {
+            const float4 b = *reinterpret_cast<const float4*>(bias + c);
+            v.x += b.x;
+            v.y += b.y;
+            v.z += b.z;
+            v.w += b.w;
+        }
+        *reinterpret_cast<uint2*>(out_bf16 + base + c) =
+            make_uint2(pack_bf16x2(apply_act(v.x, gelu), apply_act(v.y, gelu)),
+                       pack_bf16x2(apply_act(v.z, gelu), apply_act(v.w, gelu)));
+    }
+}
+
+__global__ void __launch_bounds__(k_row_threads)
+residual_kernel(const float* __restrict__ y, const float* __restrict__ bias,
+                const float* __restrict__ gamma, float* __restrict__ h) {
+    const int c = threadIdx.x * 4;
+    const std::size_t off = static_cast<std::size_t>(blockIdx.x) * k_hidden + c;
+    const float4 v = *reinterpret_cast<const float4*>(y + off);
+    const float4 b = *reinterpret_cast<const float4*>(bias + c);
+    const float4 g = *reinterpret_cast<const float4*>(gamma + c);
+    auto* out = reinterpret_cast<float4*>(h + off);
+    const float4 r = *out;
+    *out = make_float4(fmaf(g.x, v.x + b.x, r.x), fmaf(g.y, v.y + b.y, r.y),
+                       fmaf(g.z, v.z + b.z, r.z), fmaf(g.w, v.w + b.w, r.w));
+}
+
+__global__ void __launch_bounds__(k_row_threads)
+merge_kernel(const float* __restrict__ h, int tiles, int tile_base,
+             uint16_t* __restrict__ out_bf16) {
+    const int local_t = blockIdx.x;
+    const int t = tile_base + local_t;
+    uint16_t* dst = out_bf16 + static_cast<std::size_t>(local_t) * k_merged;
+    const float* src = h + static_cast<std::size_t>(1 + 4 * t) * k_hidden;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int c = (threadIdx.x + u * k_row_threads) * 4;
+        if (t < tiles) {
+            const float4 v = *reinterpret_cast<const float4*>(src + c);
+            *reinterpret_cast<uint2*>(dst + c) =
+                make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
+        } else {
+            *reinterpret_cast<uint2*>(dst + c) = make_uint2(0u, 0u);
+        }
+    }
+}
+
+const uint16_t* resolve_weight(const void* w, const float* scales, int rows, int cols,
+                               gpu::VisionFormat fmt, uint16_t* scratch_bf16, Stream stream) {
+    if (fmt == gpu::VisionFormat::bf16) return static_cast<const uint16_t*>(w);
+    dequant_weights(w, scales, rows, cols, fmt, scratch_bf16, stream);
+    return scratch_bf16;
+}
+
+void gemm_n_chunked(const uint16_t* x_bf16, const void* w, const float* scales,
+                    gpu::VisionFormat fmt, uint16_t* w_scratch, void* y, int ldy, bool y_f32, int m,
+                    int n_total, int k, const BlasScratch& blas, Stream stream) {
+    const std::size_t elem_bytes = fmt == gpu::VisionFormat::bf16 ? sizeof(uint16_t) : sizeof(uint8_t);
+    const std::size_t y_elem_bytes = y_f32 ? sizeof(float) : sizeof(uint16_t);
+    for (int n0 = 0; n0 < n_total; n0 += k_merge_n_chunk) {
+        const int cn = std::min(k_merge_n_chunk, n_total - n0);
+        const auto* w_ptr = static_cast<const std::byte*>(w) +
+                            static_cast<std::size_t>(n0) * k * elem_bytes;
+        const float* s_ptr =
+            scales ? scales + static_cast<std::size_t>(n0) * (k / k_weight_group) : nullptr;
+        const uint16_t* w_bf16 = resolve_weight(w_ptr, s_ptr, cn, k, fmt, w_scratch, stream);
+        auto* y_ptr = static_cast<std::byte*>(y) + static_cast<std::size_t>(n0) * y_elem_bytes;
+        gemm_bf16(x_bf16, k, w_bf16, k, y_ptr, ldy, y_f32, m, cn, k, blas, stream);
+    }
+}
+
+}  // namespace
+
+void patchify(const uint8_t* rgb, int height, int width, int rows, int cols, uint16_t* out_bf16,
+              int out_rows, Stream stream) {
+    SEPPIA_CHECK(height > 0 && width > 0 && rows > 0 && cols > 0 && out_rows >= 4 * rows * cols,
+                 "vision::patchify: invalid dimensions");
+    SEPPIA_CHECK(rgb != nullptr && out_bf16 != nullptr, "vision::patchify: null pointer");
+    patchify_kernel<<<static_cast<unsigned>(out_rows), k_row_threads, 0, stream>>>(
+        rgb, height, width, cols, 4 * rows * cols, out_bf16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void embed_assemble(const float* patches_f32, const float* pos_table_f32, const float* cls_f32,
+                    int rows, int cols, float* h_f32, int out_rows, Stream stream) {
+    SEPPIA_CHECK(rows > 0 && cols > 0 && out_rows >= 1 + 4 * rows * cols,
+                 "vision::embed_assemble: invalid dimensions");
+    SEPPIA_CHECK(patches_f32 != nullptr && pos_table_f32 != nullptr && cls_f32 != nullptr &&
+                     h_f32 != nullptr,
+                 "vision::embed_assemble: null pointer");
+    embed_kernel<<<static_cast<unsigned>(out_rows), k_row_threads, 0, stream>>>(
+        patches_f32, pos_table_f32, cls_f32, rows, cols, h_f32);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void layernorm(const float* x_f32, const float* w_f32, const float* b_f32, int rows, void* out,
+               bool out_fp32, Stream stream) {
+    SEPPIA_CHECK(rows >= 0, "vision::layernorm: negative rows");
+    if (rows == 0) return;
+    SEPPIA_CHECK(x_f32 != nullptr && w_f32 != nullptr && b_f32 != nullptr && out != nullptr,
+                 "vision::layernorm: null pointer");
+    vc::layernorm_kernel<k_hidden, k_row_threads><<<static_cast<unsigned>(rows), k_row_threads, 0, stream>>>(
+        x_f32, w_f32, b_f32, k_ln_eps, out, out_fp32);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
+                     gpu::VisionFormat fmt, uint16_t* out_bf16, Stream stream) {
+    SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % k_weight_group) == 0,
+                 "vision::dequant_weights: invalid dimensions");
+    SEPPIA_CHECK(fmt == gpu::VisionFormat::fp8 || fmt == gpu::VisionFormat::int8,
+                 "vision::dequant_weights: format must be fp8 or int8");
+    SEPPIA_CHECK(w_q != nullptr && scales != nullptr && out_bf16 != nullptr,
+                 "vision::dequant_weights: null pointer");
+    const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 4);
+    const unsigned blocks =
+        static_cast<unsigned>(std::min<std::size_t>((total_vecs + k_row_threads - 1) / k_row_threads,
+                                                    1024));
+    if (fmt == gpu::VisionFormat::fp8) {
+        vc::dequant_8bit_kernel<true, k_weight_group, k_row_threads><<<blocks, k_row_threads, 0, stream>>>(w_q, scales, rows, cols,
+                                                                           out_bf16);
+    } else {
+        vc::dequant_8bit_kernel<false, k_weight_group, k_row_threads><<<blocks, k_row_threads, 0, stream>>>(w_q, scales, rows, cols,
+                                                                            out_bf16);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qkv_post(const float* qkv_f32, const float* bias_f32, const float* inv_freq_f32, int rows,
+              int cols, int token_base, int token_count, int seq_padded, uint16_t* q_bf16,
+              uint16_t* k_bf16, uint16_t* v_bf16, Stream stream) {
+    const int seq_valid = 1 + 4 * rows * cols;
+    SEPPIA_CHECK(rows > 0 && cols > 0 && token_base >= 0 && token_count >= 0 &&
+                     token_base + token_count <= seq_padded && seq_padded >= seq_valid,
+                 "vision::qkv_post: invalid dimensions");
+    if (token_count == 0) return;
+    SEPPIA_CHECK(qkv_f32 != nullptr && bias_f32 != nullptr && inv_freq_f32 != nullptr &&
+                     q_bf16 != nullptr && k_bf16 != nullptr && v_bf16 != nullptr,
+                 "vision::qkv_post: null pointer");
+    qkv_post_kernel<<<static_cast<unsigned>(token_count), k_row_threads, 0, stream>>>(
+        qkv_f32, bias_f32, inv_freq_f32, cols, seq_valid, token_base, seq_padded, q_bf16, k_bf16,
+        v_bf16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void flash_attention(const uint16_t* q_bf16, const uint16_t* k_bf16, const uint16_t* v_bf16,
+                     int seq_valid, int seq_padded, uint16_t* out_bf16, Stream stream) {
+    SEPPIA_CHECK(seq_valid > 0 && seq_padded >= seq_valid && (seq_padded % 64) == 0,
+                 "vision::flash_attention: invalid dimensions");
+    SEPPIA_CHECK(q_bf16 != nullptr && k_bf16 != nullptr && v_bf16 != nullptr && out_bf16 != nullptr,
+                 "vision::flash_attention: null pointer");
+    const dim3 grid(static_cast<unsigned>(seq_padded / vc::k_fa_br), static_cast<unsigned>(k_heads));
+    vc::flash_attention_kernel<InklingFaTraits><<<grid, vc::k_fa_nt, 0, stream>>>(q_bf16, k_bf16, v_bf16, seq_valid,
+                                                         seq_padded, out_bf16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void bias_act(const float* x_f32, const float* bias_f32, int rows, int cols, bool gelu,
+              uint16_t* out_bf16, Stream stream) {
+    SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 4) == 0, "vision::bias_act: invalid dimensions");
+    if (rows == 0) return;
+    SEPPIA_CHECK(x_f32 != nullptr && out_bf16 != nullptr, "vision::bias_act: null pointer");
+    bias_act_kernel<<<static_cast<unsigned>(rows), k_row_threads, 0, stream>>>(
+        x_f32, bias_f32, cols, gelu, out_bf16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void bias_scale_residual(const float* y_f32, const float* bias_f32, const float* gamma_f32,
+                         int rows, float* h_f32, Stream stream) {
+    SEPPIA_CHECK(rows >= 0, "vision::bias_scale_residual: negative rows");
+    if (rows == 0) return;
+    SEPPIA_CHECK(y_f32 != nullptr && bias_f32 != nullptr && gamma_f32 != nullptr &&
+                     h_f32 != nullptr,
+                 "vision::bias_scale_residual: null pointer");
+    residual_kernel<<<static_cast<unsigned>(rows), k_row_threads, 0, stream>>>(
+        y_f32, bias_f32, gamma_f32, h_f32);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void merge_rows(const float* h_f32, int tiles, int tile_base, int count, uint16_t* out_bf16,
+                Stream stream) {
+    SEPPIA_CHECK(tiles >= 0 && tile_base >= 0 && count >= 0,
+                 "vision::merge_rows: invalid dimensions");
+    if (count == 0) return;
+    SEPPIA_CHECK(h_f32 != nullptr && out_bf16 != nullptr, "vision::merge_rows: null pointer");
+    merge_kernel<<<static_cast<unsigned>(count), k_row_threads, 0, stream>>>(
+        h_f32, tiles, tile_base, out_bf16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemm_bf16(const uint16_t* x_bf16, int ldx, const uint16_t* w_bf16, int ldw, void* y, int ldy,
+               bool y_f32, int m, int n, int k, const BlasScratch& blas, Stream stream) {
+    blas::bf16_gemm(x_bf16, ldx, w_bf16, ldw, y, ldy, y_f32, m, n, k, blas.workspace,
+                    blas.workspace_bytes, stream, blas.gemm_path, blas.sms);
+}
+
+void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFormat fmt,
+                     const AttentionWeights& weights, const AttentionScratch& scratch,
+                     const BlasScratch& blas, Stream stream) {
+    const int seq_valid = 1 + 4 * rows * cols;
+    SEPPIA_CHECK(rows > 0 && cols > 0 && seq_padded >= seq_valid && (seq_padded % 64) == 0,
+                 "vision::attention_block: invalid dimensions");
+    SEPPIA_CHECK(h_f32 != nullptr && weights.ln_w != nullptr && weights.ln_b != nullptr &&
+                     weights.wqkv != nullptr && weights.bqkv != nullptr && weights.wo != nullptr &&
+                     weights.bo != nullptr && weights.ls_gamma != nullptr &&
+                     weights.inv_freq != nullptr && scratch.xb_bf16 != nullptr &&
+                     scratch.gemm_f32 != nullptr && scratch.q_bf16 != nullptr &&
+                     scratch.k_bf16 != nullptr && scratch.v_bf16 != nullptr,
+                 "vision::attention_block: null pointer");
+
+    const uint16_t* wqkv_bf16 =
+        resolve_weight(weights.wqkv, weights.wqkv_scale, 3 * k_hidden, k_hidden, fmt,
+                       scratch.w_bf16, stream);
+    for (int t0 = 0; t0 < seq_padded; t0 += k_token_chunk) {
+        const int c = std::min(k_token_chunk, seq_padded - t0);
+        const float* h_slice = h_f32 + static_cast<std::size_t>(t0) * k_hidden;
+        layernorm(h_slice, weights.ln_w, weights.ln_b, c, scratch.xb_bf16, false, stream);
+        gemm_bf16(scratch.xb_bf16, k_hidden, wqkv_bf16, k_hidden, scratch.gemm_f32, 3 * k_hidden,
+                  true, c, 3 * k_hidden, k_hidden, blas, stream);
+        qkv_post(scratch.gemm_f32, weights.bqkv, weights.inv_freq, rows, cols, t0, c, seq_padded,
+                 scratch.q_bf16, scratch.k_bf16, scratch.v_bf16, stream);
+    }
+
+    auto* attn_bf16 = reinterpret_cast<uint16_t*>(scratch.gemm_f32);
+    flash_attention(scratch.q_bf16, scratch.k_bf16, scratch.v_bf16, seq_valid, seq_padded,
+                    attn_bf16, stream);
+
+    const uint16_t* wo_bf16 =
+        resolve_weight(weights.wo, weights.wo_scale, k_hidden, k_hidden, fmt, scratch.w_bf16,
+                       stream);
+    auto* y_f32 = reinterpret_cast<float*>(scratch.q_bf16);
+    for (int t0 = 0; t0 < seq_padded; t0 += k_token_chunk) {
+        const int c = std::min(k_token_chunk, seq_padded - t0);
+        const uint16_t* attn_slice = attn_bf16 + static_cast<std::size_t>(t0) * k_hidden;
+        gemm_bf16(attn_slice, k_hidden, wo_bf16, k_hidden, y_f32, k_hidden, true, c, k_hidden,
+                  k_hidden, blas, stream);
+        bias_scale_residual(y_f32, weights.bo, weights.ls_gamma, c,
+                            h_f32 + static_cast<std::size_t>(t0) * k_hidden, stream);
+    }
+}
+
+void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWeights& weights,
+               const MlpScratch& scratch, const BlasScratch& blas, Stream stream) {
+    SEPPIA_CHECK(seq_padded > 0 && (seq_padded % 64) == 0, "vision::mlp_block: invalid seq_padded");
+    SEPPIA_CHECK(h_f32 != nullptr && weights.ln_w != nullptr && weights.ln_b != nullptr &&
+                     weights.fc != nullptr && weights.bfc != nullptr && weights.proj != nullptr &&
+                     weights.bproj != nullptr && weights.ls_gamma != nullptr &&
+                     scratch.xb_bf16 != nullptr && scratch.gemm_f32 != nullptr &&
+                     scratch.act_bf16 != nullptr,
+                 "vision::mlp_block: null pointer");
+
+    for (int t0 = 0; t0 < seq_padded; t0 += k_token_chunk) {
+        const int c = std::min(k_token_chunk, seq_padded - t0);
+        float* h_slice = h_f32 + static_cast<std::size_t>(t0) * k_hidden;
+        layernorm(h_slice, weights.ln_w, weights.ln_b, c, scratch.xb_bf16, false, stream);
+        const uint16_t* fc_bf16 =
+            resolve_weight(weights.fc, weights.fc_scale, k_mlp_dim, k_hidden, fmt, scratch.w_bf16,
+                           stream);
+        gemm_bf16(scratch.xb_bf16, k_hidden, fc_bf16, k_hidden, scratch.gemm_f32, k_mlp_dim, true,
+                  c, k_mlp_dim, k_hidden, blas, stream);
+        bias_act(scratch.gemm_f32, weights.bfc, c, k_mlp_dim, true, scratch.act_bf16, stream);
+        const uint16_t* proj_bf16 =
+            resolve_weight(weights.proj, weights.proj_scale, k_hidden, k_mlp_dim, fmt,
+                           scratch.w_bf16, stream);
+        gemm_bf16(scratch.act_bf16, k_mlp_dim, proj_bf16, k_mlp_dim, scratch.gemm_f32, k_hidden,
+                  true, c, k_hidden, k_mlp_dim, blas, stream);
+        bias_scale_residual(scratch.gemm_f32, weights.bproj, weights.ls_gamma, c, h_slice, stream);
+    }
+}
+
+void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
+                   const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
+                   const BlasScratch& blas, Stream stream) {
+    SEPPIA_CHECK(tiles > 0 && tiles_padded >= tiles && (tiles_padded % 16) == 0,
+                 "vision::merge_project: invalid tile counts");
+    SEPPIA_CHECK(h_f32 != nullptr && weights.proj_in != nullptr && weights.proj_out != nullptr &&
+                     scratch.in_bf16 != nullptr && scratch.gemm_f32 != nullptr &&
+                     scratch.mid_bf16 != nullptr && out_bf16 != nullptr,
+                 "vision::merge_project: null pointer");
+
+    for (int t0 = 0; t0 < tiles_padded; t0 += k_token_chunk) {
+        const int c = std::min(k_token_chunk, tiles_padded - t0);
+        merge_rows(h_f32, tiles, t0, c, scratch.in_bf16, stream);
+        gemm_n_chunked(scratch.in_bf16, weights.proj_in, weights.proj_in_scale, fmt,
+                       scratch.w_bf16, scratch.gemm_f32, k_merged, true, c, k_merged, k_merged,
+                       blas, stream);
+        bias_act(scratch.gemm_f32, nullptr, c, k_merged, true, scratch.mid_bf16, stream);
+        uint16_t* out_slice = out_bf16 + static_cast<std::size_t>(t0) * seppia::models::inkling2::k_hidden;
+        gemm_n_chunked(scratch.mid_bf16, weights.proj_out, weights.proj_out_scale, fmt,
+                       scratch.w_bf16, out_slice, seppia::models::inkling2::k_hidden, false, c, seppia::models::inkling2::k_hidden,
+                       k_merged, blas, stream);
+    }
+}
+
+}  // namespace seppia::kernels::vision

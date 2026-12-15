@@ -1,0 +1,51 @@
+#pragma once
+
+#include "models/common/model.h"
+
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <type_traits>
+
+namespace seppia::gguf {
+class File;
+}
+
+namespace seppia::text {
+struct ChatDialect;
+class ChatFormat;
+}
+
+namespace seppia::models {
+
+struct JsonProbeView;
+
+using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
+
+struct Family {
+    ArchFamily id = ArchFamily::unknown;
+    std::string_view name;
+    bool (*matches_arch)(std::string_view lower_arch) noexcept = nullptr;
+    ModelConfig (*default_config)() noexcept = nullptr;
+    void (*parse_json)(const JsonProbeView& view, ModelConfig& cfg) = nullptr;
+    void (*parse_gguf)(const gguf::File& file, std::string_view prefix, ModelConfig& cfg) = nullptr;
+    const text::ChatDialect& (*chat_dialect)() noexcept = nullptr;
+};
+
+static_assert(std::is_trivially_copyable_v<Family>);
+static_assert(!std::is_polymorphic_v<Family>);
+
+std::span<const Family> families() noexcept;
+const Family* find_family(ArchFamily id) noexcept;
+const Family* probe_family(std::string_view arch_name) noexcept;
+
+ArchFamily classify_arch(std::string_view name) noexcept;
+DetectedModel detect_model(const std::filesystem::path& model_path);
+text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
+
+void register_factory(ArchFamily family, RuntimeFactory factory);
+
+std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+
+}

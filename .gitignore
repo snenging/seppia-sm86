@@ -1,0 +1,16 @@
+build*/
+.cache/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.so
+*.nsys-rep
+*.sqlite
+.DS_Store
+compile_commands.json
+build-*/
+work/
+results/*/*.log
+results/S0-01/ingine_draft_shortlist.bin
+.env

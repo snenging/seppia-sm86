@@ -1,0 +1,164 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+
+#if defined(__has_include)
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#define SEPPIA_HAS_NVTX 1
+#include <nvtx3/nvToolsExt.h>
+#endif
+#endif
+
+namespace seppia::perf {
+
+struct Gate {
+    std::atomic<bool> seen{false};
+    std::atomic<bool> off{false};
+    std::atomic<bool> warn_off{false};
+    mutable std::mutex reason_mu;
+    std::string reason;
+
+    Gate() noexcept = default;
+    Gate(const Gate&) = delete;
+    Gate& operator=(const Gate&) = delete;
+
+    void reset() noexcept {
+        std::lock_guard<std::mutex> lk(reason_mu);
+        seen.store(false, std::memory_order_relaxed);
+        off.store(false, std::memory_order_relaxed);
+        warn_off.store(false, std::memory_order_relaxed);
+        reason.clear();
+    }
+
+    void hit(bool active, std::string_view off_reason = {}, bool is_warn = true) {
+        if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
+        if (active) return;
+        std::lock_guard<std::mutex> lk(reason_mu);
+        const bool was_off = off.load(std::memory_order_acquire);
+        const bool was_warn = warn_off.load(std::memory_order_acquire);
+        if (!was_off || (is_warn && !was_warn)) {
+            reason = off_reason.empty() ? std::string("unknown") : std::string(off_reason);
+            if (is_warn) warn_off.store(true, std::memory_order_release);
+            off.store(true, std::memory_order_release);
+        }
+    }
+
+    void hit(bool active, const char* off_reason, bool is_warn = true) {
+        hit(active, off_reason ? std::string_view(off_reason) : std::string_view{}, is_warn);
+    }
+
+    std::string reason_str() const {
+        std::lock_guard<std::mutex> lk(reason_mu);
+        return reason.empty() ? std::string("unknown") : reason;
+    }
+
+    std::string format() const;
+};
+
+struct GraphStats : Gate {
+    std::atomic<int> captures{0};
+    std::atomic<int> replays{0};
+
+    void reset() noexcept {
+        Gate::reset();
+        captures.store(0, std::memory_order_relaxed);
+        replays.store(0, std::memory_order_relaxed);
+    }
+
+    void reset_request() noexcept {
+        captures.store(0, std::memory_order_relaxed);
+        replays.store(0, std::memory_order_relaxed);
+        if (warn_off.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(reason_mu);
+            if (warn_off.load(std::memory_order_relaxed)) {
+                warn_off.store(false, std::memory_order_release);
+                off.store(false, std::memory_order_release);
+                reason.clear();
+            }
+        }
+    }
+
+    void record_capture() noexcept {
+        captures.fetch_add(1, std::memory_order_relaxed);
+        if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
+    }
+
+    void record_replay() noexcept {
+        replays.fetch_add(1, std::memory_order_relaxed);
+        if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
+    }
+
+    void record_off(std::string_view off_reason, bool is_warn = false) {
+        hit(false, off_reason, is_warn);
+    }
+
+    void record_off(const char* off_reason, bool is_warn = false) {
+        hit(false, off_reason, is_warn);
+    }
+
+    std::string format() const;
+};
+
+static_assert(!std::is_polymorphic_v<Gate>);
+static_assert(!std::is_polymorphic_v<GraphStats>);
+
+using Sink = std::function<void(const struct Summary&)>;
+
+void set_sink(Sink sink);
+void set_console_echo(bool enabled);
+
+struct Summary {
+    std::string_view kv_format = "unknown";
+    std::string_view reuse_mode = "none";
+    int prompt_tokens = 0;
+    int reused_tokens = 0;
+    int generated_tokens = 0;
+    int spec_rounds = 0;
+    int spec_accepted_tokens = 0;
+    double prefill_s = 0.0;
+    double decode_s = 0.0;
+    double ttft_s = 0.0;
+    std::size_t vram_used_bytes = 0;
+    std::size_t vram_total_bytes = 0;
+};
+
+struct State {
+    GraphStats decode_graph;
+    GraphStats spec_graph;
+    Gate l2_hints;
+    Gate prefill_gemm_pin;
+    Gate sliding_l2_split;
+    Gate moe_mma;
+    mutable std::mutex notes_mu;
+    std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
+
+    void reset();
+    void reset_request();
+    void note(const char* tag, const char* reason);
+    std::string format_summary(const Summary& summary) const;
+    std::string format_warnings() const;
+    void emit(const Summary& summary) const;
+};
+
+State& state();
+
+struct Range {
+#ifdef SEPPIA_HAS_NVTX
+    explicit Range(const char* name) noexcept { nvtxRangePushA(name); }
+    ~Range() noexcept { nvtxRangePop(); }
+#else
+    explicit Range(const char*) noexcept {}
+#endif
+    Range(const Range&) = delete;
+    Range& operator=(const Range&) = delete;
+};
+
+}

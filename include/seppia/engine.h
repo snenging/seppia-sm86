@@ -1,0 +1,255 @@
+#pragma once
+
+#include "seppia/draft.h"
+#include "seppia/edit.h"
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "seppia/tier.h"
+#include "seppia/types.h"
+#include "seppia/weights_policy.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace seppia {
+
+struct CancelToken {
+    const std::atomic<bool>* flag = nullptr;
+
+    bool is_requested() const noexcept {
+        return flag != nullptr && flag->load(std::memory_order_relaxed);
+    }
+};
+
+class TokenConstraint {
+  public:
+    virtual ~TokenConstraint() = default;
+
+    virtual bool is_active() const noexcept = 0;
+    virtual bool fill_bitmask(uint32_t* dst_words, int word_count) = 0;
+    virtual bool try_accept(int32_t token) = 0;
+    virtual void accept(int32_t token) = 0;
+    virtual int checkpoint() const = 0;
+    virtual void rollback_to(int mark) = 0;
+    virtual void commit() {}
+};
+
+inline constexpr int k_max_logit_bias = 1024;
+
+struct Sampling {
+    float temperature = 1.0f;
+    float top_p = 1.0f;
+    std::optional<int> top_k;
+    float min_p = 0.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    float repeat_penalty = 1.0f;
+    int repeat_last_n = 0;
+    std::vector<std::pair<int32_t, float>> logit_bias;
+    std::optional<uint64_t> seed;
+    // Per-token log-probabilities; `top` holds at most logprobs_top_k
+    // alternatives sorted by descending log-probability (empty when 0).
+    bool logprobs = false;
+    int logprobs_top_k = 0;
+    std::span<const int32_t> forced;
+    std::shared_ptr<TokenConstraint> constraint;
+
+    bool has_penalties() const noexcept {
+        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repeat_penalty != 1.0f;
+    }
+
+    bool has_logit_modifiers() const noexcept {
+        return has_penalties() || !logit_bias.empty();
+    }
+};
+
+struct PromptImage {
+    int token_pos = 0;
+    int height_px = 0;
+    int width_px = 0;
+    std::shared_ptr<const std::vector<uint8_t>> rgb;
+};
+
+struct Prompt {
+    std::span<const int32_t> ids;
+    std::span<const PromptImage> images;
+    int checkpoint_split = 0;
+};
+
+enum class ReuseMode : uint8_t {
+    none,
+    extend,
+    checkpoint,
+    parked,
+};
+
+inline constexpr auto k_reuse_names = std::to_array<std::pair<std::string_view, ReuseMode>>({
+    {"none", ReuseMode::none},
+    {"extend", ReuseMode::extend},
+    {"checkpoint", ReuseMode::checkpoint},
+    {"parked", ReuseMode::parked},
+});
+
+constexpr std::string_view name_of(ReuseMode m) noexcept { return lookup_name(k_reuse_names, m); }
+
+enum class FinishReason : uint8_t {
+    stop,
+    length,
+    ctx_limit,
+    cancelled,
+};
+
+inline constexpr auto k_finish_names = std::to_array<std::pair<std::string_view, FinishReason>>({
+    {"stop", FinishReason::stop},
+    {"length", FinishReason::length},
+    {"ctx_limit", FinishReason::ctx_limit},
+    {"cancelled", FinishReason::cancelled},
+});
+
+constexpr std::string_view name_of(FinishReason r) noexcept { return lookup_name(k_finish_names, r); }
+
+struct GenerateStats {
+    int prompt_tokens = 0;
+    int reused_tokens = 0;
+    int generated_tokens = 0;
+    double prefill_s = 0.0;
+    double decode_s = 0.0;
+    double ttft_s = 0.0;
+    int spec_rounds = 0;
+    int spec_accepted_tokens = 0;
+    ReuseMode reuse = ReuseMode::none;
+    FinishReason finish = FinishReason::stop;
+};
+
+// Per-token log-probability captured during decode; `top` is empty when
+// logprobs_top_k is 0 and otherwise sorted by descending log-probability.
+struct TokenLogprob {
+    struct Alt {
+        int32_t token_id = 0;
+        float logprob = 0.0f;
+    };
+    int32_t token_id = 0;
+    float logprob = 0.0f;
+    std::vector<Alt> top;
+};
+
+struct WarmStats {
+    int prefix_tokens = 0;
+    int reused_tokens = 0;
+    ReuseMode reuse = ReuseMode::none;
+    double prefill_s = 0.0;
+    bool parked = false;
+    tier::Fingerprint fingerprint{};
+    tier::Stats parking{};
+};
+
+struct LiveStats {
+    std::string model_id;
+    std::string gpu_name;
+    int gpu_cc = 0;
+    int gpu_sms = 0;
+    std::size_t vram_used_bytes = 0;
+    std::size_t vram_total_bytes = 0;
+    double ready_s = 0.0;
+    std::string precision_name;
+    std::string dense_summary;
+    kv::Format kv_format = kv::Format::int8;
+    std::size_t kv_bytes = 0;
+    int max_ctx_tokens = 0;
+    int used_ctx_tokens = 0;
+    int prefill_chunk_tokens = 0;
+    draft::Kind drafter = draft::Kind::none;
+    std::string drafter_label;
+    float drafter_min_confidence = 0.0f;
+    edit::Kind edit_kind = edit::Kind::none;
+    bool has_vision = false;
+    tier::Stats parking{};
+    GenerateStats last_request{};
+};
+
+enum class PleIoPreference : uint8_t {
+    auto_pick,
+    direct,
+    mmap,
+    ram,
+};
+
+inline constexpr auto k_ple_io_names =
+    std::to_array<std::pair<std::string_view, PleIoPreference>>({
+        {"auto", PleIoPreference::auto_pick},
+        {"direct", PleIoPreference::direct},
+        {"mmap", PleIoPreference::mmap},
+        {"ram", PleIoPreference::ram},
+    });
+
+constexpr std::string_view name_of(PleIoPreference p) noexcept {
+    return lookup_name(k_ple_io_names, p);
+}
+
+struct Options {
+    std::filesystem::path model_path;
+    std::optional<std::filesystem::path> vision_path;
+    std::optional<std::filesystem::path> ple_path;
+    PleIoPreference ple_io = PleIoPreference::auto_pick;
+    std::optional<std::size_t> ple_cache_bytes;
+    std::vector<std::pair<std::filesystem::path, float>> loras;
+    int device_index = 0;
+    bool use_cuda_graphs = true;
+    bool use_pruned_unembed = true;
+    bool kv_grow = true;
+    std::size_t vram_budget_bytes = 0;
+    std::optional<std::size_t> moe_host_bytes;
+    gpu::Preset preset = gpu::Preset::auto_pick;
+    gpu::Overrides overrides{};
+    weights::LayerOverrides weight_overrides{};
+    draft::Settings drafter{};
+    tier::Settings tier{};
+    edit::Settings edit{};
+};
+
+class Engine {
+  public:
+    virtual ~Engine() = default;
+
+    virtual std::string_view model_id() const noexcept = 0;
+    virtual int max_ctx_tokens() const noexcept = 0;
+    virtual bool has_vision() const noexcept = 0;
+    virtual bool supports_logprobs() const noexcept { return false; }
+    virtual int vision_tile_px() const noexcept { return 40; }
+    virtual LiveStats live_stats() const = 0;
+
+    virtual GenerateStats generate(
+        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+        std::span<const int32_t> stop_ids,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens,
+        CancelToken cancel = {},
+        const std::function<void(int)>& on_prefill = {},
+        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {}) = 0;
+
+    virtual WarmStats warm_prefix(std::span<const int32_t> prefix) {
+        const GenerateStats g = generate(Prompt{prefix, {}}, 0, Sampling{}, {}, {});
+        WarmStats out;
+        out.prefix_tokens = g.prompt_tokens;
+        out.reused_tokens = g.reused_tokens;
+        out.reuse = g.reuse;
+        out.prefill_s = g.prefill_s;
+        out.parking = live_stats().parking;
+        return out;
+    }
+};
+
+std::unique_ptr<Engine> open_engine(const Options& options);
+std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& model_path);
+
+}  // namespace seppia

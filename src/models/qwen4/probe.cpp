@@ -1,0 +1,108 @@
+#include "models/qwen4/probe.h"
+
+#include "models/common/probe_helpers.h"
+#include "models/qwen4/prompt_format.h"
+
+#include <cstdint>
+
+namespace seppia::models::qwen4 {
+namespace {
+
+bool matches_arch(std::string_view lower_arch) noexcept {
+    return lower_arch.find("qwen4") != std::string_view::npos;
+}
+
+ModelConfig default_config() noexcept { return ModelConfig::qwen4_35b_a3b(); }
+
+void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
+    const nlohmann::json& root = view.root;
+    const nlohmann::json& text = view.text;
+    cfg.shared_inter_size = json_int(text, "shared_expert_intermediate_size", cfg.shared_inter_size);
+    cfg.hc_count = json_int(text, "hc_count", cfg.hc_count);
+    cfg.hc_lowrank = json_int(text, "hc_lowrank", cfg.hc_lowrank);
+    cfg.full_attn_interval = json_int(text, "full_attention_interval", cfg.full_attn_interval);
+    cfg.gdn_k_heads = json_int(text, "linear_num_key_heads", cfg.gdn_k_heads);
+    cfg.gdn_v_heads = json_int(text, "linear_num_value_heads", cfg.gdn_v_heads);
+    cfg.gdn_head_dim = json_int(text, "linear_key_head_dim", cfg.gdn_head_dim);
+    cfg.gdn_conv_k = json_int(text, "linear_conv_kernel_dim", cfg.gdn_conv_k);
+    cfg.indexer_q_heads = json_int(text, "indexer_n_heads", cfg.indexer_q_heads);
+    cfg.indexer_kv_heads = json_int(text, "indexer_kv_heads", cfg.indexer_kv_heads);
+    cfg.indexer_head_dim = json_int(text, "indexer_head_dim", cfg.indexer_head_dim);
+    cfg.indexer_budget = json_int(text, "indexer_budget", cfg.indexer_budget);
+    cfg.indexer_compress_ratio = json_int(text, "indexer_compress_ratio", cfg.indexer_compress_ratio);
+    cfg.ple_embed_dim = json_int(text, "ple_embed_dim", cfg.ple_embed_dim);
+    cfg.ple_ngram_size = json_int(text, "ngram_size", cfg.ple_ngram_size);
+    cfg.ple_heads_per_ngram = json_int(text, "heads_per_ngram", cfg.ple_heads_per_ngram);
+    cfg.ple_conv_k = json_int(text, "ple_conv_kernel_size", cfg.ple_conv_k);
+    cfg.ple_vocab_base = json_int(text, "ngram_vocab_size_base", cfg.ple_vocab_base);
+    cfg.ple_vocab_divisor = json_int(text, "make_ngram_vocab_size_divisible_by", cfg.ple_vocab_divisor);
+    if (auto it = text.find("ple_layer_ids"); it != text.end() && it->is_array()) {
+        cfg.ple_layer_idx = (!it->empty() && (*it)[0].is_number_integer()) ? ((*it)[0].get<int>() - 1) : -1;
+    }
+    if (auto it = text.find("eos_token_id"); it != text.end()) {
+        if (it->is_number_integer()) {
+            cfg.ple_eos_token_id = it->get<int>();
+        } else if (it->is_array() && !it->empty() && (*it)[0].is_number_integer()) {
+            cfg.ple_eos_token_id = (*it)[0].get<int>();
+        }
+    }
+    cfg.ple_image_token_id =
+        json_int(root, "image_token_id", json_int(text, "image_token_id", cfg.ple_image_token_id));
+    if (text.contains("mtp") && text["mtp"].is_object()) cfg.has_mtp = true;
+    finalize_standard_transformer(&view, cfg);
+}
+
+void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+    const int nextn = gguf_int(file, pfx, "nextn_predict_layers", 0);
+    if (nextn > 0 && cfg.num_layers > nextn) cfg.num_layers -= nextn;
+
+    cfg.shared_inter_size = gguf_int(file, pfx, "expert_shared_feed_forward_length", cfg.shared_inter_size);
+    cfg.hc_count = gguf_int(file, pfx, "hyper_connection.count", cfg.hc_count);
+    cfg.hc_lowrank = gguf_int(file, pfx, "hyper_connection.low_rank", cfg.hc_lowrank);
+    cfg.full_attn_interval = gguf_int(file, pfx, "full_attention_interval", cfg.full_attn_interval);
+    cfg.gdn_k_heads = gguf_int(file, pfx, "ssm.group_count", cfg.gdn_k_heads);
+    cfg.gdn_v_heads = gguf_int(file, pfx, "ssm.time_step_rank", cfg.gdn_v_heads);
+    cfg.gdn_head_dim = gguf_int(file, pfx, "ssm.state_size", cfg.gdn_head_dim);
+    cfg.gdn_conv_k = gguf_int(file, pfx, "ssm.conv_kernel", cfg.gdn_conv_k);
+    cfg.indexer_q_heads = gguf_int(file, pfx, "attention.indexer.head_count", cfg.indexer_q_heads);
+    cfg.indexer_head_dim = gguf_int(file, pfx, "attention.indexer.key_length", cfg.indexer_head_dim);
+    cfg.indexer_budget = gguf_int(file, pfx, "attention.indexer.top_k", cfg.indexer_budget);
+    for (uint64_t r : gguf_u64_arr(file, pfx, "attention.compress_ratios")) {
+        if (r > 0) {
+            cfg.indexer_compress_ratio = static_cast<int>(r);
+            break;
+        }
+    }
+    const auto ple_layers = gguf_u64_arr(file, pfx, "ple.layers");
+    if (!ple_layers.empty()) {
+        cfg.ple_layer_idx = static_cast<int>(ple_layers[0]);
+        cfg.ple_ngram_size = gguf_int(file, pfx, "ple.ngram_size", cfg.ple_ngram_size);
+        cfg.ple_heads_per_ngram = gguf_int(file, pfx, "ple.heads_per_ngram", cfg.ple_heads_per_ngram);
+        cfg.ple_conv_k = gguf_int(file, pfx, "ple.conv_kernel", cfg.ple_conv_k);
+        cfg.ple_eos_token_id = gguf_int(file, pfx, "ple.eos_token_id", cfg.ple_eos_token_id);
+        cfg.ple_image_token_id = gguf_int(file, pfx, "ple.image_token_id", cfg.ple_image_token_id);
+        const int head_dim_ple = gguf_int(file, pfx, "embedding_length_per_layer_input", 0);
+        const int n_heads_ple = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram;
+        if (head_dim_ple > 0 && n_heads_ple > 0) cfg.ple_embed_dim = head_dim_ple * n_heads_ple;
+    } else {
+        cfg.ple_layer_idx = -1;
+    }
+    finalize_standard_transformer(nullptr, cfg);
+}
+
+}
+
+const Family& family() noexcept {
+    static constexpr Family k_family{
+        .id = ArchFamily::qwen4,
+        .name = "qwen4",
+        .matches_arch = &matches_arch,
+        .default_config = &default_config,
+        .parse_json = &parse_json,
+        .parse_gguf = &parse_gguf,
+        .chat_dialect = &chat_dialect,
+    };
+    return k_family;
+}
+
+}
