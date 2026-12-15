@@ -63,9 +63,9 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     weights_ = load_weights(options.model_path, model_, stream_.get());
 
     prefill_chunk_ =
-        std::clamp(profile_.prefill_chunk_tokens > 0 ? profile_.prefill_chunk_tokens : 512, 32, 512);
+        std::clamp(profile_.prefill_chunk_tokens > 0 ? profile_.prefill_chunk_tokens : 1024, 32, 1024);
     decode_arena_ = cuda::DeviceBuffer(std::size_t{64} << 20);
-    prefill_arena_ = cuda::DeviceBuffer(std::size_t{384} << 20);
+    prefill_arena_ = cuda::DeviceBuffer(std::size_t{512} << 20);
 
     // GDN recurrent/conv states, allocated once and zeroed.
     const std::size_t state_total = gdn_state_bytes(model_);
@@ -223,10 +223,14 @@ GenerateStats Qwen38Engine::generate(
     if (hit_ctx_cap) budget = std::max(0, ctx_budget);
     if (on_prefill) on_prefill(0);
 
-    // Short prompts (<=256 tokens) run as a single int8 tensor-core small-GEMM chunk (no weight
-    // dequantization); longer prompts run in 512-token bf16-GEMM chunks.
-    const int prefill_step =
-        prompt_tokens <= kernels::dense::k_small_gemm_max_m ? prompt_tokens : prefill_chunk_;
+    // Short prompts (<=256 tokens) run as a single small-GEMM/int8 chunk; longer prompts are
+    // split into evenly balanced chunks <= prefill_chunk_ so every chunk stays on the W8A8 int8
+    // GEMM path (no tiny tail chunk falling back to bf16 weight dequantization).
+    int prefill_step = prompt_tokens;
+    if (prompt_tokens > kernels::dense::k_small_gemm_max_m) {
+        const int n_chunks = (prompt_tokens + prefill_chunk_ - 1) / prefill_chunk_;
+        prefill_step = (prompt_tokens + n_chunks - 1) / n_chunks;
+    }
     for (int off = 0; off < prompt_tokens; off += prefill_step) {
         if (cancel.is_requested()) {
             stats.prefill_s = seconds_since(t0);

@@ -2,11 +2,13 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/log.h"
 #include "models/qwen38/kernels.h"
 #include "models/qwen38/prof.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace seppia::models::qwen38 {
 
@@ -299,6 +301,10 @@ void Qwen38Engine::forward(const int32_t* token_ids_dev, int tokens, int pos0, b
         head.forward(c, xr, logits);
     }
     prof_end(kProfHead, c.stream);
+    if (const char* e = std::getenv("QWEN38_PEAK"); e != nullptr && e[0] == '1') {
+        log::info("qwen38: arena peak " + std::to_string(c.total_bytes()) + " B, tokens=" +
+                  std::to_string(tokens));
+    }
 }
 
 }  // namespace seppia::models::qwen38

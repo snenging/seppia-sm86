@@ -194,7 +194,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 auto w_scales = c.alloc<float>(out_cols, 1);
                 auto x_i8 = c.alloc<int8_t>(m_pad, in_cols);
                 auto x_scales = c.alloc<float>(m_pad, 1);
-                constexpr std::size_t k_max_i32_bytes = std::size_t{48} << 20;
+                // 96 MiB of int32 staging lets every chunk up to 1024 rows run as one GEMM
+                // for the widest matrix (17408 cols), avoiding a second full weight read.
+                constexpr std::size_t k_max_i32_bytes = std::size_t{96} << 20;
                 const std::size_t row_i32_bytes =
                     static_cast<std::size_t>(out_cols) * sizeof(int32_t);
                 int m_tile = m_pad;
@@ -202,6 +204,10 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                     const int fit = static_cast<int>(k_max_i32_bytes / row_i32_bytes);
                     m_tile = std::clamp(fit & ~15, 16, m_pad);
                 }
+                // Split rows evenly when more than one tile is required.
+                const int n_tiles_m = (n + m_tile - 1) / m_tile;
+                const int tile_rows = math::align_up((n + n_tiles_m - 1) / n_tiles_m, 16);
+                m_tile = std::min(m_tile, tile_rows);
                 auto y_i32 = c.alloc<int32_t>(m_tile, out_cols);
                 Tensor<__nv_bfloat16> dst =
                     (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;

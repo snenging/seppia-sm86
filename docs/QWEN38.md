@@ -26,10 +26,11 @@ RTX 3080 20 GB, `Qwen3.8-27B-Ultimate-Heretic-...-MTP-Q4_K_M.gguf` (15.4 GiB wei
 - Startup: ~9 s (weights loaded + repacked to s8tc tiles + state + KV), `qwen38 | gguf`
   detected by `doctor`.
 - Short Chinese prompt: coherent reasoning + answer.
-- Prefill: 21-token prompt 0.069 s TTFT (~303 tok/s, INT8 small-GEMM path); 219-token prompt
-  0.236 s (~928 tok/s, W8A8 GEMM); 419-token prompt 0.287 s warm (~1,463 tok/s, was 0.550 s);
-  724-token prompt 0.525 s (~1,380 tok/s); first request after startup pays ~0.4 s one-time
-  driver module load.
+- Prefill: 21-token prompt 0.070 s TTFT (~303 tok/s, INT8 small-GEMM path); 419-token prompt
+  0.288 s warm (~1,454 tok/s, was 0.550 s); 724-token prompt 0.381 s (~1,899 tok/s, was
+  0.525 s); 1021-token prompt 0.471 s (~2,167 tok/s, one chunk); 1493-token prompt 0.773 s
+  (~1,932 tok/s); 2046-token prompt 0.951 s (~2,152 tok/s, two balanced chunks); first
+  request after startup pays ~0.4 s one-time driver module load.
 - Decode: **34.8 tok/s** steady (greedy, graph replay), up from 24.7 tok/s before the
   optimization pass (+40%); per-token stage split at ~30 ms: MLP 17.4 ms, GDN 7.6 ms,
   attention 2.3 ms, norms 1.4 ms, LM head 1.55 ms.
@@ -60,8 +61,12 @@ seppia.exe serve E:/LM_models/.../Qwen3.8-27B-...-Q4_K_M.gguf --ctx 4096 --no-vi
   sm_86 tile pin) runs the GEMM, followed by `scale_i32_to_bf16`. Set
   `QWEN38_NO_INT8_PREFILL=1` to fall back to the previous bf16 path (for A/B or bit-stable
   prefill; outputs before and after are both coherent, first reasoning tokens can differ
-  slightly due to per-row int8 rounding). Prompts ≤256 tokens run as one chunk; longer
-  prompts run in 512-token chunks.
+  slightly due to per-row int8 rounding). Prefill chunks are capped at **1024 tokens** and
+  prompts longer than that are split into **evenly balanced** chunks (e.g. 1493 → 747+746)
+  so no tiny tail chunk falls onto the slow bf16 path; the int32 GEMM staging budget was
+  raised to 96 MiB so every chunk ≤1024 runs as a single cuBLASLt GEMM for the widest
+  matrices (17408 cols), avoiding a second full weight read. `prefill_arena_` is 512 MiB
+  (peak at 1024 tokens is ~394 MB). `QWEN38_PEAK=1` logs arena peak bytes per forward.
 - **CUDA Graph decode** (`engine.cpp`, `forward.cpp`): position is passed as a device
   scalar (`dev_pos_`) to RoPE / KV pack / GQA decode, so the whole decode forward is
   captured once (after one warm step) and replayed with `cudaGraphLaunch`. Token id and
@@ -72,10 +77,12 @@ seppia.exe serve E:/LM_models/.../Qwen3.8-27B-...-Q4_K_M.gguf --ctx 4096 --no-vi
 
 Note: s8tc repack adds ~9% weight footprint (+1.45 GiB) because tiles pad 16×32 rows;
 this fits 20 GB with 24 GB cards having ample headroom. Prefill for ≥192-row chunks uses
-per-row W8A8 int8 GEMM (cuBLASLt), which is memory+compute balanced and ~3–3.6× faster
-than the earlier bf16 fallback on 3080; further gains would need block-scaled W8A8
-(closer to q4_k block scales) or a longer prefill chunk to amortize per-chunk weight
-conversion.
+per-row W8A8 int8 GEMM (cuBLASLt), ~3–3.6× faster than the earlier bf16 fallback on 3080.
+Remaining prefill cost per chunk (~470 ms at 1024 tokens) is roughly: cuBLASLt int8 GEMM
+~50%, s8tc→int8 weight dequantization ~30% (reads tiles twice for the exact row amax + writes
+int8), i32→bf16 epilogue scaling ~10%, GDN recurrence/attention ~10%. Further gains need a
+direct block-scaled W8A8 GEMM that reads s8tc tiles without the row-major int8 conversion
+(closer to q4_k/q6_k block scales, would also remove the per-row quantization drift).
 
 ## Implementation map
 
@@ -104,7 +111,7 @@ conversion.
    EXL3 loaders are not implemented for this family.
 5. **Performance**: decode is CUDA-Graphed but still dense GEMV at ~35 tok/s (memory
    bandwidth bound, ~17.3 GiB read/token); no speculative decoding yet. Prefill uses
-   W8A8 per-row int8 GEMM for chunks ≥192 tokens (512-token chunks), small-GEMM for
+   W8A8 per-row int8 GEMM in balanced ≥192-row chunks (cap 1024), small-GEMM for
    shorter chunks.
 6. **Product features**: prefix reuse/parking, logprobs, `validate`/`ppl` integration and
    checkpoint APIs are not exposed yet (engine implements `Engine` directly rather than
