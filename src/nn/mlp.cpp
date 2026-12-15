@@ -1,5 +1,6 @@
 #include "nn/mlp.h"
 
+#include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
 
@@ -46,6 +47,29 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
     if (rows <= 0 || in_cols <= 0 || hidden <= 0 || out_cols <= 0) return;
 
     const int step = detail::effective_chunk(rows, mlp.chunk_rows);
+
+    // Decode fast path: one fused gate+up+SwiGLU gemv (reads x once, quantized once).
+    if (split && mlp.act == Activation::swiglu && rows >= 1 && rows <= 8 && !norm.active() &&
+        kernels::dense::can_prepare_q8_1(mlp.fc1.w, rows) &&
+        kernels::dense::supports_gemv_swiglu(mlp.fc1.w, mlp.up.w, rows)) {
+        auto sc = c.scope();
+        auto act_buf = c.alloc<__nv_bfloat16>(rows, hidden);
+        if (!c.is_measuring()) {
+            kernels::dense::prepare_q8_1(x.data, rows, in_cols,
+                                         kernels::dense::q8_1_needs_sum(mlp.fc1.w.format), c.stream,
+                                         0);
+            (void)kernels::dense::gemv_swiglu_bf16_prepared(
+                x.data, rows, in_cols, mlp.fc1.w, mlp.up.w, act_buf.data,
+                detail::resolve_facts(mlp.fc1.facts), detail::resolve_paths(mlp.fc1.paths), c.stream,
+                0, -1);
+        }
+        if (out_kind == detail::OutKind::write_y) {
+            mlp.fc2.forward(c, act_buf, dst_buf);
+        } else {
+            mlp.fc2.add_to(c, act_buf, dst_buf);
+        }
+        return;
+    }
 
     for (int r0 = 0; r0 < rows; r0 += step) {
         auto tmp = c.scope();

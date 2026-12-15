@@ -9,12 +9,14 @@
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/qwen38/kernels.h"
+#include "models/qwen38/prof.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -61,9 +63,9 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     weights_ = load_weights(options.model_path, model_, stream_.get());
 
     prefill_chunk_ =
-        std::clamp(profile_.prefill_chunk_tokens > 0 ? profile_.prefill_chunk_tokens : 256, 32, 512);
+        std::clamp(profile_.prefill_chunk_tokens > 0 ? profile_.prefill_chunk_tokens : 512, 32, 512);
     decode_arena_ = cuda::DeviceBuffer(std::size_t{64} << 20);
-    prefill_arena_ = cuda::DeviceBuffer(std::size_t{512} << 20);
+    prefill_arena_ = cuda::DeviceBuffer(std::size_t{384} << 20);
 
     // GDN recurrent/conv states, allocated once and zeroed.
     const std::size_t state_total = gdn_state_bytes(model_);
@@ -130,6 +132,11 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     dev_tokens_ = cuda::DeviceBuffer(static_cast<std::size_t>(prefill_chunk_) * sizeof(int32_t));
     dev_logits_ = cuda::DeviceBuffer(static_cast<std::size_t>(vocab) * sizeof(float));
     dev_out_token_ = cuda::DeviceBuffer(64);
+    dev_pos_ = cuda::DeviceBuffer(64);
+    pos_host_ = cuda::PinnedHost(64);
+    tok_feed_host_ = cuda::PinnedHost(64);
+    graph_enabled_ = std::getenv("QWEN38_NO_GRAPH") == nullptr &&
+                     std::getenv("QWEN38_PROFILE") == nullptr;
     penalty_dev_ = cuda::DeviceBuffer(models::penalty_dev_bytes(vocab));
     penalty_host_ = cuda::PinnedHost(models::penalty_host_bytes());
     token_host_ = cuda::PinnedHost(64);
@@ -146,6 +153,8 @@ Qwen38Engine::~Qwen38Engine() noexcept {
     if (stream_) {
         (void)cudaStreamSynchronize(stream_.get());
     }
+    if (graph_exec_ != nullptr) (void)cudaGraphExecDestroy(graph_exec_);
+    if (graph_ != nullptr) (void)cudaGraphDestroy(graph_);
 }
 
 LiveStats Qwen38Engine::live_stats() const {
@@ -214,15 +223,18 @@ GenerateStats Qwen38Engine::generate(
     if (hit_ctx_cap) budget = std::max(0, ctx_budget);
     if (on_prefill) on_prefill(0);
 
-    // Prefill the prompt in bounded chunks; only the final chunk needs logits.
-    for (int off = 0; off < prompt_tokens; off += prefill_chunk_) {
+    // Short prompts (<=256 tokens) run as a single int8 tensor-core small-GEMM chunk (no weight
+    // dequantization); longer prompts run in 512-token bf16-GEMM chunks.
+    const int prefill_step =
+        prompt_tokens <= kernels::dense::k_small_gemm_max_m ? prompt_tokens : prefill_chunk_;
+    for (int off = 0; off < prompt_tokens; off += prefill_step) {
         if (cancel.is_requested()) {
             stats.prefill_s = seconds_since(t0);
             stats.ttft_s = stats.prefill_s;
             stats.finish = FinishReason::cancelled;
             return stats;
         }
-        const int n = std::min(prefill_chunk_, prompt_tokens - off);
+        const int n = std::min(prefill_step, prompt_tokens - off);
         CUDA_CHECK(cudaMemcpy(dev_tokens_.data(), prompt.ids.data() + off,
                               static_cast<std::size_t>(n) * sizeof(int32_t),
                               cudaMemcpyHostToDevice));
@@ -230,6 +242,7 @@ GenerateStats Qwen38Engine::generate(
                 n - 1);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+    prof_flush("prefill", stream_.get());
     const auto t_prefill = std::chrono::steady_clock::now();
     stats.prefill_s = std::chrono::duration<double>(t_prefill - t0).count();
     stats.ttft_s = stats.prefill_s;
@@ -251,6 +264,7 @@ GenerateStats Qwen38Engine::generate(
     int pos = prompt_tokens;
     int generated = 0;
     FinishReason finish = FinishReason::length;
+    bool decode_warm_ = false;
     const auto t_decode = std::chrono::steady_clock::now();
 
     for (int step = 0; step < budget; ++step) {
@@ -280,6 +294,7 @@ GenerateStats Qwen38Engine::generate(
             CUDA_CHECK(cudaMemcpyAsync(token_host_.data(), argmax_dev, sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, stream_.get()));
             CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            prof_flush("decode", stream_.get());
             tok = *reinterpret_cast<const int32_t*>(token_host_.data());
         }
 
@@ -307,9 +322,41 @@ GenerateStats Qwen38Engine::generate(
             finish = FinishReason::ctx_limit;
             break;
         }
-        CUDA_CHECK(cudaMemcpy(dev_tokens_.data(), &tok, sizeof(int32_t),
-                              cudaMemcpyHostToDevice));
-        forward(static_cast<const int32_t*>(dev_tokens_.data()), 1, pos, true, 0);
+        *reinterpret_cast<int32_t*>(tok_feed_host_.data()) = tok;
+        *reinterpret_cast<int64_t*>(pos_host_.data()) = pos;
+        CUDA_CHECK(cudaMemcpyAsync(dev_tokens_.data(), tok_feed_host_.data(), sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dev_pos_.data(), pos_host_.data(), sizeof(int64_t),
+                                   cudaMemcpyHostToDevice, stream_.get()));
+        if (graph_enabled_ && graph_ready_) {
+            CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream_.get()));
+        } else if (graph_enabled_ && decode_warm_) {
+            CUDA_CHECK(cudaStreamBeginCapture(stream_.get(), cudaStreamCaptureModeThreadLocal));
+            forward(static_cast<const int32_t*>(dev_tokens_.data()), 1, 0, true, 0, true);
+            cudaGraph_t graph = nullptr;
+            const cudaError_t end_err = cudaStreamEndCapture(stream_.get(), &graph);
+            if (end_err == cudaSuccess) {
+                graph_ = graph;
+                const cudaError_t inst_err = cudaGraphInstantiate(&graph_exec_, graph_, 0);
+                if (inst_err == cudaSuccess) {
+                    graph_ready_ = true;
+                    CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream_.get()));
+                } else {
+                    (void)cudaGetLastError();
+                    (void)cudaGraphDestroy(graph_);
+                    graph_ = nullptr;
+                    graph_enabled_ = false;
+                    forward(static_cast<const int32_t*>(dev_tokens_.data()), 1, 0, true, 0, true);
+                }
+            } else {
+                (void)cudaGetLastError();
+                graph_enabled_ = false;
+                forward(static_cast<const int32_t*>(dev_tokens_.data()), 1, 0, true, 0, true);
+            }
+        } else {
+            forward(static_cast<const int32_t*>(dev_tokens_.data()), 1, pos, true, 0, false);
+            decode_warm_ = true;
+        }
         ++pos;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));

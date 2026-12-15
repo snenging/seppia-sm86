@@ -488,6 +488,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen38/forward.cpp
     src/models/qwen38/kernels.cu
     src/models/qwen38/load.cpp
+    src/models/qwen38/prof.cpp
   )
   target_link_libraries(seppia_model_qwen38 PUBLIC
     seppia_model_qwen38_host

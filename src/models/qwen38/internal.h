@@ -107,11 +107,12 @@ class Qwen38Engine final : public Engine {
 
   private:
     void forward(const int32_t* token_ids_dev, int tokens, int pos0, bool want_logits,
-                 int logits_row);
+                 int logits_row, bool pos_dev_mode = false);
     void gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int tokens,
                    nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> out);
     void full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_i, int tokens, int pos0,
-                         nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> out);
+                         bool pos_dev_mode, nn::Tensor<const __nv_bfloat16> x,
+                         nn::Tensor<__nv_bfloat16> out);
     void mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                    nn::Tensor<__nv_bfloat16> h);
     int device_index_ = 0;
@@ -141,6 +142,13 @@ class Qwen38Engine final : public Engine {
     cuda::DeviceBuffer dev_tokens_;
     cuda::DeviceBuffer dev_logits_;
     cuda::DeviceBuffer dev_out_token_;
+    cuda::DeviceBuffer dev_pos_;
+    cuda::PinnedHost pos_host_;
+    cuda::PinnedHost tok_feed_host_;
+    cudaGraphExec_t graph_exec_ = nullptr;
+    cudaGraph_t graph_ = nullptr;
+    bool graph_ready_ = false;
+    bool graph_enabled_ = true;
     cuda::DeviceBuffer penalty_dev_;
     cuda::PinnedHost penalty_host_;
     cuda::PinnedHost token_host_;

@@ -111,8 +111,33 @@ weights::Dense load_dense_impl(checkpoint::Bundle& bundle, Weights& w, std::stri
 }
 
 weights::Dense load_dense(checkpoint::Bundle& bundle, Weights& w, std::string_view name, int rows,
-                          int cols, Stream stream, bool to_bf16 = false) {
-    return load_dense_impl(bundle, w, name, rows, cols, to_bf16, stream);
+                          int cols, Stream stream, bool to_bf16 = false, bool allow_s8tc = true) {
+    if (to_bf16 || !allow_s8tc) return load_dense_impl(bundle, w, name, rows, cols, to_bf16, stream);
+    const checkpoint::TensorInfo& ti = bundle.require(name);
+    if (ti.storage == weights::Storage::bf16 || ti.storage == weights::Storage::f16 ||
+        ti.storage == weights::Storage::f32) {
+        return load_dense_impl(bundle, w, name, rows, cols, to_bf16, stream);
+    }
+    const std::optional<weights::DenseFormat> fmt = model::storage_to_dense(ti.storage);
+    SEPPIA_CHECK(fmt.has_value(), "qwen38: unsupported dense storage for " + std::string(name));
+    SEPPIA_CHECK(*fmt != weights::DenseFormat::q8_0,
+                 "qwen38: raw q8_0 tensor load not implemented yet for " + std::string(name));
+    const std::size_t s8_bytes =
+        kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols);
+    if (s8_bytes == 0) return load_dense_impl(bundle, w, name, rows, cols, false, stream);
+    const std::optional<std::size_t> expect = weights::storage_bytes(ti.storage, cols, rows);
+    SEPPIA_CHECK(expect.has_value() && *expect == ti.bytes,
+                 "qwen38: quantized tensor size mismatch for " + std::string(name));
+    cuda::DeviceBuffer raw(ti.bytes);
+    CUDA_CHECK(cudaMemcpyAsync(raw.data(), ti.data, ti.bytes, cudaMemcpyHostToDevice, stream));
+    void* dst = alloc_bytes(w, s8_bytes);
+    kernels::dense::repack_to_s8tc(raw.data(), *fmt, rows, cols, dst, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return weights::Dense{.data = dst,
+                          .rows = rows,
+                          .cols = cols,
+                          .format = *fmt,
+                          .layout = weights::DenseLayout::s8tc_16x32};
 }
 
 const float* load_f32(checkpoint::Bundle& bundle, Weights& w, std::string_view name,
@@ -168,7 +193,7 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, c
 
     w->final_norm = load_f32(bundle, *w, "output_norm.weight", static_cast<std::size_t>(hidden),
                              false, stream);
-    w->embed = load_dense(bundle, *w, "token_embd.weight", vocab, hidden, stream);
+    w->embed = load_dense(bundle, *w, "token_embd.weight", vocab, hidden, stream, false, false);
     w->lm_head = load_dense(bundle, *w, "output.weight", vocab, hidden, stream);
 
     w->layers.resize(static_cast<std::size_t>(layers));

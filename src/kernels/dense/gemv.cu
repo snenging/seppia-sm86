@@ -1075,7 +1075,7 @@ bool prefer_int8_m1_tc(const gpu::Facts& facts, const gpu::Paths& paths, bool al
 
 constexpr int k_q8_max_inputs = 3;
 constexpr int k_q8_max_m = 8;
-constexpr int k_q8_max_blocks = 512;
+constexpr int k_q8_max_blocks = 576;
 constexpr int k_q8_slot_blocks = k_q8_max_m * k_q8_max_blocks;
 constexpr int k_q8_splitk = 8;
 constexpr int k_q8_splitk_max_tiles = 32;
@@ -2825,8 +2825,9 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
     if (rows <= 0 || rows > k_max_decode_m) return false;
     if (!is_native_format(w.format)) return true;
     return w.cols == 256 || w.cols == 512 || w.cols == 2048 || w.cols == 2304 ||
-           w.cols == 3072 || w.cols == 4096 || w.cols == 6144 || w.cols == 6912 ||
-           w.cols == 8192 || w.cols == 9216 || w.cols == 10240;
+           w.cols == 3072 || w.cols == 4096 || w.cols == 5120 || w.cols == 6144 ||
+           w.cols == 6912 || w.cols == 8192 || w.cols == 9216 || w.cols == 10240 ||
+           w.cols == 17408;
 }
 
 namespace {
@@ -3919,6 +3920,10 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         dispatch_gemv<9216, 0, 16, k_mma_u_q, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else if (k == 10240) {
         dispatch_gemv<10240, 0, 8, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 5120) {
+        dispatch_gemv<5120, 256, 8, 2, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 17408) {
+        dispatch_gemv<17408, 256, 8, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else {
         SEPPIA_CHECK(!is_native_format(w.format), "dense::gemv: unsupported native k");
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;

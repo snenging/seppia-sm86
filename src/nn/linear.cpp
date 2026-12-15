@@ -49,8 +49,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         step >= 64 && out_cols >= 64 && in_cols >= 256 && (in_cols % 16) == 0;
     const int fp8_n_pad = use_native_fp8 ? math::align_up(out_cols, 16) : out_cols;
     const bool pad_fp8_n = use_native_fp8 && (fp8_n_pad != out_cols);
+    const bool use_small_gemm = !use_gemv && kernels::dense::supports_small_gemm_q8(lin.w, step);
     const bool need_dequant =
-        !use_gemv && !use_native_fp8 &&
+        !use_gemv && !use_native_fp8 && !use_small_gemm &&
         (lin.w.format != weights::DenseFormat::bf16 || lin.w.row_map != nullptr);
     const bool pad_bf16_n =
         !use_gemv && !use_native_fp8 && (out_cols % 8) != 0 && step >= 16 && out_cols <= 1024 &&
@@ -144,6 +145,11 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             if (lin.w.format == weights::DenseFormat::exl3) {
                 kernels::dense::exl3_gemv(in.data, n, lin.w, y_f32.data, nullptr, exl3_ws.data,
                                           exl3_ws.bytes, facts.sms, c.stream);
+            } else if (out_kind == detail::OutKind::write_y && !lin.has_bias()) {
+                // Decode fast path: gemv straight into bf16 (no float staging + convert pass).
+                kernels::dense::gemv_bf16(in.data, n, in_cols, lin.w, slice_dst.data, facts, paths,
+                                          c.stream);
+                continue;
             } else {
                 kernels::dense::gemv(in.data, n, in_cols, lin.w, y_f32.data, facts, paths, c.stream);
             }
@@ -158,6 +164,29 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 add_inplace(c, slice_dst, y_tmp);
             } else {
                 kernels::norm::add_f32_to_bf16(slice_dst.data, y_f32.data, y_f32.numel(), c.stream);
+            }
+            continue;
+        }
+
+        if (use_small_gemm && n == step) {
+            auto sm_ws = c.alloc_ws(kernels::dense::small_gemm_q8_scratch_bytes(n, in_cols));
+            if (c.is_measuring()) continue;
+            if (out_kind == detail::OutKind::write_y) {
+                kernels::dense::small_gemm_bf16(in.data, n, in_cols, lin.w, slice_dst.data,
+                                                sm_ws.data, sm_ws.bytes, false, facts, paths,
+                                                c.stream);
+                if (lin.has_bias()) {
+                    kernels::norm::add_bias(slice_dst.data, lin.bias, n, out_cols, c.stream);
+                }
+            } else {
+                auto tmp_bf = c.alloc<__nv_bfloat16>(n, out_cols);
+                kernels::dense::small_gemm_bf16(in.data, n, in_cols, lin.w, tmp_bf.data,
+                                                sm_ws.data, sm_ws.bytes, false, facts, paths,
+                                                c.stream);
+                if (lin.has_bias()) {
+                    kernels::norm::add_bias(tmp_bf.data, lin.bias, n, out_cols, c.stream);
+                }
+                add_inplace(c, slice_dst, tmp_bf);
             }
             continue;
         }

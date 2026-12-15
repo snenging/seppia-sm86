@@ -2254,7 +2254,7 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
             launch_s8tc_gemv_bt<Fmt, 1, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
         } else if (m <= 16) {
             launch_s8tc_gemv_bt<Fmt, 2, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
-        } else if (m > 64 && n_tiles >= sms && n_tiles <= 256) {
+        } else if (m > 64 && n_tiles >= sms) {
             launch_s8tc_gemv_bt<Fmt, 8, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
         } else {
             launch_s8tc_gemv_bt<Fmt, 4, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);

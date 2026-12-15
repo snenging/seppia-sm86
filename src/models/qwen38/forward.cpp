@@ -3,6 +3,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "models/qwen38/kernels.h"
+#include "models/qwen38/prof.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -84,7 +85,8 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
 }
 
 void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_i, int tokens,
-                                   int pos0, nn::Tensor<const __nv_bfloat16> x,
+                                   int pos0, bool pos_dev_mode,
+                                   nn::Tensor<const __nv_bfloat16> x,
                                    nn::Tensor<__nv_bfloat16> out) {
     const int q_heads = model_.q_heads;
     const int kv_heads = model_.kv_heads;
@@ -123,8 +125,10 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
     ra.kv_heads = kv_heads;
     ra.q_row_stride = q_dim;
     ra.k_row_stride = kv_dim;
-    ra.pos_offset = pos0;
-    ra.positions = nullptr;
+    const int64_t* const pos_dev_ptr =
+        pos_dev_mode ? static_cast<const int64_t*>(dev_pos_.data()) : nullptr;
+    ra.pos_offset = pos_dev_mode ? 0 : pos0;
+    ra.positions = pos_dev_ptr;
     ra.pos_stride = 1;
     ra.params.theta = model_.rope_theta;
     ra.params.head_dim = head_dim;
@@ -140,7 +144,7 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
     pk.v = v.data;
     pk.tokens = tokens;
     pk.pos0 = pos0;
-    pk.pos_dev = nullptr;
+    pk.pos_dev = pos_dev_ptr;
     pk.k_cache = k_cache;
     pk.v_cache = v_cache;
     pk.shape = shape;
@@ -164,7 +168,7 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
         dec.k_cache = k_cache;
         dec.v_cache = v_cache;
         dec.pos0 = pos0;
-        dec.pos_dev = nullptr;
+        dec.pos_dev = pos_dev_ptr;
         dec.max_ctx_tokens = max_ctx_;
         dec.selected_blocks = nullptr;
         dec.top_blocks = 0;
@@ -192,7 +196,7 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
         pre.v_cache = v_cache;
         pre.tokens = tokens;
         pre.pos0 = pos0;
-        pre.pos_dev = nullptr;
+        pre.pos_dev = pos_dev_mode ? pos_dev_ptr : nullptr;
         pre.kv_len = kv_len;
         pre.selected_blocks = nullptr;
         pre.top_blocks = 0;
@@ -227,7 +231,7 @@ void Qwen38Engine::mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<cons
 }
 
 void Qwen38Engine::forward(const int32_t* token_ids_dev, int tokens, int pos0, bool want_logits,
-                           int logits_row) {
+                           int logits_row, bool pos_dev_mode) {
     const int hidden = model_.hidden;
     const int layers = model_.num_layers;
     nn::Ctx c = nn::Ctx::over(tokens == 1 ? decode_arena_.data() : prefill_arena_.data(),
@@ -239,24 +243,32 @@ void Qwen38Engine::forward(const int32_t* token_ids_dev, int tokens, int pos0, b
     nn::Embedding emb{};
     emb.table = weights_->embed;
     emb.paths = &paths_;
+    prof_begin(c.stream);
     emb.forward(c, token_ids_dev, tokens, h);
+    prof_end(kProfEmbed, c.stream);
 
     for (int il = 0; il < layers; ++il) {
         auto ls = c.scope();
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
         auto x = c.alloc<__nv_bfloat16>(tokens, hidden);
+        prof_begin(c.stream);
         kernels::norm::rms_norm(h.data, lw.attn_norm, tokens, hidden, model_.rms_norm_eps,
                                 x.data, c.stream);
+        prof_end(kProfNorm, c.stream);
 
         auto mix = c.alloc<__nv_bfloat16>(tokens, hidden);
+        prof_begin(c.stream);
         if (lw.full) {
-            full_attn_layer(c, lw, full_idx(il), tokens, pos0,
+            full_attn_layer(c, lw, full_idx(il), tokens, pos0, pos_dev_mode,
                             nn::Tensor<const __nv_bfloat16>{x.data, tokens, hidden}, mix);
+            prof_end(kProfAttn, c.stream);
         } else {
             const int gi = gdn_idx(il);
             gdn_layer(c, lw, gi, tokens, nn::Tensor<const __nv_bfloat16>{x.data, tokens, hidden},
                       mix);
+            prof_end(kProfGdn, c.stream);
         }
+        prof_begin(c.stream);
         kernels::norm::add_inplace(h.data, mix.data,
                                    static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden),
                                    c.stream);
@@ -264,10 +276,14 @@ void Qwen38Engine::forward(const int32_t* token_ids_dev, int tokens, int pos0, b
         auto x2 = c.alloc<__nv_bfloat16>(tokens, hidden);
         kernels::norm::rms_norm(h.data, lw.post_norm, tokens, hidden, model_.rms_norm_eps,
                                 x2.data, c.stream);
+        prof_end(kProfNorm, c.stream);
+        prof_begin(c.stream);
         mlp_layer(c, lw, nn::Tensor<const __nv_bfloat16>{x2.data, tokens, hidden}, h);
+        prof_end(kProfMlp, c.stream);
     }
 
     auto hn = c.alloc<__nv_bfloat16>(tokens, hidden);
+    prof_begin(c.stream);
     kernels::norm::rms_norm(h.data, weights_->final_norm, tokens, hidden, model_.rms_norm_eps,
                             hn.data, c.stream);
 
@@ -282,6 +298,7 @@ void Qwen38Engine::forward(const int32_t* token_ids_dev, int tokens, int pos0, b
         head.paths = &paths_;
         head.forward(c, xr, logits);
     }
+    prof_end(kProfHead, c.stream);
 }
 
 }  // namespace seppia::models::qwen38
