@@ -231,6 +231,134 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
     }
 
+    if (const char* pb = std::getenv("QWEN38_PBENCH"); pb != nullptr && pb[0] == '1') {
+        struct Case {
+            const weights::Dense* w;
+            const char* tag;
+            int layers;
+        };
+        const LayerWeights& gdn_lw = weights_->layers[0];
+        const LayerWeights& full_lw = weights_->layers[k_full_interval - 1];
+        const Case cases[] = {
+            {&gdn_lw.gdn.qkv, "gdn_qkv", k_gdn_layers},
+            {&gdn_lw.gdn.z, "gdn_z", k_gdn_layers},
+            {&gdn_lw.gdn.out, "gdn_out", k_gdn_layers},
+            {&full_lw.attn.q, "attn_qg", k_full_layers},
+            {&full_lw.attn.k, "attn_k", k_full_layers},
+            {&full_lw.attn.v, "attn_v", k_full_layers},
+            {&full_lw.attn.o, "attn_out", k_full_layers},
+            {&gdn_lw.mlp.gate, "mlp_gate", k_layers},
+            {&gdn_lw.mlp.up, "mlp_up", k_layers},
+            {&gdn_lw.mlp.down, "mlp_down", k_layers},
+        };
+        struct Stats {
+            double deq, quant, gemm;
+        };
+        auto run_case = [&](const Case& cs, int M, int reps, bool measure, Stats* out) {
+            const weights::Dense& w = *cs.w;
+            const int N = w.rows;
+            const int K = w.cols;
+            cuda::DeviceBuffer w_i8(static_cast<std::size_t>(N) * K);
+            cuda::DeviceBuffer w_sc(static_cast<std::size_t>(N) * sizeof(float));
+            cuda::DeviceBuffer x_bf(static_cast<std::size_t>(M) * K * sizeof(__nv_bfloat16));
+            cuda::DeviceBuffer x_i8(static_cast<std::size_t>(M) * K);
+            cuda::DeviceBuffer x_sc(static_cast<std::size_t>(M) * sizeof(float));
+            cuda::DeviceBuffer y_bf(static_cast<std::size_t>(M) * N * sizeof(__nv_bfloat16));
+            CUDA_CHECK(cudaMemsetAsync(x_bf.data(), 0x3e, x_bf.bytes(), stream_.get()));
+            auto measure_fn = [&](auto&& fn) {
+                cudaEvent_t a = nullptr, b = nullptr;
+                CUDA_CHECK(cudaEventCreate(&a));
+                CUDA_CHECK(cudaEventCreate(&b));
+                CUDA_CHECK(cudaEventRecord(a, stream_.get()));
+                for (int i = 0; i < reps; ++i) fn();
+                CUDA_CHECK(cudaEventRecord(b, stream_.get()));
+                CUDA_CHECK(cudaEventSynchronize(b));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+                CUDA_CHECK(cudaEventDestroy(a));
+                CUDA_CHECK(cudaEventDestroy(b));
+                return static_cast<double>(ms) / reps;
+            };
+            auto deq_fn = [&] {
+                kernels::dense::dequant_int8_rows(w, static_cast<int8_t*>(w_i8.data()),
+                                                  static_cast<float*>(w_sc.data()), stream_.get());
+            };
+            auto quant_fn = [&] {
+                kernels::dense::quantize_act_int8(x_bf.data(), 1, M, M, K,
+                                                  static_cast<int8_t*>(x_i8.data()),
+                                                  static_cast<float*>(x_sc.data()), stream_.get());
+            };
+            auto gemm_fn = [&] {
+                kernels::dense::w8a8_gemm(
+                    kernels::dense::W8A8Gemm{
+                        .x_i8 = x_i8.data(), .ldx = K, .w_i8 = w_i8.data(), .ldw = K,
+                        .x_scales = static_cast<const float*>(x_sc.data()),
+                        .w_scales = static_cast<const float*>(w_sc.data()),
+                        .y_bf16 = y_bf.data(), .ldy = N, .m = M, .n = N, .k = K,
+                        .w_sign_mag = false,
+                    },
+                    facts_, stream_.get());
+            };
+            deq_fn();
+            quant_fn();
+            CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            constexpr int kBlocks = 5;
+            double deq[kBlocks], q[kBlocks], gemm[kBlocks];
+            for (int blk = 0; blk < kBlocks; ++blk) {
+                deq[blk] = measure_fn(deq_fn);
+                q[blk] = measure_fn(quant_fn);
+                gemm[blk] = measure_fn(gemm_fn);
+            }
+            auto median = [](double* v, int n) {
+                std::sort(v, v + n);
+                return v[n / 2];
+            };
+            const double md = median(deq, kBlocks);
+            const double mq = median(q, kBlocks);
+            const double mg = median(gemm, kBlocks);
+            if (measure) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "pbench M=%d %-9s N=%5d K=%5d dequant=%.3fms quant=%.3fms gemm=%.3fms "
+                              "(deq/gemm=%.2f, %.0f GB/s deq)",
+                              M, cs.tag, N, K, md, mq, mg, md / mg,
+                              (static_cast<double>(N) * K * 1.5) / (md * 1e6));
+                log::info(buf);
+            }
+            if (out) {
+                out->deq = md;
+                out->quant = mq;
+                out->gemm = mg;
+            }
+        };
+        // Burn-in to lift the GPU out of idle clocks before timing (several seconds of steady work).
+        for (int pass = 0; pass < 8; ++pass) {
+            for (const Case& cs : cases) run_case(cs, 1024, 25, false, nullptr);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+        const int m_values[] = {1024, 2048};
+        for (const int M : m_values) {
+            double tot_deq = 0.0, tot_q = 0.0, tot_gemm = 0.0;
+            for (const Case& cs : cases) run_case(cs, M, 10, false, nullptr);
+            for (const Case& cs : cases) {
+                Stats st{};
+                run_case(cs, M, 20, true, &st);
+                tot_deq += cs.layers * st.deq;
+                tot_q += cs.layers * st.quant;
+                tot_gemm += cs.layers * st.gemm;
+            }
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "pbench summary M=%d: dequant=%.1fms quant=%.1fms gemm=%.1fms "
+                          "dequant_share=%.1f%% total=%.1fms",
+                          M, tot_deq, tot_q, tot_gemm,
+                          100.0 * (tot_deq + tot_q) / (tot_deq + tot_q + tot_gemm),
+                          tot_deq + tot_q + tot_gemm);
+            log::info(buf);
+            CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+        }
+    }
+
     ready_s_ = seconds_since(t_start);
     log::info("qwen38: ready (" + std::string(facts_.name.data()) + ", " +
               std::to_string(max_ctx_) + " ctx, kv=" + std::string(kv::name_of(kv_fmt_)) + ")");

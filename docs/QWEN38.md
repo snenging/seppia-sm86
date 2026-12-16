@@ -94,8 +94,41 @@ Qwen3.8 model layer and re-applies only the minimal delta needed on the new base
 - `QWEN38_GEMVBENCH=1`: startup microbenchmark of `gemv_bf16` / `gemv_f32` /
   `gemv_bf16_prepared` on `mlp_gate` (17408×5120), `mlp_down` (5120×17408),
   `gdn_qkv` (10240×5120), `gdn_z` (6144×5120).
+- `QWEN38_PBENCH=1`: startup prefill microbenchmark over the 10 projection shapes
+  (weighted by 48 GDN + 16 full-attention layers) at M=1024 and M=2048: logs
+  `dequant_int8_rows`, `quantize_act_int8` and `w8a8_gemm` times and the weighted
+  totals (about 5 s of burn-in first to lift GPU clocks).
 - Graph capture status is logged: `qwen38: CUDA graph captured` or a warning with the
   CUDA error string.
+
+## Prefill dequant/GEMM split (measured 2026-12-16, RTX 3080 20 GB)
+
+`QWEN38_PBENCH=1` measures the ten Qwen3.8 projection shapes weighted by their layer
+counts (48 GDN + 16 full-attention layers, 24.33B projection weights):
+
+| M | `dequant_int8_rows` | `quantize_act_int8` | `w8a8_gemm` | dequant+quant share |
+|---:|---:|---:|---:|---:|
+| 1024 | 124.2 ms | 17.5 ms | 256.1 ms | 35.6% (of 397.8 ms projections) |
+| 2048 | 124.7 ms | 33.9 ms | 520.4 ms | 23.4% (of 678.9 ms projections) |
+
+- Dequant cost is constant per chunk (weights don't depend on M) and hits ~330 GB/s
+  effective (reads s8tc twice: amax pass + write pass, writes 4-byte words with
+  half-sector stores). GEMM achieves ~194 TOPS (≈82% of the 3080's 238 TOPS INT8
+  peak) at both sizes.
+- Real profiles (`QWEN38_PROFILE=1`, ~890-token prompt, steady burst): gdn+attn+mlp =
+  412 ms of which dequant+quant ≈ 141 ms (~34%); the remaining ~20 ms/layer across
+  stages is attention/GDN/conv/SwiGLU/residual kernels. At ~900–1024 tokens dequant
+  is ~30–33% of prefill wall; at a full 2048-token chunk it is ~21%.
+- Decision on MMQ-style in-GEMM k-quant decode (Basalt/llama.cpp style): **rejected**.
+  Ampere has no block-scaled MMA, so per-32-K-block scales force an fp32 epilogue per
+  mma (llama.cpp MMQ does the same); our earlier block-scaled W8A8 experiment
+  measured ~2× tensor time, which eats the 124 ms dequant saving.
+- Viable path instead: fuse s8tc→int8 decode into the W8A8 GEMM's weight-tile load
+  (single precomputed per-row amax scale keeps the clean one-scale epilogue; no
+  124 ms staging pass and no int8 global round-trip), and/or first cut the dequant
+  kernel itself (precompute per-row scales at load to make it single-pass, vectorize
+  16-byte stores). Expected: ~60–90 ms saved per chunk (~15–20% of ~900-token prefill,
+  ~8–10% at 2048).
 
 ## History / what the v0.6.4 fork contributed (retained in `main`)
 
