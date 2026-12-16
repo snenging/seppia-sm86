@@ -378,8 +378,9 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
     if (rows <= 0 || rows > k_max_decode_m) return false;
     if (!is_native_format(w.format)) return true;
     return w.cols == 256 || w.cols == 512 || w.cols == 2048 || w.cols == 2304 ||
-           w.cols == 3072 || w.cols == 4096 || w.cols == 6144 || w.cols == 6912 ||
-           w.cols == 8192 || w.cols == 9216 || w.cols == 10240;
+           w.cols == 3072 || w.cols == 4096 || w.cols == 5120 || w.cols == 6144 ||
+           w.cols == 6912 || w.cols == 8192 || w.cols == 9216 || w.cols == 10240 ||
+           w.cols == 17408;
 }
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,

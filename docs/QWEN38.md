@@ -1,0 +1,138 @@
+# Qwen3.8-27B dense support (on Seppia v0.7.0)
+
+This fork adds a **text-only, all-weights-in-VRAM** engine path for Qwen3.8-27B (HF
+`Qwen3_5ForCausalLM`, GGUF architecture `qwen35`) on top of **Seppia v0.7.0**
+(upstream `b6953c6`, imported as commit `3e4ed5d`).
+
+## What works
+
+- GGUF loading (single-file or split GGUF) for Qwen3.8-27B:
+  - 64 layers: 48 Gated DeltaNet layers + 16 gated full-attention layers (interval 4)
+  - hidden 5120, FFN 17408 (dense SwiGLU), vocab 248320
+  - GDN 16 QK heads / 48 V heads / head_dim 128 / conv_k 4
+  - full attention 24 Q / 4 KV / head_dim 256, Q+gate interleaved, per-head QK RMSNorm,
+    partial RoPE (rotary_dim 64, theta 1e7)
+  - MTP layer (`nextn_predict_layers=1`, block 64) is skipped
+- Dense weights stay resident in VRAM; KV cache uses the generic GQA kernels in
+  `fp8` (default) or `bf16` mode. GDN recurrent/conv state (~150 MiB) is fixed-size.
+- Seppia HTTP server (`seppia serve`), OpenAI-compatible chat completions, greedy and
+  temperature sampling, repetition/presence/frequency penalties and logit bias via the
+  shared `LogitModifier`; stop ids, callbacks and cancellation are supported.
+- The Qwen3.8 engine is hooked into `seppia::open_engine()` by checking
+  `models::detect_model()`; other families continue to use the upstream `LiveEngine`.
+
+## Verified locally (v0.7.0 baseline)
+
+RTX 3080 20 GB, `Qwen3.8-27B-Ultimate-Heretic-...-MTP-Q4_K_M.gguf` (15.4 GiB weights,
+17,288 MiB after s8tc repack), `--ctx 4096 --quant kv=fp8`:
+
+- Startup: ~10 s load + repack, ~20 s to ready banner on v0.7.0.
+- Correctness: `7*8 -> 56`, France capital -> `Paris`, clear-sky color -> `Blue`,
+  Chinese self-introduction coherent (reasoning content + final answer).
+- Decode: **34.0–34.2 tok/s** steady (greedy, CUDA Graph replay), matching the previous
+  v0.6.4-fork level (~34.8 tok/s) within measurement noise.
+- Prefill (steady clocks, request burst):
+  - 21–23-token prompt: ~70 ms TTFT (~300–328 tok/s, small-GEMM path)
+  - 916-token prompt: 0.461 s (~1,988 tok/s)
+  - 1,277-token prompt: 0.547–0.560 s (~2,280–2,340 tok/s)
+  - 2,419-token prompt (2 balanced chunks of ~1,210): 1.532 s (~1,579 tok/s)
+- Sequential requests on the same server work (GDN state is reset per request).
+
+Example:
+
+```powershell
+seppia.exe serve E:/LM_models/.../Qwen3.8-27B-...-Q4_K_M.gguf --ctx 4096 --no-vision --kv-grow off --quant kv=fp8
+```
+
+## Migration from the v0.6.4 fork
+
+Upstream v0.7.0 refactored dense kernels and the model layer heavily; this port keeps the
+Qwen3.8 model layer and re-applies only the minimal delta needed on the new base:
+
+- **Moved as-is**: `src/models/qwen38/` (arch/config probe, GGUF loader, forward, engine
+  with CUDA Graph decode + adaptive prefill chunk/arena, kernels, profiler) and
+  `src/kernels/gdn/norm_gated_silu.cu` (GDN output gate uses **SiLU**; upstream's
+  `rms_norm_gated_sigmoid*` stays untouched for other families). `gdn.h` declares
+  `rms_norm_gated_silu`.
+- **Registration**: `ArchFamily::qwen38` in `models/common/model.h`, family entry in
+  `models/common/registry.cpp`, `seppia::open_engine()` interception in
+  `src/engine/live.cpp`, and CMake targets `seppia_model_qwen38_host` /
+  `seppia_model_qwen38`. `seppia_model_qwen38_host` is linked by
+  `seppia_models_common_host` (private) and `seppia_engine_host`; `seppia_model_qwen38`
+  is linked by `seppia_engine_cuda`.
+- **Prefill without full-matrix dequant**:
+  - ≥128-row chunks use upstream v0.7.0 native `nn::Linear` W8A8 path:
+    `dequant_int8_rows` (s8tc → row-major int8 + per-row scale) → `quantize_act_int8`
+    → fused sm_86+ `w8a8_gemm` (`mma.m16n8k32.s8`, fused scale + bf16 epilogue). This
+    replaces the v0.6.4 fork's cuBLASLt-based W8A8 path.
+  - 9..127-row chunks are routed back to `small_gemm_bf16` (s8tc GEMV tiles) in
+    `nn/linear.cpp`; otherwise v0.7.0 falls back to full bf16 weight dequantization
+    (~4× slower short-prompt TTFT).
+- **Decode fast paths restored in `nn`**:
+  - `nn/linear.cpp`: when a GEMV writes the final output without bias, call
+    `gemv_bf16` directly (no float scratch + `f32_to_bf16` pass).
+  - `nn/mlp.cpp`: the fork preserves the fused gate+up+SwiGLU GEMV
+    (`prepare_q8_1` + `gemv_swiglu_bf16_prepared`, s8tc branch) for rows 1..8.
+- **Shape support**: `k_q8_max_blocks` 512 → 576 (`gemv_common.cuh`); native GEMV
+  accepts `cols == 5120` / `17408` (`gemv.cu` `supports_gemv` and `gemv_native.cu`
+  dispatch). These are required for hidden 5120 / FFN 17408.
+- **Engine API updates for v0.7.0**: `Engine::generate` callback `on_prefill` now takes
+  `(int reused_tokens, int cache_created_tokens)`; `LiveStats` fields stay compatible.
+- **Unchanged from the v0.6.4 fork**: adaptive prefill chunk (up to 2048) and arena
+  sizing (224 MiB + 205 KiB/token, chosen from free VRAM after KV allocation), GDN
+  state reset per request, balanced multi-chunk prompt split, CUDA Graph decode with
+  device position scalar.
+
+## Debug switches
+
+- `QWEN38_NO_GRAPH=1`: disable CUDA Graph decode capture (eager forward; also disabled
+  when `QWEN38_PROFILE=1`).
+- `QWEN38_PROFILE=1`: per-stage timing (embed/norm/gdn/attn/mlp/head) per token, synced
+  at each stage boundary (adds runtime overhead; for breakdowns only).
+- `QWEN38_PEAK=1`: log prefill arena peak bytes per forward.
+- `QWEN38_STATS=1`: log engine-side per-request `prefill/decode` seconds and tok/s.
+- `QWEN38_GEMVBENCH=1`: startup microbenchmark of `gemv_bf16` / `gemv_f32` /
+  `gemv_bf16_prepared` on `mlp_gate` (17408×5120), `mlp_down` (5120×17408),
+  `gdn_qkv` (10240×5120), `gdn_z` (6144×5120).
+- Graph capture status is logged: `qwen38: CUDA graph captured` or a warning with the
+  CUDA error string.
+
+## History / what the v0.6.4 fork contributed (retained in `main`)
+
+The earlier fork (`main`, commit `4ad8f9a`) achieved prefill improvements with a
+hand-written W8A8 path (`s8tc_dequant_int8_rows` + cuBLASLt int8 GEMM + i32→bf16
+scaling) and adaptive chunk up to 2048 tokens. On v0.7.0 the same prefill outcome is
+provided by upstream's fused `w8a8_gemm`, and the adaptive chunk/arena logic in
+`src/models/qwen38/engine.cpp` is kept unchanged. Experiments rejected in that
+milestone (block-scaled self-written W8A8, multi-stream dequant/GEMM overlap, SMEM
+coalesced dequant store) remain documented in git history under `main`.
+
+## Implementation map
+
+- `src/models/qwen38/arch.h` — dimensions, layer schedule, default `ModelConfig`.
+- `src/models/qwen38/probe.cpp` — `qwen35` / `qwen3_5` family detection, JSON and GGUF config.
+- `src/models/qwen38/load.cpp` — GGUF weight loading into `weights::Dense`, norm vectors
+  (GGUF stores offset RMSNorm `1+w` already baked), small alpha/beta projections dequantized to BF16.
+- `src/models/qwen38/forward.cpp` — eager forward: embedding, GDN layers, gated GQA layers,
+  dense SwiGLU MLP, final norm, LM head.
+- `src/models/qwen38/engine.cpp` — `Engine` implementation (chunked prefill, decode loop,
+  sampling/penalties, context auto-fit, CUDA Graph decode, debug switches).
+- `src/models/qwen38/kernels.cu` — Q extraction (from interleaved Q+gate) with per-head RMSNorm.
+- `src/kernels/gdn/norm_gated_silu.cu` — GDN gated RMSNorm with **SiLU** gate (Qwen3.5/3.8),
+  added alongside the existing sigmoid variant used by Qwen4.
+- `src/models/common/model.h`, `registry.cpp`, `engine/live.cpp`, `CMakeLists.txt` — family
+  registration and engine dispatch (qwen38 paths bypass `LiveEngine` for now).
+
+## Known limitations / next steps
+
+1. **No speculative decoding yet**: DFlash2 (`Qwen3.8-27B-DFlash2` Q4_K_M/Q8_0 GGUF is
+   available locally) and the native MTP layer are not wired in; decode is plain GEMV at
+   ~34 tok/s (bandwidth-bound). v0.7.0 brings ready DFlash2/Suffix infrastructure to build on.
+2. **No vision**: `mmproj` vision tower is not supported (`--no-vision`); text only.
+3. **KV formats**: `bf16`/`fp8` only; upstream SealKV (`seal2`/`seal4` etc.) is not wired
+   to this path yet.
+4. **Weight formats**: GGUF only; q8_0 raw tensors currently rejected; HF safetensors and
+   EXL3 loaders are not implemented for this family.
+5. **Product features**: prefix reuse/parking, logprobs, `validate`/`ppl` integration and
+   checkpoint APIs are not exposed yet (engine implements `Engine` directly rather than
+   `ModelRuntime` + `LiveEngine`).

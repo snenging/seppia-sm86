@@ -17,6 +17,10 @@
 #include "models/inkling2/inkling2.h"
 #include "models/qwen4/qwen4.h"
 
+namespace seppia::models::qwen38 {
+std::unique_ptr<Engine> open_engine(const seppia::Options& options);
+}
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -668,6 +672,14 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
 }
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
+    try {
+        const models::DetectedModel detected = models::detect_model(options.model_path);
+        if (detected.family == models::ArchFamily::qwen38) {
+            return models::qwen38::open_engine(options);
+        }
+    } catch (...) {
+        // Fall through to the existing LiveEngine path.
+    }
     return std::make_unique<LiveEngine>(options);
 }
 
