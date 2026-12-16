@@ -96,8 +96,12 @@ Qwen3.8 model layer and re-applies only the minimal delta needed on the new base
   `gdn_qkv` (10240×5120), `gdn_z` (6144×5120).
 - `QWEN38_PBENCH=1`: startup prefill microbenchmark over the 10 projection shapes
   (weighted by 48 GDN + 16 full-attention layers) at M=1024 and M=2048: logs
-  `dequant_int8_rows`, `quantize_act_int8` and `w8a8_gemm` times and the weighted
-  totals (about 5 s of burn-in first to lift GPU clocks).
+  `dequant_int8_rows`, `quantize_act_int8`, `w8a8_gemm` and `w8a8_gemm_s8tc` (fused)
+  times plus weighted `old_total` vs `fused_total` (about 5 s of burn-in first to lift
+  GPU clocks).
+- `QWEN38_NO_W8A8_FUSED=1`: force the staged dequant + `w8a8_gemm` path.
+- `QWEN38_FUSED_PREFILL_MAX_M=<int>`: max prefill rows for using the fused s8tc kernel
+  (default 1280; longer chunks keep the amortised dequant path).
 - Graph capture status is logged: `qwen38: CUDA graph captured` or a warning with the
   CUDA error string.
 
@@ -145,9 +149,45 @@ counts (48 GDN + 16 full-attention layers, 24.33B projection weights):
 
 - Rejected micro-variants: 4×4 lane-transpose to 16-byte `uint4` stores was slower
   (110.7 ms vs 104.2 ms) — stores weren't the limiter; kept 4-byte stores.
-- Remaining: ~99.5 ms dequant + 17.5 ms quant per chunk (~31% of projection time at
-  M=1024). The next real step is fusing s8tc→int8 decode into the W8A8 GEMM weight-tile
-  load (single row scale keeps the clean epilogue, removing the staging pass entirely).
+- Remaining staging cost: ~99.5 ms dequant + 17.5 ms quant per chunk (~31% of
+  projection time at M=1024).
+
+### Fused s8tc→int8 decode W8A8 GEMM (implemented)
+
+`kernels::dense::w8a8_gemm_s8tc` (`src/kernels/dense/w8a8_gemm.cu`) reads weights
+directly from `s8tc_16x32` tiles and decodes them into the swizzled int8 SMEM B tile
+inside the GEMM K loop, removing the 24.3 GB int8 staging write+read per chunk. It is
+used by `nn::Linear` when the weight has `int8_row_scales` (q4_k / q5_k / q6_k) and
+the prefill step is at most `QWEN38_FUSED_PREFILL_MAX_M` (default 1280 rows).
+
+- Pipeline: raw tile words (`ql`, `qh`, `dm`/`sc`) are prefetched into registers before
+  the MMA section of each K step; decode work is split into 4-value "word tasks"
+  (16 rows × 16 cols of an s8tc tile each, one per 32-lane warp) and interleaved between
+  the MMA sub-steps so ALU work overlaps tensor work. Output SMEM offsets and per-row
+  inverse scales are hoisted out of the K loop; out-of-range rows get `inv = 0` and a
+  zeroed tile, producing zero bytes without branches.
+- Decode math replaces int↔float conversion-pipe ops (the first bottleneck: 32 I2FP +
+  32 F2I per warp per K step) with full-rate ALU magic-number conversion: `PRMT` places
+  a byte into the low bits of `0x4B400000`, one `FADD` yields `float(b)`, and
+  `fmaf(f, inv, 1.5*2^23)` rounds directly into the low byte so 3 `PRMT`s pack four int8
+  values. Iteration count went 531 → 237 → 211 instructions per warp per K step
+  (256x128, 4×4 warps), and ~29% slower than the bare GEMM remains decode ALU that
+  cannot fully overlap.
+- Configs and dispatch: `256x128` (1 CTA/SM, 4×4 warps), `256x64` (2 CTAs/SM),
+  `128x128`, `128x64`, `64x64`. A wave-cost model picks the config (e.g. `256x64` wins
+  partial-wave-heavy `N=5120` shapes by spreading the tail wave across 2× SMs; `256x128`
+  wins `N=17408`). `512x32` was tried and rejected: quarter-tile decode per warp looked
+  ideal, but halving `BN` doubles the int8 activation matrix re-reads from DRAM and it
+  ran ~2.5× slower.
+- Measured on RTX 3080 20 GB (`--ctx 4096 --kv fp8`, greedy outputs **identical** to the
+  old dequant+GEMM path):
+  - 395-token prompt, steady burst: **219–221 ms TTFT** (fused) vs 265–266 ms (old), ~17% faster.
+  - 845-token prompt: **764 ms** vs 838 ms, ~9% faster.
+  - `QWEN38_PBENCH=1`, M=1024: fused total 445.2 ms vs old total 459.8 ms (+3.2% in that
+    thermal state); M=2048: 689.0 vs 637.3 ms (**-8.1%**) because the fixed 99.5 ms
+    dequant pass amortises as M grows. Threshold 1280 keeps the old path for longer
+    chunks; raise/lower it with `QWEN38_FUSED_PREFILL_MAX_M` or force off with
+    `QWEN38_NO_W8A8_FUSED=1`.
 
 ## History / what the v0.6.4 fork contributed (retained in `main`)
 

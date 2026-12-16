@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -155,6 +156,17 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         kernels::dense::supports_small_gemm_q8(lin.w, step);
     const bool w_native_i8 = use_w8a8 && (lin.w.format == weights::DenseFormat::int8);
     const bool unpack_native_i8 = w_native_i8 && step >= 1024;
+    // Fused s8tc->int8 decode in the W8A8 GEMM wins when the one-off dequant pass
+    // (constant per call) dominates, i.e. shorter prefill chunks; longer chunks keep
+    // the amortized dequant + GEMM path. QWEN38_FUSED_PREFILL_MAX_M overrides the limit.
+    int fused_max_m = 1280;
+    if (const char* env = std::getenv("QWEN38_FUSED_PREFILL_MAX_M")) {
+        fused_max_m = std::atoi(env);
+    }
+    const bool w8a8_fused =
+        use_w8a8 && !w_native_i8 && step <= fused_max_m &&
+        kernels::dense::supports_w8a8_gemm_s8tc(lin.w, step, out_cols, facts) &&
+        std::getenv("QWEN38_NO_W8A8_FUSED") == nullptr;
     const int fp8_n_pad = use_native_fp8 ? math::align_up(out_cols, 16) : out_cols;
     const bool pad_fp8_n = use_native_fp8 && (fp8_n_pad != out_cols);
     const bool need_dequant =
@@ -178,10 +190,10 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     auto outer = c.scope();
     auto w_bf16_buf = (need_dequant || pad_bf16_n) ? c.alloc<__nv_bfloat16>(bf16_n_pad, in_cols)
                                                    : Tensor<__nv_bfloat16>{};
-    auto w_i8_buf = (use_w8a8 && (!w_native_i8 || unpack_native_i8))
-                        ? c.alloc<int8_t>(out_cols, in_cols)
-                        : Tensor<int8_t>{};
-    auto w_i8_scales = (use_w8a8 && !w_native_i8) ? c.alloc<float>(out_cols, 1) : Tensor<float>{};
+    const bool need_w_i8_buf = use_w8a8 && ((!w_native_i8 && !w8a8_fused) || unpack_native_i8);
+    auto w_i8_buf = need_w_i8_buf ? c.alloc<int8_t>(out_cols, in_cols) : Tensor<int8_t>{};
+    auto w_i8_scales = (use_w8a8 && !w_native_i8 && !w8a8_fused) ? c.alloc<float>(out_cols, 1)
+                                                                 : Tensor<float>{};
     auto w_fp8_pad = pad_fp8_n ? c.alloc<uint8_t>(fp8_n_pad, in_cols) : Tensor<uint8_t>{};
     auto w_fp8_scales_pad = pad_fp8_n ? c.alloc<float>(fp8_n_pad, 1) : Tensor<float>{};
     auto blas_ws = (use_native_fp8 || use_bf16) ? c.alloc_ws(lin.blas_workspace_bytes)
@@ -193,7 +205,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const float* w_i8_scales_ptr =
         w_native_i8 ? static_cast<const float*>(lin.w.scales) : w_i8_scales.data;
 
-    if (use_w8a8 && !w_native_i8) {
+    if (use_w8a8 && !w_native_i8 && !w8a8_fused) {
         if (lin.w.format == weights::DenseFormat::exl3) {
             auto dq_sc = c.scope();
             auto stage = c.alloc_ws(kernels::dense::exl3_dequant_fp8_stage_bytes(lin.w));
@@ -323,22 +335,36 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             auto x_scales = c.alloc<float>(n, 1);
             kernels::dense::quantize_act_int8(in.data, 1, n, n, in_cols, x_i8.data, x_scales.data,
                                               c.stream);
-            kernels::dense::w8a8_gemm(
-                kernels::dense::W8A8Gemm{
-                    .x_i8 = x_i8.data,
-                    .ldx = in_cols,
-                    .w_i8 = w_i8_ptr,
-                    .ldw = in_cols,
-                    .x_scales = x_scales.data,
-                    .w_scales = w_i8_scales_ptr,
-                    .y_bf16 = gemm_dst.data,
-                    .ldy = out_cols,
-                    .m = n,
-                    .n = out_cols,
-                    .k = in_cols,
-                    .w_sign_mag = w_native_i8 && !unpack_native_i8,
-                },
-                facts, c.stream);
+            if (w8a8_fused) {
+                kernels::dense::w8a8_gemm_s8tc(
+                    kernels::dense::W8A8GemmS8tc{
+                        .x_i8 = x_i8.data,
+                        .ldx = in_cols,
+                        .w = &lin.w,
+                        .x_scales = x_scales.data,
+                        .y_bf16 = gemm_dst.data,
+                        .ldy = out_cols,
+                        .m = n,
+                    },
+                    facts, c.stream);
+            } else {
+                kernels::dense::w8a8_gemm(
+                    kernels::dense::W8A8Gemm{
+                        .x_i8 = x_i8.data,
+                        .ldx = in_cols,
+                        .w_i8 = w_i8_ptr,
+                        .ldw = in_cols,
+                        .x_scales = x_scales.data,
+                        .w_scales = w_i8_scales_ptr,
+                        .y_bf16 = gemm_dst.data,
+                        .ldy = out_cols,
+                        .m = n,
+                        .n = out_cols,
+                        .k = in_cols,
+                        .w_sign_mag = w_native_i8 && !unpack_native_i8,
+                    },
+                    facts, c.stream);
+            }
             gemm_done = true;
         } else if (run_fp8) {
             auto fp8_sc = c.scope();

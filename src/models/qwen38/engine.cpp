@@ -252,7 +252,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
             {&gdn_lw.mlp.down, "mlp_down", k_layers},
         };
         struct Stats {
-            double deq, quant, gemm;
+            double deq, quant, gemm, fused;
         };
         auto run_case = [&](const Case& cs, int M, int reps, bool measure, Stats* out) {
             const weights::Dense& w = *cs.w;
@@ -299,15 +299,26 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
                     },
                     facts_, stream_.get());
             };
+            const bool has_fused = kernels::dense::supports_w8a8_gemm_s8tc(w, M, N, facts_);
+            auto fused_fn = [&] {
+                kernels::dense::w8a8_gemm_s8tc(
+                    kernels::dense::W8A8GemmS8tc{
+                        .x_i8 = x_i8.data(), .ldx = K, .w = &w,
+                        .x_scales = static_cast<const float*>(x_sc.data()),
+                        .y_bf16 = y_bf.data(), .ldy = N, .m = M,
+                    },
+                    facts_, stream_.get());
+            };
             deq_fn();
             quant_fn();
             CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
             constexpr int kBlocks = 5;
-            double deq[kBlocks], q[kBlocks], gemm[kBlocks];
+            double deq[kBlocks], q[kBlocks], gemm[kBlocks], fused[kBlocks];
             for (int blk = 0; blk < kBlocks; ++blk) {
                 deq[blk] = measure_fn(deq_fn);
                 q[blk] = measure_fn(quant_fn);
                 gemm[blk] = measure_fn(gemm_fn);
+                fused[blk] = has_fused ? measure_fn(fused_fn) : 0.0;
             }
             auto median = [](double* v, int n) {
                 std::sort(v, v + n);
@@ -316,19 +327,20 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
             const double md = median(deq, kBlocks);
             const double mq = median(q, kBlocks);
             const double mg = median(gemm, kBlocks);
+            const double mf = median(fused, kBlocks);
             if (measure) {
                 char buf[256];
                 std::snprintf(buf, sizeof(buf),
                               "pbench M=%d %-9s N=%5d K=%5d dequant=%.3fms quant=%.3fms gemm=%.3fms "
-                              "(deq/gemm=%.2f, %.0f GB/s deq)",
-                              M, cs.tag, N, K, md, mq, mg, md / mg,
-                              (static_cast<double>(N) * K * 1.5) / (md * 1e6));
+                              "fused=%.3fms",
+                              M, cs.tag, N, K, md, mq, mg, mf);
                 log::info(buf);
             }
             if (out) {
                 out->deq = md;
                 out->quant = mq;
                 out->gemm = mg;
+                out->fused = mf;
             }
         };
         // Burn-in to lift the GPU out of idle clocks before timing (several seconds of steady work).
@@ -338,7 +350,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
         const int m_values[] = {1024, 2048};
         for (const int M : m_values) {
-            double tot_deq = 0.0, tot_q = 0.0, tot_gemm = 0.0;
+            double tot_deq = 0.0, tot_q = 0.0, tot_gemm = 0.0, tot_fused = 0.0;
             for (const Case& cs : cases) run_case(cs, M, 10, false, nullptr);
             for (const Case& cs : cases) {
                 Stats st{};
@@ -346,14 +358,16 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
                 tot_deq += cs.layers * st.deq;
                 tot_q += cs.layers * st.quant;
                 tot_gemm += cs.layers * st.gemm;
+                tot_fused += cs.layers * st.fused;
             }
-            char buf[256];
+            const double old_total = tot_deq + tot_q + tot_gemm;
+            const double fused_total = tot_q + tot_fused;
+            char buf[320];
             std::snprintf(buf, sizeof(buf),
                           "pbench summary M=%d: dequant=%.1fms quant=%.1fms gemm=%.1fms "
-                          "dequant_share=%.1f%% total=%.1fms",
-                          M, tot_deq, tot_q, tot_gemm,
-                          100.0 * (tot_deq + tot_q) / (tot_deq + tot_q + tot_gemm),
-                          tot_deq + tot_q + tot_gemm);
+                          "fused=%.1fms old_total=%.1fms fused_total=%.1fms gain=%.1f%%",
+                          M, tot_deq, tot_q, tot_gemm, tot_fused, old_total, fused_total,
+                          100.0 * (old_total - fused_total) / old_total);
             log::info(buf);
             CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
         }

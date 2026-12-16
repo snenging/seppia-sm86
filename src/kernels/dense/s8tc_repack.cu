@@ -381,25 +381,6 @@ dequant_s8tc_bf16_kernel(const uint8_t* __restrict__ w_tiles, __nv_bfloat16* __r
 }
 
 template <weights::DenseFormat Fmt>
-__device__ __forceinline__ void decode_s8tc_4(uint32_t word, float dw, float dm, bool hi_q6,
-                                              float (&f)[4]) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
-            const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
-            f[j] = (hi_q6 ? dm : dw) * static_cast<float>(b);
-        } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
-                             Fmt == weights::DenseFormat::q5_k) {
-            const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
-            f[j] = fmaf(dw, static_cast<float>(b), -dm);
-        } else {
-            const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
-            f[j] = dw * static_cast<float>(b);
-        }
-    }
-}
-
-template <weights::DenseFormat Fmt>
 __device__ __forceinline__ void reduce_fp8_amax_range(const uint8_t* __restrict__ tp,
                                                       int blk_begin, int blk_end, int wid, int lane,
                                                       int gid, int gth, float (&sm_amax)[4][16],

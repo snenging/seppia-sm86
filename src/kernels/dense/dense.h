@@ -210,6 +210,25 @@ bool supports_w8a8_gemm(int m, int n, int k, int ldx, int ldw, int ldy,
 
 void w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stream);
 
+// Fused W8A8 GEMM that reads weights directly from the s8tc_16x32 layout (no int8 staging pass):
+// the per-row int8 scale must be precomputed in Dense::int8_row_scales.
+struct W8A8GemmS8tc {
+    const void* x_i8 = nullptr;
+    int ldx = 0;
+    const weights::Dense* w = nullptr;
+    const float* x_scales = nullptr;
+    void* y_bf16 = nullptr;
+    int ldy = 0;
+    int m = 0;
+};
+static_assert(std::is_trivially_copyable_v<W8A8GemmS8tc>);
+static_assert(!std::is_polymorphic_v<W8A8GemmS8tc>);
+
+bool supports_w8a8_gemm_s8tc(const weights::Dense& w, int m, int ldy,
+                             const gpu::Facts& facts) noexcept;
+
+void w8a8_gemm_s8tc(const W8A8GemmS8tc& args, const gpu::Facts& facts, Stream stream);
+
 void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                        Stream stream);
 
