@@ -184,6 +184,10 @@ void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
 
 void dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales, Stream stream);
 
+// s8tc_16x32 only: compute the per-row int8 amax/127 scales once (weights are static) so later
+// dequant_int8_rows calls on a Dense carrying int8_row_scales run a single pass over the tiles.
+void s8tc_precompute_int8_row_scales(const weights::Dense& w, float* out_scales, Stream stream);
+
 struct W8A8Gemm {
     const void* x_i8 = nullptr;
     int ldx = 0;

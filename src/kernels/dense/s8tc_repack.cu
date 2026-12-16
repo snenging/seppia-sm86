@@ -634,6 +634,90 @@ void launch_s8tc_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* 
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <weights::DenseFormat Fmt>
+__global__ void __launch_bounds__(128)
+s8tc_int8_row_scales_kernel(const uint8_t* __restrict__ w_tiles, float* __restrict__ out_scales,
+                            int rows, int cols) {
+    constexpr float k_qmax = 127.0f;
+    const int tile_idx = static_cast<int>(blockIdx.x);
+    const int n_tiles = (rows + 15) >> 4;
+    if (tile_idx >= n_tiles) return;
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int gid = lane >> 2;
+    const int gth = lane & 3;
+    const int r0 = tile_idx * 16 + gid;
+    const int r1 = r0 + 8;
+    const int n_blks = cols >> 5;
+    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
+    const uint8_t* tp =
+        w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
+    __shared__ float sm_amax[4][16];
+    float amax0 = 0.0f;
+    float amax1 = 0.0f;
+    reduce_fp8_amax_range<Fmt>(tp, 0, n_blks, wid, lane, gid, gth, sm_amax, amax0, amax1);
+    if (wid == 0 && gth == 0) {
+        if (r0 < rows) out_scales[r0] = amax0 * (1.0f / k_qmax);
+        if (r1 < rows) out_scales[r1] = amax1 * (1.0f / k_qmax);
+    }
+}
+
+template <weights::DenseFormat Fmt>
+__global__ void __launch_bounds__(128)
+dequant_s8tc_int8_cached_kernel(const uint8_t* __restrict__ w_tiles, int8_t* __restrict__ dst_q,
+                                const float* __restrict__ scales, int rows, int cols,
+                                int blks_per_part) {
+    const int tile_idx = static_cast<int>(blockIdx.x);
+    const int n_tiles = (rows + 15) >> 4;
+    if (tile_idx >= n_tiles) return;
+    const int n_blks = cols >> 5;
+    const int blk_begin = static_cast<int>(blockIdx.y) * blks_per_part;
+    const int blk_end = min(n_blks, blk_begin + blks_per_part);
+    if (blk_begin >= blk_end) return;
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int gid = lane >> 2;
+    const int gth = lane & 3;
+    const int r0 = tile_idx * 16 + gid;
+    const int r1 = r0 + 8;
+    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
+    const uint8_t* tp =
+        w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
+    const float s0 = (r0 < rows) ? __ldg(scales + r0) : 0.0f;
+    const float s1 = (r1 < rows) ? __ldg(scales + r1) : 0.0f;
+    const float inv0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+    const float inv1 = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
+    write_8bit_range<Fmt, true>(tp, reinterpret_cast<uint8_t*>(dst_q), rows, cols, blk_begin,
+                                blk_end, wid, lane, gid, gth, r0, r1, inv0, inv1);
+}
+
+void launch_s8tc_dequant_int8_cached(const weights::Dense& w, int8_t* out_i8, float* out_scales,
+                                     const char* err_desc, const char* err_fmt, Stream stream) {
+    (void) err_desc;
+    const int n_tiles = (w.rows + 15) >> 4;
+    const int n_blks = w.cols >> 5;
+    // Single-pass path: split K freely to fill the SMs (no amax reduction depends on the split).
+    const int target_ctas = std::max(1, device_sms() * 12);
+    int k_splits = 1;
+    if (n_tiles < target_ctas && n_blks >= 4) {
+        const int want = (target_ctas + n_tiles - 1) / n_tiles;
+        k_splits = std::clamp(want, 1, std::min(n_blks, 32));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(out_scales, w.int8_row_scales,
+                               static_cast<std::size_t>(w.rows) * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream));
+    dispatch_s8tc_fmt(w.format, err_fmt, [&](auto fmt_c) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+        const int blks_per_part = (n_blks + k_splits - 1) / k_splits;
+        const int active_splits = (n_blks + blks_per_part - 1) / blks_per_part;
+        const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(active_splits));
+        dequant_s8tc_int8_cached_kernel<k_fmt><<<grid, 128, 0, stream>>>(
+            static_cast<const uint8_t*>(w.data), out_i8, w.int8_row_scales, w.rows, w.cols,
+            blks_per_part);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int cols,
@@ -673,6 +757,22 @@ void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int
     CUDA_CHECK(cudaGetLastError());
 }
 
+void s8tc_precompute_int8_row_scales(const weights::Dense& w, float* out_scales, Stream stream) {
+    SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
+                     s8tc_matrix_bytes(w.format, w.rows, w.cols) > 0 && out_scales != nullptr,
+                 "dense::s8tc_precompute_int8_row_scales: invalid descriptor");
+    if (w.rows <= 0) return;
+    SEPPIA_CHECK(w.data != nullptr, "dense::s8tc_precompute_int8_row_scales: null pointer");
+    const int n_tiles = (w.rows + 15) >> 4;
+    detail::dispatch_s8tc_fmt(
+        w.format, "dense::s8tc_precompute_int8_row_scales: unsupported format", [&](auto fmt_c) {
+            constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+            s8tc_int8_row_scales_kernel<k_fmt><<<static_cast<unsigned>(n_tiles), 128, 0, stream>>>(
+                static_cast<const uint8_t*>(w.data), out_scales, w.rows, w.cols);
+        });
+    CUDA_CHECK(cudaGetLastError());
+}
+
 namespace detail {
 
 void s8tc_dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
@@ -701,6 +801,16 @@ void s8tc_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_sc
 
 void s8tc_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
                             Stream stream) {
+    if (w.int8_row_scales != nullptr) {
+        SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
+                         s8tc_matrix_bytes(w.format, w.rows, w.cols) > 0,
+                     "dense::s8tc_dequant_int8_rows: invalid descriptor");
+        launch_s8tc_dequant_int8_cached(w, out_i8, out_scales,
+                                        "dense::s8tc_dequant_int8_rows: invalid descriptor",
+                                        "dense::s8tc_dequant_int8_rows: unsupported format",
+                                        stream);
+        return;
+    }
     launch_s8tc_dequant_8bit_rows<true>(w, out_i8, out_scales,
                                         "dense::s8tc_dequant_int8_rows: invalid descriptor",
                                         "dense::s8tc_dequant_int8_rows: unsupported format",

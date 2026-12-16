@@ -172,6 +172,9 @@ struct Dense {
     const int32_t* strip_map = nullptr;
     int map_strips = 0;
     float global_scale = 1.0f;
+    // s8tc_16x32 weights only: precomputed per-row amax/127 scales for dequant_int8_rows
+    // (optional, set once at load by s8tc_precompute_int8_row_scales).
+    const float* int8_row_scales = nullptr;
 };
 
 using kernels::Expert;

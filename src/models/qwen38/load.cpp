@@ -132,12 +132,17 @@ weights::Dense load_dense(checkpoint::Bundle& bundle, Weights& w, std::string_vi
     CUDA_CHECK(cudaMemcpyAsync(raw.data(), ti.data, ti.bytes, cudaMemcpyHostToDevice, stream));
     void* dst = alloc_bytes(w, s8_bytes);
     kernels::dense::repack_to_s8tc(raw.data(), *fmt, rows, cols, dst, stream);
+    float* row_scales = static_cast<float*>(
+        alloc_bytes(w, static_cast<std::size_t>(rows) * sizeof(float)));
+    weights::Dense dense{.data = dst,
+                         .rows = rows,
+                         .cols = cols,
+                         .format = *fmt,
+                         .layout = weights::DenseLayout::s8tc_16x32,
+                         .int8_row_scales = row_scales};
+    kernels::dense::s8tc_precompute_int8_row_scales(dense, row_scales, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    return weights::Dense{.data = dst,
-                          .rows = rows,
-                          .cols = cols,
-                          .format = *fmt,
-                          .layout = weights::DenseLayout::s8tc_16x32};
+    return dense;
 }
 
 const float* load_f32(checkpoint::Bundle& bundle, Weights& w, std::string_view name,

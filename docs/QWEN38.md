@@ -111,10 +111,9 @@ counts (48 GDN + 16 full-attention layers, 24.33B projection weights):
 | 1024 | 124.2 ms | 17.5 ms | 256.1 ms | 35.6% (of 397.8 ms projections) |
 | 2048 | 124.7 ms | 33.9 ms | 520.4 ms | 23.4% (of 678.9 ms projections) |
 
-- Dequant cost is constant per chunk (weights don't depend on M) and hits ~330 GB/s
-  effective (reads s8tc twice: amax pass + write pass, writes 4-byte words with
-  half-sector stores). GEMM achieves ~194 TOPS (≈82% of the 3080's 238 TOPS INT8
-  peak) at both sizes.
+- Dequant cost is constant per chunk (weights don't depend on M). The original kernel read
+  every s8tc tile twice (row-amax pass + write pass) at ~330–460 GB/s effective. GEMM
+  achieves ~194 TOPS (≈82% of the 3080's 238 TOPS INT8 peak) at both sizes.
 - Real profiles (`QWEN38_PROFILE=1`, ~890-token prompt, steady burst): gdn+attn+mlp =
   412 ms of which dequant+quant ≈ 141 ms (~34%); the remaining ~20 ms/layer across
   stages is attention/GDN/conv/SwiGLU/residual kernels. At ~900–1024 tokens dequant
@@ -122,13 +121,33 @@ counts (48 GDN + 16 full-attention layers, 24.33B projection weights):
 - Decision on MMQ-style in-GEMM k-quant decode (Basalt/llama.cpp style): **rejected**.
   Ampere has no block-scaled MMA, so per-32-K-block scales force an fp32 epilogue per
   mma (llama.cpp MMQ does the same); our earlier block-scaled W8A8 experiment
-  measured ~2× tensor time, which eats the 124 ms dequant saving.
-- Viable path instead: fuse s8tc→int8 decode into the W8A8 GEMM's weight-tile load
-  (single precomputed per-row amax scale keeps the clean one-scale epilogue; no
-  124 ms staging pass and no int8 global round-trip), and/or first cut the dequant
-  kernel itself (precompute per-row scales at load to make it single-pass, vectorize
-  16-byte stores). Expected: ~60–90 ms saved per chunk (~15–20% of ~900-token prefill,
-  ~8–10% at 2048).
+  measured ~2× tensor time, which eats the dequant saving.
+
+### Dequant kernel optimization (implemented)
+
+- `weights::Dense::int8_row_scales` (mirrored in `nn::CodedTensor`, so `nn` views keep
+  it) is filled once at load by `kernels::dense::s8tc_precompute_int8_row_scales`
+  (`s8tc_int8_row_scales_kernel`: one amax pass over each 16-row tile, scale =
+  amax/127). Qwen3.8's projections need ~3.9M rows = ~15.6 MB VRAM; other s8tc users
+  (qwen4) leave it null and keep the old path. `dequant_int8_rows` dispatches to a
+  single-pass cached kernel when the field is set, copying the scales (D2D) to the
+  caller's `out_scales`.
+- The cached kernel splits K freely to fill the SMs (`target_ctas = 12 × SMs`,
+  `k_splits ≤ 32`); first version with a 2×SM target was 104.2 ms, the 12× target
+  99.5 ms (fixes starved `mlp_down`, 320 tiles only).
+- Measured with `QWEN38_PBENCH=1` (RTX 3080 20 GB):
+
+  | M | before | after | note |
+  |---:|---:|---:|---|
+  | 1024 | 124.2 ms | 99.5 ms | -20%; `mlp_down` 0.585→0.427, `gdn_qkv` 0.282→0.205 |
+  | 2048 | 124.7 ms | 99.9 ms | -20% |
+  | 917-token prompt, steady burst (wall) | 461 ms (1,988 tok/s) | 429 ms (2,136 tok/s) | +7% |
+
+- Rejected micro-variants: 4×4 lane-transpose to 16-byte `uint4` stores was slower
+  (110.7 ms vs 104.2 ms) — stores weren't the limiter; kept 4-byte stores.
+- Remaining: ~99.5 ms dequant + 17.5 ms quant per chunk (~31% of projection time at
+  M=1024). The next real step is fusing s8tc→int8 decode into the W8A8 GEMM weight-tile
+  load (single row scale keeps the clean epilogue, removing the staging pass entirely).
 
 ## History / what the v0.6.4 fork contributed (retained in `main`)
 

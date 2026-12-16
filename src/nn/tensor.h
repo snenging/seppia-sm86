@@ -68,18 +68,20 @@ struct CodedTensor {
     const std::int32_t* strip_map = nullptr;
     int map_strips = 0;
     float global_scale = 1.0f;
+    const float* int8_row_scales = nullptr;
 
     constexpr bool empty() const noexcept { return rows <= 0 || cols <= 0; }
     constexpr bool has_data() const noexcept { return codes != nullptr; }
     constexpr weights::Dense view() const noexcept {
         return {codes, scales, zeros, row_map, rows, cols, group_elems, format,
-                exl3_bits, exl3_codebook, exl3_flags, layout, strip_map, map_strips, global_scale};
+                exl3_bits, exl3_codebook, exl3_flags, layout, strip_map, map_strips, global_scale,
+                int8_row_scales};
     }
     static constexpr CodedTensor from(const weights::Dense& dense) noexcept {
         return {dense.data, dense.scales, dense.zeros, dense.row_map, dense.rows, dense.cols,
                 dense.group_elems, dense.format, dense.exl3_bits, dense.exl3_codebook,
                 dense.exl3_flags, dense.layout, dense.strip_map, dense.map_strips,
-                dense.global_scale};
+                dense.global_scale, dense.int8_row_scales};
     }
 };
 
