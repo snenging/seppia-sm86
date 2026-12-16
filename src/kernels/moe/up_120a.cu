@@ -4,7 +4,8 @@
 #error "up_120a.cu requires sm_120a, sm_121a, or sm_120f"
 #endif
 
-#include "kernels/moe/moe_device.cuh"
+#define SEPPIA_MOE_KERNEL_NS sm120a
+#include "kernels/moe/up_fast.cuh"
 
 #include <cstdint>
 #include <type_traits>

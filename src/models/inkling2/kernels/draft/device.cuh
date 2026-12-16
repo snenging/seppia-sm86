@@ -3,6 +3,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
@@ -36,7 +37,7 @@ __device__ __forceinline__ uint4 pack_bf16x8(const float (&f)[8]) {
                       pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
 }
 
-__device__ __forceinline__ float block_reduce_sum(float v, float* scratch) {
+__device__ __forceinline__ float block_reduce_sum_dyn(float v, float* scratch) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int num_warps = blockDim.x >> 5;
@@ -49,7 +50,7 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* scratch) {
     return total;
 }
 
-__device__ __forceinline__ float block_reduce_max(float v, float* scratch) {
+__device__ __forceinline__ float block_reduce_max_dyn(float v, float* scratch) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int num_warps = blockDim.x >> 5;
@@ -62,23 +63,8 @@ __device__ __forceinline__ float block_reduce_max(float v, float* scratch) {
     return best;
 }
 
-// Volatile ld.global.cg keeps read-only weight prefetches hoisted above pdl_wait().
-__device__ __forceinline__ uint4 ld_weight_cg(const void* ptr) {
-    uint4 r;
-    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(ptr));
-    return r;
-}
-
 inline void require_aligned16(const void* ptr, const char* msg) {
     SEPPIA_CHECK(ptr != nullptr && (reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0, msg);
-}
-
-template <class Fn>
-inline void dispatch_bool(bool flag, Fn&& fn) {
-    if (flag) fn(std::true_type{});
-    else fn(std::false_type{});
 }
 
 template <class... Params, class... Args>

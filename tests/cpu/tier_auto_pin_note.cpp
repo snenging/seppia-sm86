@@ -1,3 +1,4 @@
+#include "core/memory.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "seppia/tier.h"
@@ -18,16 +19,15 @@ constexpr std::size_t k_mib = std::size_t{1} << 20;
 constexpr std::size_t k_full_snapshot_bytes = 64 * k_mib;
 
 void test_refused_parking_pins_leave_no_pageable_note() {
-    int devices = 0;
-    SEPPIA_TEST_CHECK(cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0);
-    (void)cudaGetLastError();
+    if (cuda::has_driver()) {
+        int devices = 0;
+        SEPPIA_TEST_CHECK(cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0);
+        (void)cudaGetLastError();
+    }
 
     test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "1024");
     test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
-    if (os::host_mem_info().effective_available_bytes() != 1024 * k_mib) {
-        std::printf("SKIP: needs 1 GiB of available memory\n");
-        return;
-    }
+    SEPPIA_TEST_EQ(os::host_mem_info().effective_available_bytes(), 1024 * k_mib);
 
     perf::state().reset();
     tier::Settings settings{};

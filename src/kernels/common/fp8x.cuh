@@ -11,7 +11,7 @@
 namespace seppia::kernels::fp8x {
 
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t r;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
@@ -67,7 +67,7 @@ __device__ __forceinline__ uint8_t f32_to_e4m3(float x) {
 }
 
 __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float lo, float hi) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     // PTX packs 2nd source (%1=lo) into bits [7:0] and 1st source (%2=hi) into bits [15:8].
     unsigned short r;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(lo), "f"(hi));
@@ -102,6 +102,12 @@ __device__ __forceinline__ float dot_e4m3x4_bf16(uint32_t w, uint32_t xlo, uint3
     acc = fmaf(hi.y, __uint_as_float(xhi & 0xFFFF0000u), acc);
     return acc;
 #endif
+}
+
+__device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
+    const float norm = __uint_as_float((u << 20) + 0x3C000000u);
+    const float sub = __uint_as_float(0x3C800000u | (u << 20)) - __uint_as_float(0x3C800000u);
+    return u >= 8u ? norm : sub;
 }
 
 __device__ __forceinline__ float e4m3_round(float x) {

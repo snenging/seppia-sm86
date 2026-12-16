@@ -675,32 +675,37 @@ weights::Dense load_dense_matrix(const safetensors::Entry& e, int rows, int cols
                               int4_group_elems);
 }
 
-struct CodebookHostLayout {
-    std::size_t pred_data_off_bytes = 0;
-    std::size_t pred_scale_off_bytes = 0;
-    std::size_t succ_data_off_bytes = 0;
-    std::size_t succ_scale_off_bytes = 0;
-    std::size_t scale_bytes = 0;
-    std::size_t total_bytes = 0;
-};
-
-CodebookHostLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt) {
-    constexpr std::size_t k_align_bytes = 256;
-    const DenseSliceBytes s = dense_slice_bytes(rows, cols, fmt);
-    CodebookHostLayout out{};
-    out.scale_bytes = s.scale_bytes;
-    std::size_t cur = 0;
-    auto place = [&](std::size_t bytes) {
-        const std::size_t off = cur;
-        cur = math::align_up(cur + bytes, k_align_bytes);
-        return off;
+std::size_t estimate_non_codebook_vram_bytes(const Config& cfg, weights::DenseFormat weight_format,
+                                             std::size_t kv_ring_bytes,
+                                             std::size_t scratch_bytes) {
+    auto mat_bytes = [](int rows, int cols, weights::DenseFormat fmt, int group_elems = 128) {
+        const DenseSliceBytes s = dense_slice_bytes(rows, cols, fmt, group_elems);
+        return math::align_up(s.data_bytes, 256) + math::align_up(s.scale_bytes, 256);
     };
-    out.pred_data_off_bytes = place(s.data_bytes);
-    if (s.scale_bytes > 0) out.pred_scale_off_bytes = place(s.scale_bytes);
-    out.succ_data_off_bytes = place(s.data_bytes);
-    if (s.scale_bytes > 0) out.succ_scale_off_bytes = place(s.scale_bytes);
-    out.total_bytes = cur;
-    return out;
+    const int hidden = cfg.hidden_size;
+    const int inter = cfg.intermediate_size;
+    const int q_dim = cfg.q_dim();
+    const int kv_dim = cfg.kv_dim();
+    const int tap_cols = cfg.num_taps() * hidden;
+    const bool use_int4_g32_heavy =
+        weight_format != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
+        (inter % 128) == 0;
+    const weights::DenseFormat heavy_fmt =
+        use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format;
+    const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
+
+    std::size_t total = 2u * kv_ring_bytes + scratch_bytes;
+    total += mat_bytes(hidden, tap_cols, weight_format);
+    total += mat_bytes(cfg.selector_rank, hidden, weight_format);
+    std::size_t per_layer = mat_bytes(q_dim + 2 * kv_dim, hidden, weight_format);
+    per_layer += mat_bytes(hidden, q_dim, heavy_fmt, heavy_grp);
+    per_layer += mat_bytes(2 * inter, hidden, heavy_fmt, heavy_grp);
+    per_layer += mat_bytes(hidden, inter, heavy_fmt, heavy_grp);
+    if (cfg.conv_kernel_size > 0) {
+        per_layer += 2u * mat_bytes(cfg.conv_proj_out(), hidden, weight_format);
+    }
+    total += static_cast<std::size_t>(cfg.num_layers) * per_layer;
+    return total;
 }
 
 std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::DenseFormat fmt) {
@@ -819,10 +824,9 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
         throw std::runtime_error("dflash2: invalid checkpoint path " +
                                  settings.weights_path->string());
     }
-    for (const auto& candidate : {model_path / "dflash2", model_path}) {
-        if (is_dflash2_checkpoint(candidate)) {
-            if (auto dir = resolve_checkpoint_dir(candidate)) return *dir;
-        }
+    if (auto discovered = discover_checkpoint(model_path)) return *discovered;
+    if (is_dflash2_checkpoint(model_path)) {
+        if (auto dir = resolve_checkpoint_dir(model_path)) return *dir;
     }
     throw std::runtime_error(
         "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-dir>");
@@ -859,13 +863,22 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return std::nullopt;
     }
 
-    int lookup_tree_wide(std::span<int32_t> out_tokens) const noexcept {
-        const int cap = static_cast<int>(
+    int lookup_tree_wide(std::span<int32_t> out_tokens,
+                         draft::SuffixWideMatch* out_match = nullptr) const noexcept {
+        const int wide_cap = static_cast<int>(
             std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(wide_max_tokens_)));
-        if (cap < 15) return 0;
-        const int probe_cap = std::min(cap, draft::k_suffix_wide_max_tokens);
+        const int hint_cap = seppia::kernels::k_max_tree_nodes - 1;
+        const int probe_cap =
+            (wide_cap >= 15)
+                ? std::min(wide_cap, draft::k_suffix_wide_max_tokens)
+                : (out_match != nullptr
+                       ? std::min(static_cast<int>(out_tokens.size()), hint_cap)
+                       : 0);
+        if (probe_cap <= 0) return 0;
         const draft::SuffixWideMatch m =
             suffix_.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
+        if (out_match != nullptr) *out_match = m;
+        if (wide_cap < 15) return 0;
         const bool trigger =
             (m.count >= 8) &&
             (m.from_corpus ? (m.match_len >= 12)
@@ -873,14 +886,14 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         if (!trigger) return 0;
         int eff_win = tree_wide_win_;
         if (!m.from_corpus && m.match_len >= 12 && m.count >= 16) {
-            eff_win = std::max(eff_win, std::min(32, cap + 1));
+            eff_win = std::max(eff_win, std::min(32, wide_cap + 1));
         }
         int k = 0;
-        if (eff_win >= 128 && m.count >= 64 && cap >= 127) k = 127;
-        else if (eff_win >= 64 && m.count >= 32 && cap >= 63) k = 63;
-        else if (eff_win >= 32 && m.count >= 16 && cap >= 31) k = 31;
-        else if (eff_win >= 16 && m.count >= 8 && cap >= 15) k = 15;
-        else if (m.match_len >= 12 && m.count >= 8 && cap >= 15) k = 15;
+        if (eff_win >= 128 && m.count >= 64 && wide_cap >= 127) k = 127;
+        else if (eff_win >= 64 && m.count >= 32 && wide_cap >= 63) k = 63;
+        else if (eff_win >= 32 && m.count >= 16 && wide_cap >= 31) k = 31;
+        else if (eff_win >= 16 && m.count >= 8 && wide_cap >= 15) k = 15;
+        else if (m.match_len >= 12 && m.count >= 8 && wide_cap >= 15) k = 15;
         else return 0;
         const int32_t pad_tok = out_tokens[static_cast<std::size_t>(m.count - 1)];
         for (int i = m.count; i < k; ++i) {
@@ -930,7 +943,8 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         suffix_.append(token_pos, anchor_arr);
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
-            const int wide_k = lookup_tree_wide(wide_probe);
+            draft::SuffixWideMatch m{};
+            const int wide_k = lookup_tree_wide(wide_probe, &m);
             if (wide_k >= 15) {
                 return inner_.override_proposal(
                     std::span<const int32_t>(
@@ -939,11 +953,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                     stream);
             }
             tree_wide_win_ = 8;
-            const draft::SuffixMatch m = suffix_.lookup(seppia::kernels::k_max_tree_nodes - 1);
             if (m.count > 0 && m.match_len >= 6) {
                 inner_.set_suffix_hint(
                     m.match_len,
-                    std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)));
+                    std::span<const int32_t>(wide_probe.data(), static_cast<std::size_t>(m.count)));
             } else {
                 inner_.set_suffix_hint(0, {});
             }
@@ -976,7 +989,8 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         suffix_.append(first_verified_pos, verified_tokens);
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
-            const int wide_k = lookup_tree_wide(wide_probe);
+            draft::SuffixWideMatch m{};
+            const int wide_k = lookup_tree_wide(wide_probe, &m);
             if (wide_k >= 15) {
                 const int commit_rows = static_cast<int>(verified_tokens.size());
                 const int commit_start = first_verified_pos - 1;
@@ -988,11 +1002,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                     stream);
             }
             tree_wide_win_ = 8;
-            const draft::SuffixMatch m = suffix_.lookup(seppia::kernels::k_max_tree_nodes - 1);
             if (m.count > 0 && m.match_len >= 6) {
                 inner_.set_suffix_hint(
                     m.match_len,
-                    std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)));
+                    std::span<const int32_t>(wide_probe.data(), static_cast<std::size_t>(m.count)));
             } else {
                 inner_.set_suffix_hint(0, {});
             }
@@ -1215,12 +1228,22 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
                                                             : weights::DenseFormat::int8);
 
-    const CodebookHostLayout cb_layout =
+    const CodebookLayout cb_layout =
         plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
     codebook_bytes_ = cb_layout.total_bytes;
 
+    std::size_t free_vram_bytes = 0;
+    std::size_t total_vram_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_vram_bytes, &total_vram_bytes));
+    const std::size_t dflash_base_bytes =
+        estimate_non_codebook_vram_bytes(cfg_, weight_format_, kv_ring_bytes_, scratch_bytes_);
+    const bool want_host_codebooks = should_use_host_codebooks(
+        settings.host_codebooks, free_vram_bytes, settings.vram_reserve_bytes, dflash_base_bytes,
+        cb_layout.total_bytes);
+    const bool is_auto_host_fallback = !settings.host_codebooks.has_value() && want_host_codebooks;
+
     void* cb_dev_base = nullptr;
-    if (settings.host_codebooks) {
+    if (want_host_codebooks) {
         std::string pin_err;
         auto pinned =
             cuda::try_pin(cb_layout.total_bytes, os::host_pin_headroom_bytes(), &pin_err, nullptr);
@@ -1230,6 +1253,12 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         if (pinned.has_value() && cb_dev_base != nullptr) {
             codebooks_host_ = std::move(*pinned);
             codebooks_on_host_ = true;
+            if (is_auto_host_fallback) {
+                perf::state().note(
+                    "dflash2_host_codebooks",
+                    "tight VRAM headroom (<512 MiB); using pinned host UVA codebooks");
+                log::info("dflash2: codebooks placed on pinned host UVA (tight VRAM headroom)");
+            }
         } else {
             const std::string reason = pin_err.empty() ? "host pin unavailable" : pin_err;
             perf::state().note("dflash2_codebook_vram", reason.c_str());
@@ -2132,7 +2161,11 @@ draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stre
     last_stream_ = stream;
     const int count = std::min(static_cast<int>(tokens.size()), max_tokens_);
     kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
-    return make_proposal(false);
+    draft::Proposal p = make_proposal(false);
+    p.tree_spec_dev = nullptr;
+    p.count_dev = nullptr;
+    p.host_count = count;
+    return p;
 }
 
 void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {

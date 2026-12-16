@@ -1,13 +1,16 @@
 #include "core/log.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "engine/fake.h"
 #include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
 #include "models/common/model.h"
+#include "models/qwen4/ple.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
 #include "serve/telemetry.h"
+#include "serve_test_helpers.h"
 #include "test_support.h"
 #include "text/grammar.h"
 #include "tier/disk.h"
@@ -18,11 +21,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -400,7 +405,8 @@ void test_serve_http_sse_concurrent_stress() {
     serve::ServerOptions opts;
     opts.max_queue = 32;
     opts.model_id = "qwen4-concurrency";
-    serve::Server server(engine, fmt, std::move(opts));
+    auto router = test::make_single_model_router(engine, fmt, opts);
+    serve::Server server(*router, std::move(opts));
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
     server.start();
     const int port = server.port();
@@ -419,6 +425,8 @@ void test_serve_http_sse_concurrent_stress() {
     std::atomic<int> failures{0};
     std::mutex ids_mu;
     std::vector<std::string> completion_ids;
+
+    (void)make_client(port).Get("/health");
 
     std::vector<std::thread> clients;
     clients.reserve(k_clients);
@@ -584,7 +592,8 @@ void test_serve_backpressure_and_shutdown() {
         serve::ServerOptions opts;
         opts.max_queue = 2;
         opts.model_id = "qwen4-queue";
-        serve::Server server(engine, fmt, std::move(opts));
+        auto router = test::make_single_model_router(engine, fmt, opts);
+        serve::Server server(*router, std::move(opts));
         SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
         server.start();
         const int port = server.port();
@@ -687,7 +696,8 @@ void test_serve_backpressure_and_shutdown() {
         serve::ServerOptions opts;
         opts.max_queue = 8;
         opts.model_id = "qwen4-stop";
-        serve::Server server(engine, fmt, std::move(opts));
+        auto router = test::make_single_model_router(engine, fmt, opts);
+        serve::Server server(*router, std::move(opts));
         SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
         server.start();
         const int port = server.port();
@@ -918,6 +928,14 @@ void test_thinking_guard_concurrent_stress() {
     };
     const std::vector<int32_t> q_pool = collect_plain(qfmt);
     const std::vector<int32_t> i_pool = collect_plain(ifmt);
+    auto build_close_seq = [](const text::ChatFormat& fmt, int32_t close_id) {
+        std::vector<int32_t> seq =
+            fmt.tokenizer().encode("\n\n" + std::string(text::k_default_thinking_loop_note), false);
+        seq.push_back(close_id);
+        return seq;
+    };
+    const std::vector<int32_t> q_close_seq = build_close_seq(qfmt, q_close);
+    const std::vector<int32_t> i_close_seq = build_close_seq(ifmt, i_close);
 
     perf::state().reset();
     constexpr int k_threads = 16;
@@ -933,6 +951,7 @@ void test_thinking_guard_concurrent_stress() {
                 const bool use_qwen = (t & 1) == 0;
                 text::GrammarEngine& eng = use_qwen ? qengine : iengine;
                 const std::vector<int32_t>& pool = use_qwen ? q_pool : i_pool;
+                const std::vector<int32_t>& close_seq = use_qwen ? q_close_seq : i_close_seq;
                 const int32_t open_tok = use_qwen ? q_open : i_open;
                 const int32_t close_tok = use_qwen ? q_close : i_close;
                 const int ngram = 8 + (t % 5);
@@ -978,7 +997,33 @@ void test_thinking_guard_concurrent_stress() {
                     }
                     if ((iter & 3) == 0) {
                         if (!c->try_accept(pool[static_cast<std::size_t>(ngram - 1)]) ||
-                            !c->is_active() || !c->try_accept(close_tok) || c->is_active()) {
+                            !c->is_active() || !c->try_accept(close_seq[0])) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        const int mid_note = c->checkpoint();
+                        for (std::size_t k = 1; k < close_seq.size(); ++k) {
+                            if (!c->try_accept(close_seq[k])) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                        if (c->is_active()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        c->rollback_to(mid_note);
+                        if (!c->is_active()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        for (std::size_t k = 1; k < close_seq.size(); ++k) {
+                            if (!c->try_accept(close_seq[k])) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                        if (c->is_active()) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                             return;
                         }
@@ -1013,6 +1058,247 @@ void test_thinking_guard_concurrent_stress() {
     perf::state().reset();
 }
 
+void test_ple_prefetch_worker_concurrent_stress() {
+    namespace q4 = seppia::models::qwen4;
+    constexpr int k_workers = 8;
+    StartGate gate(k_workers);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_workers);
+    for (int t = 0; t < k_workers; ++t) {
+        threads.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                q4::PlePrefetchWorker worker;
+                std::array<int, 2> slot_val{0, 0};
+                bool prev_canceled = false;
+                for (int step = 0; step < 64; ++step) {
+                    const int s = step & 1;
+                    const int expect = t * 1000 + step + 1;
+                    q4::PlePrefetchJob job{};
+                    job.slot = s;
+                    job.before_gather = [&slot_val, s] {
+                        slot_val[static_cast<std::size_t>(s)] = -1;
+                    };
+                    job.after_gather = [&slot_val, s, expect] {
+                        slot_val[static_cast<std::size_t>(s)] = expect;
+                    };
+                    worker.submit(std::move(job));
+                    if (step > 0) {
+                        const int prev_s = (step - 1) & 1;
+                        worker.wait_slot(prev_s);
+                        if (!prev_canceled &&
+                            slot_val[static_cast<std::size_t>(prev_s)] != t * 1000 + step) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    prev_canceled = false;
+                    if ((step & 15) == 15) {
+                        worker.cancel_pending();
+                        prev_canceled = true;
+                    }
+                }
+                worker.drain();
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(threads);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
+void test_request_scope_16_thread_and_overflow() {
+    perf::EnginePerf ep;
+    constexpr int k_threads = 16;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                perf::RequestScope outer(&ep);
+                perf::state().note("outer_key", "v");
+                try {
+                    perf::RequestScope inner(&ep);
+                    static constexpr std::array<const char*, 20> k_keys = {
+                        "k0",  "k1",  "k2",  "k3",  "k4",  "k5",  "k6",  "k7",  "k8",  "k9",
+                        "k10", "k11", "k12", "k13", "k14", "k15", "k16", "k17", "k18", "k19",
+                    };
+                    for (const char* k : k_keys) {
+                        perf::state().note(k, "d");
+                    }
+                    if (inner.dropped_notes != 4) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (t % 2 == 0) throw std::runtime_error("unwind");
+                } catch (const std::runtime_error&) {
+                }
+                if (outer.note_count != 1 || outer.dropped_notes != 0) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                (void)perf::format_warnings(outer);
+                (void)serve::telemetry::sample(t % 4);
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(threads);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
+void test_os_direct_io_and_stream_parser_concurrent_stress() {
+    test::TempDir tmp("seppia_conc_os_stream");
+    const std::filesystem::path file_path = tmp.child("direct_stress.bin");
+    constexpr std::size_t k_file_bytes = 256 * 1024;
+    std::vector<std::byte> payload(k_file_bytes);
+    for (std::size_t i = 0; i < k_file_bytes; ++i) {
+        payload[i] = static_cast<std::byte>((i * 131u + 17u) & 0xFFu);
+    }
+    {
+        os::DirectWriter writer(file_path, k_file_bytes);
+        writer.write_at(0, payload.data(), payload.size());
+        writer.flush_range(0, payload.size());
+        writer.close();
+    }
+
+    const os::MappedFile mf(file_path);
+    SEPPIA_TEST_EQ(mf.size(), k_file_bytes);
+
+    const text::ChatFormat qfmt = test::make_qwen4_chat_format();
+    const text::ChatFormat ifmt = make_inkling2_test_format();
+    const std::vector<int32_t> q_tokens = qfmt.tokenizer().encode(
+        "<think>plan</think>\n\nhello<tool_call>\n<function=get_weather>\n"
+        "<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>",
+        true);
+    const std::vector<int32_t> i_tokens = ifmt.tokenizer().encode(
+        "<|message_model|><|content_thinking|>plan<|end_message|>"
+        "<|message_model|><|content_text|>hello<|end_message|>"
+        "<|message_model|><|content_invoke_tool_json|>{\"name\":\"get_weather\","
+        "\"args\":{\"city\":\"Rome\"}}<|end_message|><|end_sampling|>",
+        true);
+
+    constexpr int k_threads = 8;
+    std::barrier sync_point(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            struct BarrierGuard {
+                std::barrier<>& b;
+                bool active = true;
+                ~BarrierGuard() noexcept {
+                    if (active) b.arrive_and_drop();
+                }
+            } barrier_guard{sync_point};
+
+            constexpr std::size_t k_buf_bytes = 16 * 1024;
+            void* raw_buf = os::alloc_host(k_buf_bytes);
+            struct BufGuard {
+                void* ptr;
+                std::size_t bytes;
+                ~BufGuard() noexcept { os::free_host(ptr, bytes); }
+            } buf_guard{raw_buf, k_buf_bytes};
+            auto* dst = static_cast<std::byte*>(raw_buf);
+            std::vector<std::byte> cached_buf(4096);
+
+            sync_point.arrive_and_wait();
+            try {
+                for (int iter = 0; iter < 16; ++iter) {
+                    const std::size_t page_slot =
+                        static_cast<std::size_t>((t * 5 + iter * 3) % 12);
+                    const std::size_t off = page_slot * k_buf_bytes;
+                    std::memset(dst, 0, k_buf_bytes);
+                    mf.read_direct(off, dst, k_buf_bytes);
+                    if (std::memcmp(dst, payload.data() + off, k_buf_bytes) != 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+
+                    std::array<os::DirectReadOp, 4> batch{};
+                    for (std::size_t k = 0; k < batch.size(); ++k) {
+                        const std::size_t op_off =
+                            ((page_slot * 4 + k * 7) % 60) * std::size_t{4096};
+                        batch[k] = os::DirectReadOp{op_off, dst + k * 4096, 4096};
+                    }
+                    std::memset(dst, 0, k_buf_bytes);
+                    mf.read_direct_batch(batch);
+                    for (std::size_t k = 0; k < batch.size(); ++k) {
+                        if (std::memcmp(dst + k * 4096,
+                                        payload.data() + batch[k].aligned_offset_bytes,
+                                        4096) != 0) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+
+                    const std::size_t cached_off = off + 137;
+                    mf.read_cached(cached_off, cached_buf.data(), cached_buf.size());
+                    if (std::memcmp(cached_buf.data(), payload.data() + cached_off,
+                                    cached_buf.size()) != 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    (void)mf.is_cached(off, k_buf_bytes);
+                }
+
+                sync_point.arrive_and_wait();
+                for (int iter = 0; iter < 4; ++iter) {
+                    os::AsyncPrefaulter pf;
+                    pf.start({os::PrefaultRange{mf.data(), mf.size()}});
+                    (void)pf.active();
+                    (void)pf.prefaulted_bytes();
+                    pf.stop();
+                    if (pf.active()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+
+                sync_point.arrive_and_wait();
+                barrier_guard.active = false;
+                for (int iter = 0; iter < 12; ++iter) {
+                    const bool use_qwen = ((t + iter) & 1) == 0;
+                    const text::ChatFormat& fmt = use_qwen ? qfmt : ifmt;
+                    const nlohmann::ordered_json msgs = nlohmann::ordered_json::array(
+                        {{{"role", "user"},
+                          {"content", "msg_" + std::to_string(t) + "_" + std::to_string(iter)}}});
+                    const text::RenderedPrompt rp = fmt.render(msgs, nullptr, text::ChatOptions{});
+                    if (rp.ids.empty()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    text::StreamParser sp = fmt.parser({});
+                    std::vector<text::Delta> deltas;
+                    const auto& toks = use_qwen ? q_tokens : i_tokens;
+                    for (const int32_t tok : toks) {
+                        if (sp.finished()) break;
+                        sp.feed(tok, deltas);
+                    }
+                    sp.finish(deltas);
+                    const text::Completion comp = sp.result();
+                    if (comp.reasoning_content != "plan" || comp.content != "hello" ||
+                        comp.tool_calls.size() != 1 || comp.tool_calls[0].name != "get_weather" ||
+                        comp.tool_calls[0].arguments.find("Rome") == std::string::npos) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1025,5 +1311,8 @@ int main() {
         test_log_and_telemetry_stress();
         test_resolve_seed_stress();
         test_disk_tier_concurrent_stress();
+        test_ple_prefetch_worker_concurrent_stress();
+        test_request_scope_16_thread_and_overflow();
+        test_os_direct_io_and_stream_parser_concurrent_stress();
     });
 }

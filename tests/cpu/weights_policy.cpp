@@ -1,9 +1,15 @@
+#include "kernels/common/s8tc_moe_layout.h"
 #include "seppia/weights_policy.h"
 #include "test_support.h"
+#include "weights/repack_moe.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 int main() {
     return seppia::test::run("weights_policy", [] {
@@ -121,6 +127,293 @@ int main() {
         SEPPIA_TEST_CHECK(!parse_exl3_dense("q8_hc6").has_value());
         SEPPIA_TEST_EQ(name_of(Exl3DenseMode::native), std::string_view("native"));
         SEPPIA_TEST_EQ(name_of(Exl3DenseMode::q8_0), std::string_view("q8_0"));
+
+        static_assert(storage_bytes(Storage::fp8_e5m2, 16, 4) == 64);
+        static_assert(storage_bytes(Storage::fp8_e8m0, 16, 4) == 64);
+        static_assert(is_e8m0_scale_storage(Storage::fp8_e8m0));
+        static_assert(is_e8m0_scale_storage(Storage::u8));
+        static_assert(!is_e8m0_scale_storage(Storage::fp8_e4m3));
+
+        static_assert(dense_spec(DenseFormat::q5_0).needs_q8_sum == false);
+        static_assert(dense_spec(DenseFormat::q2_k).needs_q8_sum == false);
+        static_assert(dense_spec(DenseFormat::q4_k).needs_q8_sum == true);
+        static_assert(dense_spec(DenseFormat::mxfp8).qk == 32);
+        static_assert(dense_spec(DenseFormat::mxfp8).needs_scales == true);
+        static_assert(dense_spec(DenseFormat::mxfp8_block32).group_rows == 32);
+        static_assert(dense_spec(DenseFormat::mxfp8_block32).allows_tail_cols == true);
+        static_assert(dense_spec(DenseFormat::nvfp4).qk == 16);
+        static_assert(dense_spec(DenseFormat::fp8_block).group_rows == 128);
+        static_assert(dense_spec(DenseFormat::fp8_block).allows_tail_cols == true);
+        static_assert(expert_spec(ExpertFormat::fp8_block).group_rows == 128);
+
+        for (const auto& [name, fmt] : k_dense_names) {
+            SEPPIA_TEST_CHECK(parse_dense(name) == fmt);
+            SEPPIA_TEST_EQ(name_of(fmt), name);
+        }
+        for (const auto& [name, fmt] : k_expert_names) {
+            SEPPIA_TEST_CHECK(parse_expert(name) == fmt);
+            SEPPIA_TEST_EQ(name_of(fmt), name);
+        }
+
+        const uint8_t dummy_buf[64]{};
+        const float dummy_sc = 1.0f;
+        Dense ok_mxfp8{};
+        ok_mxfp8.data = dummy_buf;
+        ok_mxfp8.scales = dummy_buf;
+        ok_mxfp8.rows = 32;
+        ok_mxfp8.cols = 64;
+        ok_mxfp8.format = DenseFormat::mxfp8;
+        validate_dense(ok_mxfp8, 64);
+
+        Dense bad_scale = ok_mxfp8;
+        bad_scale.scales = nullptr;
+        SEPPIA_TEST_THROWS(validate_dense(bad_scale), std::runtime_error);
+
+        Dense bad_gs = ok_mxfp8;
+        bad_gs.global_scale = 2.0f;
+        SEPPIA_TEST_THROWS(validate_dense(bad_gs), std::runtime_error);
+
+        Dense ok_nvfp4 = ok_mxfp8;
+        ok_nvfp4.format = DenseFormat::nvfp4;
+        ok_nvfp4.global_scale = 0.5f;
+        validate_dense(ok_nvfp4);
+        ok_nvfp4.global_scale = std::numeric_limits<float>::quiet_NaN();
+        SEPPIA_TEST_THROWS(validate_dense(ok_nvfp4), std::runtime_error);
+        ok_nvfp4.global_scale = -1.0f;
+        SEPPIA_TEST_THROWS(validate_dense(ok_nvfp4), std::runtime_error);
+
+        Dense ok_blk32 = ok_mxfp8;
+        ok_blk32.format = DenseFormat::mxfp8_block32;
+        ok_blk32.rows = 33;
+        ok_blk32.cols = 48;
+        validate_dense(ok_blk32);
+
+        Expert ok_ex{};
+        ok_ex.w13 = dummy_buf;
+        ok_ex.w13_scale = &dummy_sc;
+        ok_ex.w2 = dummy_buf;
+        ok_ex.w2_scale = &dummy_sc;
+        ok_ex.w13_format = ExpertFormat::fp8_block;
+        ok_ex.w2_format = ExpertFormat::fp8_block;
+        ok_ex.gate_up = GateUpLayout::split;
+        validate_expert(ok_ex, 256, 256, 8, 2);
+
+        Expert bad_ex = ok_ex;
+        bad_ex.gate_up = GateUpLayout::interleaved;
+        SEPPIA_TEST_THROWS(validate_expert(bad_ex, 256, 256, 8, 2), std::runtime_error);
+        bad_ex = ok_ex;
+        bad_ex.w13_scale = nullptr;
+        SEPPIA_TEST_THROWS(validate_expert(bad_ex, 256, 256, 8, 2), std::runtime_error);
+    }
+
+    {
+        using kernels::MoeS8tcTileIQ4_XS;
+        using kernels::MoeS8tcTileQ4_K;
+        using kernels::supports_moe_s8tc;
+        using kernels::supports_moe_s8tc_gate_up;
+
+        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 512, 2048));
+        static_assert(supports_moe_s8tc(ExpertFormat::q4_k, 2304, 2304));
+        static_assert(supports_moe_s8tc(ExpertFormat::q2_k, 512, 2048));
+        static_assert(supports_moe_s8tc(ExpertFormat::q3_k, 2048, 512));
+        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q2_k, GateUpLayout::split, 512, 2048));
+        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q3_k, GateUpLayout::split, 512, 2048));
+        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 4096));
+        static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 4352));
+        static_assert(!supports_moe_s8tc(ExpertFormat::q4_k, 2304, 1152));
+        static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 24, 256));
+        static_assert(!supports_moe_s8tc(ExpertFormat::q5_k, 512, 2048));
+        static_assert(!supports_moe_s8tc(ExpertFormat::q6_k, 512, 2048));
+        static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 0, 256));
+        static_assert(!supports_moe_s8tc(ExpertFormat::q4_k, 16, 0));
+
+        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::iq4_xs, GateUpLayout::split, 512, 2048));
+        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q4_k, GateUpLayout::split, 1152, 2304));
+        static_assert(!supports_moe_s8tc_gate_up(ExpertFormat::iq4_xs, GateUpLayout::split, 24, 256));
+        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::iq4_xs, GateUpLayout::interleaved, 8, 256));
+        static_assert(!supports_moe_s8tc_gate_up(ExpertFormat::q4_k, GateUpLayout::interleaved, 4, 256));
+
+        auto verify_host_roundtrip = [](ExpertFormat fmt, int experts, int rows, int cols) {
+            const std::size_t blk_b = kernels::moe_s8tc_block_bytes(fmt);
+            const int n_sb = cols / 256;
+            const std::size_t row_b = static_cast<std::size_t>(n_sb) * blk_b;
+            const std::size_t total_b = static_cast<std::size_t>(experts) * rows * row_b;
+            std::vector<uint8_t> orig(total_b);
+            uint32_t state = 0x12345678u ^ static_cast<uint32_t>(cols * 17 + rows);
+            for (uint8_t& b : orig) {
+                state = state * 1664525u + 1013904223u;
+                b = static_cast<uint8_t>(state >> 24);
+            }
+            std::vector<uint8_t> packed = orig;
+            repack_moe_s8tc_host_inplace(packed.data(), experts, rows, cols, fmt);
+
+            const int n_strips = rows / 16;
+            const std::size_t tile_b = kernels::moe_s8tc_tile_bytes(fmt);
+            const std::size_t strip_b = static_cast<std::size_t>(n_sb) * tile_b;
+
+            for (int e = 0; e < experts; ++e) {
+                for (int st = 0; st < n_strips; ++st) {
+                    const std::size_t strip_idx = static_cast<std::size_t>(e) * n_strips + st;
+                    const uint8_t* p_strip = packed.data() + strip_idx * strip_b;
+                    const uint8_t* o_strip = orig.data() + strip_idx * strip_b;
+                    for (int sb = 0; sb < n_sb; ++sb) {
+                        const uint8_t* tile_ptr = p_strip + static_cast<std::size_t>(sb) * tile_b;
+                        if (fmt == ExpertFormat::iq4_xs) {
+                            MoeS8tcTileIQ4_XS tile{};
+                            std::memcpy(&tile, tile_ptr, sizeof(tile));
+                            for (int r = 0; r < 16; ++r) {
+                                const uint8_t* o_blk = o_strip + r * row_b + sb * blk_b;
+                                uint32_t h0 = 0, h1 = 0;
+                                std::memcpy(&h0, o_blk, 4);
+                                std::memcpy(&h1, o_blk + 4, 4);
+                                SEPPIA_TEST_EQ(tile.hdr[r].x, h0);
+                                SEPPIA_TEST_EQ(tile.hdr[r].y, h1);
+                                const int gid = r & 7;
+                                const bool hi = r >= 8;
+                                for (int sub = 0; sub < 8; ++sub) {
+                                    for (int gth = 0; gth < 4; ++gth) {
+                                        const kernels::S8tcU32x2 lp =
+                                            kernels::moe_s8tc_ql_sub(tile.ql, sub, gid * 4 + gth);
+                                        const uint32_t got = hi ? lp.y : lp.x;
+                                        uint32_t exp = 0;
+                                        std::memcpy(&exp, o_blk + 8 + sub * 16 + gth * 4, 4);
+                                        SEPPIA_TEST_EQ(got, exp);
+                                    }
+                                }
+                            }
+                        } else if (fmt == ExpertFormat::q4_k) {
+                            MoeS8tcTileQ4_K tile{};
+                            std::memcpy(&tile, tile_ptr, sizeof(tile));
+                            for (int r = 0; r < 16; ++r) {
+                                const uint8_t* o_blk = o_strip + r * row_b + sb * blk_b;
+                                uint32_t h[4]{};
+                                std::memcpy(h, o_blk, 16);
+                                SEPPIA_TEST_EQ(tile.hdr[r].x, h[0]);
+                                SEPPIA_TEST_EQ(tile.hdr[r].y, h[1]);
+                                SEPPIA_TEST_EQ(tile.hdr[r].z, h[2]);
+                                SEPPIA_TEST_EQ(tile.hdr[r].w, h[3]);
+                                const int gid = r & 7;
+                                const bool hi = r >= 8;
+                                for (int sub = 0; sub < 8; ++sub) {
+                                    const int grp = sub >> 1;
+                                    const int sh = (sub & 1) * 4;
+                                    for (int gth = 0; gth < 4; ++gth) {
+                                        const kernels::S8tcU32x2 lp =
+                                            kernels::moe_s8tc_ql_sub(tile.ql, sub, gid * 4 + gth);
+                                        const uint32_t got = hi ? lp.y : lp.x;
+                                        uint32_t w_lo = 0, w_hi = 0;
+                                        std::memcpy(&w_lo, o_blk + 16 + grp * 32 + gth * 4, 4);
+                                        std::memcpy(&w_hi, o_blk + 16 + grp * 32 + 16 + gth * 4, 4);
+                                        const uint32_t exp =
+                                            ((w_lo >> sh) & 0x0F0F0F0Fu) |
+                                            (((w_hi >> sh) & 0x0F0F0F0Fu) << 4);
+                                        SEPPIA_TEST_EQ(got, exp);
+                                    }
+                                }
+                            }
+                        } else if (fmt == ExpertFormat::q2_k) {
+                            kernels::MoeS8tcTileQ2_K tile{};
+                            std::memcpy(&tile, tile_ptr, sizeof(tile));
+                            for (int r = 0; r < 16; ++r) {
+                                const uint8_t* o_blk = o_strip + r * row_b + sb * blk_b;
+                                uint32_t sc[4]{}, dm = 0;
+                                std::memcpy(sc, o_blk, 16);
+                                std::memcpy(&dm, o_blk + 80, 4);
+                                SEPPIA_TEST_EQ(tile.sc[r].x, sc[0]);
+                                SEPPIA_TEST_EQ(tile.sc[r].y, sc[1]);
+                                SEPPIA_TEST_EQ(tile.sc[r].z, sc[2]);
+                                SEPPIA_TEST_EQ(tile.sc[r].w, sc[3]);
+                                SEPPIA_TEST_EQ(tile.dm[r], dm);
+                                const int gid = r & 7;
+                                const bool hi = r >= 8;
+                                for (int n = 0; n < 2; ++n) {
+                                    for (int gth = 0; gth < 4; ++gth) {
+                                        const kernels::S8tcU32x4 qp = tile.qs[n][gid * 4 + gth];
+                                        uint32_t e_lo = 0, e_hi = 0;
+                                        std::memcpy(&e_lo, o_blk + 16 + n * 32 + gth * 4, 4);
+                                        std::memcpy(&e_hi, o_blk + 16 + n * 32 + 16 + gth * 4, 4);
+                                        SEPPIA_TEST_EQ(hi ? qp.y : qp.x, e_lo);
+                                        SEPPIA_TEST_EQ(hi ? qp.w : qp.z, e_hi);
+                                    }
+                                }
+                            }
+                        } else {
+                            kernels::MoeS8tcTileQ3_K tile{};
+                            std::memcpy(&tile, tile_ptr, sizeof(tile));
+                            for (int r = 0; r < 16; ++r) {
+                                const uint8_t* o_blk = o_strip + r * row_b + sb * blk_b;
+                                uint32_t sc[3]{};
+                                uint16_t d = 0;
+                                std::memcpy(sc, o_blk + 96, 12);
+                                std::memcpy(&d, o_blk + 108, 2);
+                                SEPPIA_TEST_EQ(tile.sc[r][0], sc[0]);
+                                SEPPIA_TEST_EQ(tile.sc[r][1], sc[1]);
+                                SEPPIA_TEST_EQ(tile.sc[r][2], sc[2]);
+                                SEPPIA_TEST_EQ(tile.d[r], d);
+                                const int gid = r & 7;
+                                const bool hi = r >= 8;
+                                for (int gth = 0; gth < 4; ++gth) {
+                                    const kernels::S8tcU32x4 hp = tile.hm[gid * 4 + gth];
+                                    uint32_t h_lo = 0, h_hi = 0;
+                                    std::memcpy(&h_lo, o_blk + gth * 4, 4);
+                                    std::memcpy(&h_hi, o_blk + 16 + gth * 4, 4);
+                                    SEPPIA_TEST_EQ(hi ? hp.y : hp.x, h_lo);
+                                    SEPPIA_TEST_EQ(hi ? hp.w : hp.z, h_hi);
+                                    for (int n = 0; n < 2; ++n) {
+                                        const kernels::S8tcU32x4 qp = tile.qs[n][gid * 4 + gth];
+                                        uint32_t e_lo = 0, e_hi = 0;
+                                        std::memcpy(&e_lo, o_blk + 32 + n * 32 + gth * 4, 4);
+                                        std::memcpy(&e_hi, o_blk + 32 + n * 32 + 16 + gth * 4, 4);
+                                        SEPPIA_TEST_EQ(hi ? qp.y : qp.x, e_lo);
+                                        SEPPIA_TEST_EQ(hi ? qp.w : qp.z, e_hi);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        verify_host_roundtrip(ExpertFormat::iq4_xs, 2, 32, 256);
+        verify_host_roundtrip(ExpertFormat::q4_k, 2, 32, 512);
+        verify_host_roundtrip(ExpertFormat::iq4_xs, 1, 32, 2048);
+        verify_host_roundtrip(ExpertFormat::q4_k, 1, 32, 2304);
+        verify_host_roundtrip(ExpertFormat::iq4_xs, 1, 16, 4096);
+        verify_host_roundtrip(ExpertFormat::q2_k, 2, 32, 2048);
+        verify_host_roundtrip(ExpertFormat::q3_k, 2, 32, 512);
+        verify_host_roundtrip(ExpertFormat::q2_k, 1, 16, 512);
+        verify_host_roundtrip(ExpertFormat::q3_k, 1, 16, 2048);
+
+        {
+            std::vector<uint8_t> b0(2u * 32u * 136u, 0x5Au);
+            std::vector<uint8_t> b1(2u * 32u * 144u, 0xA5u);
+            std::vector<uint8_t> r0 = b0;
+            std::vector<uint8_t> r1 = b1;
+            repack_moe_s8tc_host_inplace(r0.data(), 2, 32, 256, ExpertFormat::iq4_xs);
+            repack_moe_s8tc_host_inplace(r1.data(), 2, 32, 256, ExpertFormat::q4_k);
+            const std::vector<MoeS8tcHostJob> jobs = {
+                {b0.data(), 2, 32, 256, ExpertFormat::iq4_xs},
+                {b1.data(), 2, 32, 256, ExpertFormat::q4_k},
+            };
+            repack_moe_s8tc_host_batch(jobs);
+            SEPPIA_TEST_CHECK(b0 == r0);
+            SEPPIA_TEST_CHECK(b1 == r1);
+        }
+
+        uint8_t dummy[16]{};
+        SEPPIA_TEST_THROWS(
+            repack_moe_s8tc_host_inplace(nullptr, 1, 16, 256, ExpertFormat::iq4_xs);,
+            std::runtime_error);
+        SEPPIA_TEST_THROWS(
+            repack_moe_s8tc_host_inplace(dummy, 0, 16, 256, ExpertFormat::iq4_xs);,
+            std::runtime_error);
+        SEPPIA_TEST_THROWS(
+            repack_moe_s8tc_host_inplace(dummy, 1, 16, 1152, ExpertFormat::q4_k);,
+            std::runtime_error);
+        SEPPIA_TEST_THROWS(
+            repack_moe_s8tc_host_inplace(dummy, 1, 16, 256, ExpertFormat::q5_k);,
+            std::runtime_error);
     }
 
     });

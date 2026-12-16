@@ -106,7 +106,7 @@ void tier::evict_to_fit(std::size_t need_bytes);
   - **Cold-path `Stream` drains:** `cuda::sync_download(Stream)`, `cuda::sync_setup(Stream)`, and `noexcept` `cuda::drain_teardown(Stream)` in `src/core/cuda_check.h`.
   - **Cold-path `Event` drains:** `cuda::sync_download(const Event&)`, `cuda::sync_stage(const Event&)`, `cuda::sync_setup(const Event&)`, `cuda::sync_diagnostic(const Event&)`, and `noexcept` `cuda::drain_teardown(const Event&)` in `src/core/stream.h`.
   - **Bounded host and device allocations:** `cuda::Arena` + `Bump` or `nn::Ctx` for device scratch, and `cuda::try_pin()` / `cuda::try_map()` after explicit `os::ram_available_bytes()` / `os::has_ram_headroom()` checks in `src/core/memory.h`.
-  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers such as VMM unmap teardown in `src/core/heap.cpp` and benchmark timing fences in `src/cli/bench.cpp`.
+  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers — currently only cold VMM teardown before `cuMemUnmap` in `src/core/heap.cpp:373`.
 - **Zero silent fallbacks.** Every degraded path must emit one structured `[seppia:perf]` or `perf::state().note(...)` entry stating reason and impact, latched per request or via `std::call_once`.
 - **Device kernel hygiene & zero hot spills:** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>` constants, vectorize loads (`float4`, `uint4`), never use STL containers on device, and verify `python3 scripts/check_spills.py <build_dir> --strict-hot` reports `0` hot spills across `sm_86`/`sm_89`/`sm_120`/`sm_120a` on both CUDA `12.8` and `13.4`. Do not merge distinct hot `__global__` kernels with different tile shapes or MMA atoms into unreadable `if constexpr` mega-templates.
 
@@ -125,7 +125,7 @@ void tier::evict_to_fit(std::size_t need_bytes);
   - **Mandatory general regression test for every bug:** Every fix must ship a permanent, general regression test covering the full failure class (fails before fix, passes after, `0` silent skips in `-L cpu` on Linux and Windows).
 - **Mandatory hardware proof gates (no optimization, memory policy, or kernel ships unverified):**
   - **Eager vs. CUDA Graph bit-identity & logit parity:** Any GEMM, norm, attention, MoE, GDN, or graph change must pass `test_model_decode_graph` (bit-identical eager vs graphed decode) and `seppia validate --compare-logits` (`top1 = 1.0`, `KL = 0` for lossless algebraic/schedule refactors).
-  - **Multi-warp sanitizers & spills:** Every new or modified multi-warp CUDA kernel must be covered by `bash scripts/racecheck.sh <build_dir>` (`0` `synccheck`/`racecheck` hazards) and pass `python3 scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills across `sm_86`/`sm_89`/`sm_120`/`sm_120a` on CUDA `12.8` and `13.4`).
+  - **Multi-warp sanitizers & spills:** Every new or modified multi-warp CUDA kernel must be covered by `python3 scripts/check_cuda_sanitizers.py <build_dir>` (`0` `memcheck`/`synccheck`/`racecheck` hazards) and pass `python3 scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills across `sm_86`/`sm_89`/`sm_120`/`sm_120a` on CUDA `12.8` and `13.4`).
   - **Host RAM, SSD writes & VRAM leaks:** Any loader, PLE, KV tier, mmap, or VRAM/RAM planner change must pass `python3 scripts/profile_mem.py --repeat 2` (including `--max-vram-leak-mb 0`, `--warm-max-write-mb`, and `--ram-cap` / `--vram-leave-mib` with `vram_balloon`) without regressing 16–32 GB VRAM / 32–64 GB RAM machines.
   - **Target-Silicon empirical proof:** Measure Before vs After `seppia bench` / `test_kernels_*` on the exact target GPU (`sm_86`/`sm_89`/`sm_120a`) before merging.
 
@@ -136,7 +136,7 @@ void tier::evict_to_fit(std::size_t need_bytes);
 - **Zero explanatory prose comments.** Code must be self-documenting via crisp names and types. Delete every comment that narrates C++, explains obvious behavior, draws section banners, or drifts from code.
 - **Keep ONLY rare, verified non-obvious invariants (1–2 lines, verified against the code below):**
   1. **Hardware, PTX, MMA, SMEM-swizzle, compiler-spill, or concurrency invariants** stating what breaks if removed.
-  2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for `cudaDeviceSynchronize()` in VMM unmap teardown (`src/core/heap.cpp`) or benchmark timing fences (`src/cli/bench.cpp`).
+  2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (currently only cold VMM teardown in `src/core/heap.cpp:373`).
 - **Pre-merge unslop gates:** Run `python3 scripts/style_scan.py . --include-tests --strict`, `python3 scripts/perf_lint.py --strict`, and `python3 scripts/check_spills.py <build_dir> --strict-hot`. Verify zero dead/zero-caller files (`git grep`), clean git tree, and net `-LOC` where possible.
 
 ---

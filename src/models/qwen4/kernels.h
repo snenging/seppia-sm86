@@ -79,10 +79,6 @@ void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, 
                       const float* row_scales, const float* col_scales, int rows, int cols,
                       cudaStream_t stream);
 
-void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
-                             const float* row_scales, const float* col_scales, int rows, int cols,
-                             cudaStream_t stream);
-
 void ple_gate_value(const __nv_bfloat16* key_normed, const __nv_bfloat16* query_normed,
                     const __nv_bfloat16* value, __nv_bfloat16* gated_out, int tokens, int hc_count,
                     int hidden, cudaStream_t stream);
@@ -103,7 +99,7 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
 
 void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
                                const kernels::TreeCommit* commit_dev, int linear_count,
-                               cudaStream_t stream);
+                               cudaStream_t stream, const int32_t* linear_count_dev = nullptr);
 
 struct PleDeviceParams {
     uint64_t multipliers[k_max_ple_ngram];
@@ -142,22 +138,6 @@ void compact_rows_u16(uint16_t* buf, int row_elems, const kernels::TreeCommit* c
 
 void compact_batch_rows_u16(uint16_t* const* bufs_dev, int num_bufs, int row_elems,
                             const kernels::TreeCommit* commit_dev, cudaStream_t stream);
-
-inline constexpr int k_rollback_cta_elems = 8192;
-
-struct RollbackRegion {
-    const void* snap_base = nullptr;
-    float* dst = nullptr;
-    std::size_t elems = 0;
-    uint32_t cta_begin = 0;
-    uint32_t cta_end = 0;
-    bool is_f16 = false;
-};
-static_assert(std::is_trivially_copyable_v<RollbackRegion>);
-static_assert(!std::is_polymorphic_v<RollbackRegion>);
-
-void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream);
 
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,

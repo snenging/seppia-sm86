@@ -20,6 +20,8 @@ namespace {
 
 constexpr int k_threads = 256;
 
+using seppia::kernels::block_reduce_sum;
+using seppia::kernels::load_bf16x4;
 using seppia::kernels::pdl_device_enabled;
 using seppia::kernels::pdl_ldg_dep_bf16;
 using seppia::kernels::pdl_ldg_dep_f32;
@@ -28,6 +30,9 @@ using seppia::kernels::pdl_ldg_dep_i32;
 using seppia::kernels::pdl_ldg_dep_u4;
 using seppia::kernels::sigmoid_f32;
 using seppia::kernels::silu_f32;
+using seppia::kernels::sincos_cody_waite;
+using seppia::kernels::softplus_f32;
+using seppia::kernels::store_bf16x4;
 
 struct alignas(16) Bf16x8 {
     __nv_bfloat162 p0;
@@ -106,28 +111,6 @@ __device__ __forceinline__ void emit_q8_1_warp32(float xf, int32_t* dst_qs, floa
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
     if (lane == 0) *dst_ds = make_float2(d, d * static_cast<float>(qsum));
-}
-
-template <int k_n_threads = k_threads>
-__device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, offset);
-    }
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float acc = (lane < (k_n_threads >> 5)) ? smem[lane] : 0.0f;
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            acc += __shfl_down_sync(0xffffffffu, acc, offset);
-        }
-        if (lane == 0) smem[0] = acc;
-    }
-    __syncthreads();
-    return smem[0];
 }
 
 template <bool HasShared, bool AccumSs, bool HasCvec = false>
@@ -1055,10 +1038,12 @@ __global__ void __launch_bounds__(k_threads)
 ple_dilated_conv_k4d3_commit_kernel(const __nv_bfloat16* __restrict__ conv_in_stash,
                                     float* __restrict__ state, int channels,
                                     const kernels::TreeCommit* __restrict__ commit_dev,
-                                    int linear_count) {
+                                    int linear_count,
+                                    const int32_t* __restrict__ linear_count_dev) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (c >= channels) return;
-    const int n = commit_dev ? commit_dev->count : linear_count;
+    const int n = commit_dev ? commit_dev->count
+                             : (linear_count_dev ? *linear_count_dev : linear_count);
     if (n <= 0) return;
 
     const std::size_t C = static_cast<std::size_t>(channels);
@@ -1203,114 +1188,11 @@ compact_batch_rows_u16_kernel(uint16_t* const* __restrict__ bufs_dev, int row_el
     }
 }
 
-struct alignas(16) Half8 {
-    __half2 p0;
-    __half2 p1;
-    __half2 p2;
-    __half2 p3;
-};
-static_assert(sizeof(Half8) == 16 && alignof(Half8) == 16);
-
-template <class SrcT>
-__device__ __forceinline__ float rollback_to_f32(SrcT v) {
-    if constexpr (std::is_same_v<SrcT, __half>) return __half2float(v);
-    else return v;
-}
-
-template <class SrcT>
-__device__ __forceinline__ void rollback_copy_tile(const void* snap_base, std::size_t snap_off,
-                                                   float* dst, std::size_t rem, int tid) {
-    const auto* const src = reinterpret_cast<const SrcT*>(snap_base) + snap_off;
-    const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u);
-    constexpr int k_iters = k_rollback_cta_elems / (k_threads * 8);
-    if (aligned) {
-#pragma unroll
-        for (int k = 0; k < k_iters; ++k) {
-            const std::size_t idx =
-                static_cast<std::size_t>(k) * (k_threads * 8) + static_cast<std::size_t>(tid) * 8;
-            if (idx + 8 <= rem) {
-                if constexpr (std::is_same_v<SrcT, __half>) {
-                    const Half8 hv = *reinterpret_cast<const Half8*>(src + idx);
-                    const float2 f0 = __half22float2(hv.p0);
-                    const float2 f1 = __half22float2(hv.p1);
-                    const float2 f2 = __half22float2(hv.p2);
-                    const float2 f3 = __half22float2(hv.p3);
-                    *reinterpret_cast<float4*>(dst + idx) = make_float4(f0.x, f0.y, f1.x, f1.y);
-                    *reinterpret_cast<float4*>(dst + idx + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
-                } else {
-                    const float4 v0 = *reinterpret_cast<const float4*>(src + idx);
-                    const float4 v1 = *reinterpret_cast<const float4*>(src + idx + 4);
-                    *reinterpret_cast<float4*>(dst + idx) = v0;
-                    *reinterpret_cast<float4*>(dst + idx + 4) = v1;
-                }
-            } else {
-                for (std::size_t j = 0; j < 8 && idx + j < rem; ++j) dst[idx + j] = rollback_to_f32(src[idx + j]);
-            }
-        }
-    } else {
-        for (std::size_t idx = tid; idx < k_rollback_cta_elems && idx < rem; idx += k_threads) {
-            dst[idx] = rollback_to_f32(src[idx]);
-        }
-    }
-}
-
-__global__ void __launch_bounds__(k_threads)
-rollback_recurrent_batched_kernel(const RollbackRegion* __restrict__ regions, int num_regions,
-                                  int accepted_idx) {
-    __shared__ RollbackRegion sm_reg;
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) {
-        const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
-        int lo = 0;
-        int hi = num_regions - 1;
-        while (lo < hi) {
-            const int mid = (lo + hi) >> 1;
-            if (bx < regions[mid].cta_end) hi = mid;
-            else lo = mid + 1;
-        }
-        sm_reg = regions[lo];
-    }
-    __syncthreads();
-
-    const std::size_t base =
-        (static_cast<std::size_t>(blockIdx.x) - sm_reg.cta_begin) * k_rollback_cta_elems;
-    if (base >= sm_reg.elems) return;
-    const std::size_t rem = sm_reg.elems - base;
-    const std::size_t snap_off = static_cast<std::size_t>(accepted_idx) * sm_reg.elems + base;
-    float* const dst = sm_reg.dst + base;
-    if (sm_reg.is_f16) rollback_copy_tile<__half>(sm_reg.snap_base, snap_off, dst, rem, tid);
-    else rollback_copy_tile<float>(sm_reg.snap_base, snap_off, dst, rem, tid);
-}
-
-__device__ __forceinline__ float softplus_f32(float x) {
-    return x > 20.0f ? x : log1pf(expf(x));
-}
-
-__device__ __forceinline__ float4 load_bf16x4_f32(const __nv_bfloat16* p) {
-    const uint2 u = *reinterpret_cast<const uint2*>(p);
-    return make_float4(seppia::kernels::bf16_lo_to_f32(u.x), seppia::kernels::bf16_hi_to_f32(u.x),
-                       seppia::kernels::bf16_lo_to_f32(u.y), seppia::kernels::bf16_hi_to_f32(u.y));
-}
-
-__device__ __forceinline__ void store_bf16x4_f32(__nv_bfloat16* p, float4 v) {
-    const uint2 u =
-        make_uint2(seppia::kernels::pack_bf16x2(v.x, v.y), seppia::kernels::pack_bf16x2(v.z, v.w));
-    *reinterpret_cast<uint2*>(p) = u;
-}
-
 __device__ __forceinline__ void rope_sincos_cody_waite(int pair, int64_t pos,
                                                        float neg_2_log_theta_over_d, float& s,
                                                        float& c) {
-    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
-    constexpr float k_inv_two_pi = 0.15915494309189533577f;
-    constexpr float k_two_pi_hi = 6.28318500518798828125f;
-    constexpr float k_two_pi_lo = 3.019915982909033e-7f;
     const float inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-    const float angle = static_cast<float>(pos) * inv_freq;
-    const float turns = rintf(angle * k_inv_two_pi);
-    const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
-    __sincosf(rem, &s, &c);
+    sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
 }
 
 template <int k_n_threads>
@@ -1486,16 +1368,16 @@ scale_unpad_vec4_multirow_kernel(const SrcT* __restrict__ src, int src_ld,
         const float rs = __ldg(row_scales + r);
         float4 v{};
         if constexpr (std::is_same_v<SrcT, __nv_bfloat16>) {
-            v = load_bf16x4_f32(src + static_cast<std::size_t>(r) * src_ld + c);
+            v = load_bf16x4(src + static_cast<std::size_t>(r) * src_ld + c);
         } else {
             const int4 iv =
                 *reinterpret_cast<const int4*>(src + static_cast<std::size_t>(r) * src_ld + c);
             v = make_float4(static_cast<float>(iv.x), static_cast<float>(iv.y),
                             static_cast<float>(iv.z), static_cast<float>(iv.w));
         }
-        store_bf16x4_f32(dst + static_cast<std::size_t>(r) * dst_ld + c,
-                         make_float4(v.x * rs * cs.x, v.y * rs * cs.y, v.z * rs * cs.z,
-                                     v.w * rs * cs.w));
+        store_bf16x4(dst + static_cast<std::size_t>(r) * dst_ld + c,
+                     make_float4(v.x * rs * cs.x, v.y * rs * cs.y, v.z * rs * cs.z,
+                                 v.w * rs * cs.w));
     }
 }
 
@@ -1844,13 +1726,16 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
 
 void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
                                const kernels::TreeCommit* commit_dev, int linear_count,
-                               cudaStream_t stream) {
-    if (channels <= 0 || (commit_dev == nullptr && linear_count <= 0)) return;
+                               cudaStream_t stream, const int32_t* linear_count_dev) {
+    if (channels <= 0 ||
+        (commit_dev == nullptr && linear_count_dev == nullptr && linear_count <= 0)) {
+        return;
+    }
     SEPPIA_CHECK(conv_in_stash != nullptr && state != nullptr,
                  "qwen4::ple_dilated_conv1d_commit: null pointer");
     const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
     ple_dilated_conv_k4d3_commit_kernel<<<grid, k_threads, 0, stream>>>(
-        conv_in_stash, state, channels, commit_dev, linear_count);
+        conv_in_stash, state, channels, commit_dev, linear_count, linear_count_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2111,15 +1996,6 @@ void compact_batch_rows_u16(uint16_t* const* bufs_dev, int num_bufs, int row_ele
     CUDA_CHECK(cudaGetLastError());
 }
 
-void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream) {
-    if (num_regions <= 0 || total_ctas <= 0) return;
-    SEPPIA_CHECK(dev_regions != nullptr, "qwen4::rollback_recurrent_batched: null dev_regions");
-    rollback_recurrent_batched_kernel<<<static_cast<unsigned>(total_ctas), k_threads, 0, stream>>>(
-        dev_regions, num_regions, accepted_idx);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 __global__ void __launch_bounds__(k_threads)
 imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
                         const int32_t* __restrict__ mrope_thw, int q_heads, int total_heads,
@@ -2335,13 +2211,6 @@ void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, 
                       cudaStream_t stream) {
     launch_scale_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols,
                        "qwen4::scale_bf16_unpad: invalid arguments", stream);
-}
-
-void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
-                             const float* row_scales, const float* col_scales, int rows, int cols,
-                             cudaStream_t stream) {
-    launch_scale_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols,
-                       "qwen4::scale_i32_to_bf16_unpad: invalid arguments", stream);
 }
 
 }  // namespace seppia::models::qwen4::kernels_q4

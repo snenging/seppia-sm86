@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/engine.h"
+#include "text/grammar.h"
 
 #include <functional>
 #include <optional>
@@ -13,7 +14,7 @@
 
 namespace seppia::cli {
 
-inline constexpr std::string_view k_version = "0.6.4";
+inline constexpr std::string_view k_version = "0.7.0";
 
 struct ArgError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
@@ -156,15 +157,27 @@ struct EngineFlags {
 struct ServeFlags {
     EngineFlags engine;
     std::string host = "127.0.0.1";
+    std::string listen;
+    std::string admin_host = "127.0.0.1";
     std::string model_id;
+    std::vector<std::string> models;
+    std::string models_config;
+    std::string model_cache;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
-    std::string thinking_loop_guard_opt = "off";
+    std::string thinking_loop_guard_opt = "on";
+    std::string thinking_close_note{text::k_default_thinking_close_note};
+    std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string api_key_file;
     std::string cors_origin = "*";
     int port = 8003;
-    int max_queue = 4;
+    int admin_port = 0;
+    int max_queue = 64;
+    int max_connections = 1024;
+    int max_loaded_models = 1;
+    double queue_timeout_s = 60.0;
+    double drain_timeout_s = 30.0;
     int max_model_len = 0;
     int thinking_answer_reserve_tokens = 0;
     int image_max_tokens = 4096;
@@ -180,6 +193,7 @@ struct ServeFlags {
     int repeat_last_n = 0;
     bool no_banner = false;
     bool hud = false;
+    bool zdr = false;
 };
 
 struct BenchFlags {
@@ -239,6 +253,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& flags, bool
 void add_flags(ArgParser& ap, ServeFlags& flags);
 void check_flags(const ArgParser& ap, const ServeFlags& flags, int max_single_image_tokens);
 int parse_thinking_loop_guard(std::string_view value);
+std::pair<std::string, int> parse_listen_addr(std::string_view addr);
 
 void add_flags(ArgParser& ap, BenchFlags& flags);
 void check_flags(const BenchFlags& flags);

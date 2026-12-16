@@ -177,18 +177,8 @@ __global__ void __launch_bounds__(256) dequant_tile_rows_kernel(weights::Dense w
     out_u4[i] = make_uint4(bf[0], bf[1], bf[2], bf[3]);
 }
 
-// Unswizzles [m0|s2, m3|s0, m1|s3, m2|s1] sign-magnitude words to two's-complement int8x4; nz prevents -0 byte carry.
-__device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
-    const uint32_t mags = __byte_perm(word, 0u, 0x1320u) & 0x7F7F7F7Fu;
-    const uint32_t nz = (mags + 0x7F7F7F7Fu) & 0x80808080u;
-    const uint32_t signs = __byte_perm(word, 0u, 0x2031u) & nz;
-    const uint32_t sbit = signs >> 7;
-    const uint32_t mask = signs | (signs - sbit);
-    return (mags ^ mask) + sbit;
-}
-
 __device__ __forceinline__ uint32_t i8_sm_word_to_e4m3x4(uint32_t word) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     // fma by 64.0 (+ +0.0) rescales i8_sm q*2^-6 to exact BF16 integers and canonicalizes -0 to +0.
     uint32_t lo = i8_sm_lo_to_bf16x2(word);
     uint32_t hi = i8_sm_hi_to_bf16x2(word);
@@ -263,11 +253,12 @@ unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::DenseFormat Fmt, bool k_to_int8>
 __global__ void __launch_bounds__(256)
-dequant_tile_fp8_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
-                             float* __restrict__ out_scales) {
+dequant_tile_8bit_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
+                              float* __restrict__ out_scales) {
     using Tile = WeightTile<Fmt>;
+    constexpr float k_qmax = k_to_int8 ? 127.0f : 448.0f;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) >> 5;
     if (row >= w.rows) return;
@@ -284,8 +275,8 @@ dequant_tile_fp8_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
         for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
     }
     amax = warp_reduce_max(amax);
-    const float scale = amax * (1.0f / 448.0f);
-    const float inv_s = amax > 0.0f ? (448.0f / amax) : 0.0f;
+    const float scale = amax * (1.0f / k_qmax);
+    const float inv_s = amax > 0.0f ? (k_qmax / amax) : 0.0f;
     if (lane == 0) out_scales[row] = scale;
 
     auto* dst = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * w.cols);
@@ -294,9 +285,14 @@ dequant_tile_fp8_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
         const typename Tile::BlockState st = Tile::load_block(w, phys_row, col / Tile::k_block_k);
         float f[8];
         Tile::decode8_f32(st, col % Tile::k_block_k, f);
-        dst[i8] = make_uint2(
-            fp8x::f32x4_to_e4m3x4(f[0] * inv_s, f[1] * inv_s, f[2] * inv_s, f[3] * inv_s),
-            fp8x::f32x4_to_e4m3x4(f[4] * inv_s, f[5] * inv_s, f[6] * inv_s, f[7] * inv_s));
+        if constexpr (k_to_int8) {
+            dst[i8] = make_uint2(f32x4_to_i8x4(f[0], f[1], f[2], f[3], inv_s),
+                                 f32x4_to_i8x4(f[4], f[5], f[6], f[7], inv_s));
+        } else {
+            dst[i8] = make_uint2(
+                fp8x::f32x4_to_e4m3x4(f[0] * inv_s, f[1] * inv_s, f[2] * inv_s, f[3] * inv_s),
+                fp8x::f32x4_to_e4m3x4(f[4] * inv_s, f[5] * inv_s, f[6] * inv_s, f[7] * inv_s));
+        }
     }
 }
 
@@ -338,6 +334,11 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
         if constexpr (k_fmt == weights::DenseFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0),
                          "dense::dequant_rows int4: requires group_elems == 128 and cols % 128 == 0");
+        } else if constexpr (k_fmt == weights::DenseFormat::mxfp8 ||
+                             k_fmt == weights::DenseFormat::mxfp8_block32 ||
+                             k_fmt == weights::DenseFormat::fp8_block ||
+                             k_fmt == weights::DenseFormat::nvfp4) {
+            weights::validate_dense(w);
         } else if constexpr (Tile::k_block_k > 8) {
             SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, "dense::dequant_rows: bad cols alignment");
         }
@@ -346,6 +347,14 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
 
     if (w.format == weights::DenseFormat::bf16) {
         launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
+    } else if (w.format == weights::DenseFormat::mxfp8) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8>{});
+    } else if (w.format == weights::DenseFormat::mxfp8_block32) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8_block32>{});
+    } else if (w.format == weights::DenseFormat::fp8_block) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8_block>{});
+    } else if (w.format == weights::DenseFormat::nvfp4) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::nvfp4>{});
     } else {
         dispatch_quant_format(w.format, "dense::dequant_rows: unsupported format", launch);
     }
@@ -437,30 +446,75 @@ void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream) {
                              "dense::unpack_int8_to_fp8: null pointer", stream);
 }
 
-void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream) {
-    const char* err = "dense::dequant_fp8_rows: invalid arguments";
+template <bool k_to_int8>
+void launch_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_scales,
+                              const char* err, const char* exl3_err, Stream stream) {
     SEPPIA_CHECK(w.rows >= 0 && w.cols > 0 && (w.cols % 16 == 0), err);
     if (w.rows == 0) return;
-    SEPPIA_CHECK(w.data != nullptr && out_fp8 != nullptr && out_scales != nullptr, err);
-    SEPPIA_CHECK(w.format != weights::DenseFormat::exl3,
-                 "dense::dequant_fp8_rows: call exl3_dequant_fp8_rows with caller-owned stage");
+    SEPPIA_CHECK(w.data != nullptr && out_q != nullptr && out_scales != nullptr, err);
+    SEPPIA_CHECK(w.format != weights::DenseFormat::exl3, exl3_err);
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
-        detail::s8tc_dequant_fp8_rows(w, out_fp8, out_scales, stream);
+        if constexpr (k_to_int8) {
+            detail::s8tc_dequant_int8_rows(w, static_cast<int8_t*>(out_q), out_scales, stream);
+        } else {
+            detail::s8tc_dequant_fp8_rows(w, out_q, out_scales, stream);
+        }
         return;
     }
+    if constexpr (k_to_int8) {
+        if (w.format == weights::DenseFormat::int8) {
+            SEPPIA_CHECK(w.scales != nullptr && w.row_map == nullptr, err);
+            unpack_int8_rows(w, static_cast<int8_t*>(out_q), w.rows, stream);
+            CUDA_CHECK(cudaMemcpyAsync(out_scales, w.scales,
+                                       static_cast<std::size_t>(w.rows) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
+            return;
+        }
+    }
     const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
-    auto* dst = static_cast<uint8_t*>(out_fp8);
-    dispatch_quant_format(w.format, err, [&](auto fmt_tag) {
+    auto* dst = static_cast<uint8_t*>(out_q);
+    auto launch_8bit = [&](auto fmt_tag) {
         constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         using Tile = WeightTile<k_fmt>;
         if constexpr (k_fmt == weights::DenseFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0), err);
+        } else if constexpr (k_fmt == weights::DenseFormat::mxfp8 ||
+                             k_fmt == weights::DenseFormat::mxfp8_block32 ||
+                             k_fmt == weights::DenseFormat::fp8_block ||
+                             k_fmt == weights::DenseFormat::nvfp4) {
+            weights::validate_dense(w);
         } else if constexpr (Tile::k_block_k > 8) {
             SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, err);
         }
-        dequant_tile_fp8_rows_kernel<k_fmt><<<grid, 256, 0, stream>>>(w, dst, out_scales);
-    });
+        dequant_tile_8bit_rows_kernel<k_fmt, k_to_int8><<<grid, 256, 0, stream>>>(w, dst,
+                                                                                  out_scales);
+    };
+    if (w.format == weights::DenseFormat::mxfp8) {
+        launch_8bit(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8>{});
+    } else if (w.format == weights::DenseFormat::mxfp8_block32) {
+        launch_8bit(
+            std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8_block32>{});
+    } else if (w.format == weights::DenseFormat::fp8_block) {
+        launch_8bit(
+            std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8_block>{});
+    } else if (w.format == weights::DenseFormat::nvfp4) {
+        launch_8bit(std::integral_constant<weights::DenseFormat, weights::DenseFormat::nvfp4>{});
+    } else {
+        dispatch_quant_format(w.format, err, launch_8bit);
+    }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream) {
+    launch_dequant_8bit_rows<false>(
+        w, out_fp8, out_scales, "dense::dequant_fp8_rows: invalid arguments",
+        "dense::dequant_fp8_rows: call exl3_dequant_fp8_rows with caller-owned stage", stream);
+}
+
+void dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales, Stream stream) {
+    launch_dequant_8bit_rows<true>(
+        w, out_i8, out_scales, "dense::dequant_int8_rows: invalid arguments",
+        "dense::dequant_int8_rows: call exl3_dequant_int8_rows with caller-owned stage", stream);
 }
 
 }  // namespace seppia::kernels::dense

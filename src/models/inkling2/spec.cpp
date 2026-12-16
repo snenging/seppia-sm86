@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -14,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <vector>
@@ -975,7 +977,18 @@ SpecStats Inkling2Runtime::run_spec_decode(
         bool* pending;
         ~PendingTreeCommitGuard() noexcept {
             if (*pending && rt->join_event) {
-                (void)cudaStreamWaitEvent(main_s, rt->join_event.get(), 0);
+                const cudaError_t err = cudaStreamWaitEvent(main_s, rt->join_event.get(), 0);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg),
+                                  "inkling2: PendingTreeCommitGuard cudaStreamWaitEvent failed: %s",
+                                  cudaGetErrorString(err));
+                    try {
+                        log::warn(msg);
+                    } catch (...) {
+                    }
+                }
             }
             *pending = false;
         }
@@ -1162,19 +1175,17 @@ SpecStats Inkling2Runtime::run_spec_decode(
             }
         }
 
-        const bool keep_going =
-            !on_tokens ||
-            on_tokens(std::span<const int32_t>(round_tokens.data(),
-                                               static_cast<std::size_t>(emit_n)));
-        const bool hit_cancel = !keep_going || cancel.is_requested();
+        const std::span<const int32_t> emit_span(round_tokens.data(),
+                                                 static_cast<std::size_t>(emit_n));
+        const bool pre_cancel = cancel.is_requested();
         const bool hit_ctx = (pos + emit_n >= cfg_.max_ctx_tokens);
-        const bool terminal = hit_stop || hit_len || hit_cancel || hit_ctx;
+        const bool pre_terminal = hit_stop || hit_len || pre_cancel || hit_ctx;
 
         uint16_t* taps_m = drafter.has_taps()
                                ? (is_wide ? wide_.taps_dev : scratch_->out(m).taps)
                                : nullptr;
 
-        if (terminal) {
+        if (pre_terminal) {
             const int keep_acc = emit_n - 1;
             commit_round_state(pos, m, acc, keep_acc + 1, is_wide, round_is_tree,
                                round_is_dflash_tree, false, taps_m, round_path, tree_commit_pending,
@@ -1193,6 +1204,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     dev_acc, taps_m, pos + 1, s);
             }
             state_->length = pos + keep_acc + 1;
+            bool hit_cancel = pre_cancel;
+            if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+                hit_cancel = true;
+            }
             stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             break;
         }
@@ -1225,6 +1240,17 @@ SpecStats Inkling2Runtime::run_spec_decode(
         pos = next_pos;
         state_->length = pos;
         anchor = round_tokens[static_cast<std::size_t>(round_len - 1)];
+
+        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
+    }
+
+    if (tree_commit_pending && dflash_tree_.join_event) {
+        dflash_tree_.join_event.wait(s);
+        tree_commit_pending = false;
     }
 
     return stats;

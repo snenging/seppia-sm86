@@ -8,6 +8,13 @@ __global__ void cluster_probe_kernel() {}
 
 }  // namespace
 
+cudaError_t probe_kernel_image() noexcept {
+    cudaFuncAttributes attr{};
+    const cudaError_t err = cudaFuncGetAttributes(&attr, cluster_probe_kernel);
+    if (err != cudaSuccess) (void)cudaGetLastError();
+    return err;
+}
+
 int max_potential_cluster_size() noexcept {
     int max_cluster = 1;
 #if CUDART_VERSION >= 11080

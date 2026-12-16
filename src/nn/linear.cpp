@@ -10,19 +10,20 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstdlib>
+#include <cstdint>
 #include <stdexcept>
 
 namespace seppia::nn {
 namespace {
 
-bool prefill_int8_enabled() {
-    static const bool enabled = []() {
-        const char* e = std::getenv("QWEN38_NO_INT8_PREFILL");
-        return !(e != nullptr && e[0] == '1');
-    }();
-    return enabled;
-}
+enum class LinearPath : uint8_t {
+    block_gemm_120a,
+    mx_mma,
+    gemv,
+    native_fp8,
+    w8a8,
+    bf16_dequant,
+};
 
 void copy_unpad_bf16(__nv_bfloat16* dst, const __nv_bfloat16* src, int rows, int cols, int src_ld,
                      Stream stream) {
@@ -31,6 +32,93 @@ void copy_unpad_bf16(__nv_bfloat16* dst, const __nv_bfloat16* src, int rows, int
                                  static_cast<std::size_t>(src_ld) * sizeof(__nv_bfloat16),
                                  row_bytes, static_cast<std::size_t>(rows),
                                  cudaMemcpyDeviceToDevice, stream));
+}
+
+bool can_native_fp8(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
+    return facts.has_fp8 && w.format == weights::DenseFormat::fp8 &&
+           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && step >= 64 &&
+           w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0;
+}
+
+bool can_w8a8_linear(const weights::Dense& w) noexcept {
+    if (w.row_map != nullptr || w.rows < 512 || (w.cols % 32) != 0) return false;
+    if (w.format == weights::DenseFormat::int8) {
+        return w.cols >= 512 && w.layout == weights::DenseLayout::row_major &&
+               w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
+               (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
+    }
+    if (w.cols < 1024) return false;
+    switch (w.format) {
+        case weights::DenseFormat::q4_0:
+        case weights::DenseFormat::q5_0:
+        case weights::DenseFormat::q8_0:
+        case weights::DenseFormat::iq4_nl:
+            return true;
+        case weights::DenseFormat::mxfp4:
+            return w.layout == weights::DenseLayout::row_major;
+        case weights::DenseFormat::q2_k:
+        case weights::DenseFormat::q3_k:
+        case weights::DenseFormat::q4_k:
+        case weights::DenseFormat::q5_k:
+        case weights::DenseFormat::q6_k:
+        case weights::DenseFormat::iq4_xs:
+            return (w.cols % 256) == 0;
+        case weights::DenseFormat::int4:
+            return w.layout == weights::DenseLayout::row_major && w.group_elems == 128 &&
+                   w.scales != nullptr && (w.cols % 128) == 0;
+        case weights::DenseFormat::exl3:
+            return w.strip_map == nullptr && (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
+                   (w.exl3_bits == 4 || w.exl3_bits == 8) &&
+                   w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+        default:
+            return false;
+    }
+}
+
+LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
+                            const gpu::Paths& paths) noexcept {
+    if (kernels::dense::supports_block_gemm_120a(w, step, facts, paths)) {
+        return LinearPath::block_gemm_120a;
+    }
+    if (kernels::dense::supports_mx_mma(w, step, facts, paths)) return LinearPath::mx_mma;
+    if (kernels::dense::supports_gemv(w, step)) return LinearPath::gemv;
+    if (can_native_fp8(w, step, facts)) return LinearPath::native_fp8;
+    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w)) return LinearPath::w8a8;
+    return LinearPath::bf16_dequant;
+}
+
+bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
+                                    const gpu::Facts& facts) noexcept {
+    if (w.format == weights::DenseFormat::bf16) return false;
+    const bool is_block_scaled_fmt =
+        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp8;
+    return step <= kernels::dense::k_max_decode_m ||
+           (facts.has_block_scaled_mma && is_block_scaled_fmt) || w.row_map != nullptr;
+}
+
+void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, int n,
+                    detail::OutKind out_kind, Tensor<__nv_bfloat16> slice_dst,
+                    Tensor<float> y_f32, Workspace exl3_ws, Tensor<__nv_bfloat16> y_tmp,
+                    const gpu::Facts& facts, const gpu::Paths& paths) {
+    const int in_cols = lin.in_features();
+    const int out_cols = lin.out_features();
+    if (lin.w.format == weights::DenseFormat::exl3) {
+        kernels::dense::exl3_gemv(in.data, n, lin.w, y_f32.data, nullptr, exl3_ws.data,
+                                  exl3_ws.bytes, facts.sms, c.stream);
+    } else {
+        kernels::dense::gemv(in.data, n, in_cols, lin.w, y_f32.data, facts, paths, c.stream);
+    }
+    if (out_kind == detail::OutKind::write_y) {
+        kernels::norm::f32_to_bf16(y_f32.data, slice_dst.data, y_f32.numel(), c.stream);
+        if (lin.has_bias()) kernels::norm::add_bias(slice_dst.data, lin.bias, n, out_cols, c.stream);
+    } else if (lin.has_bias()) {
+        kernels::norm::f32_to_bf16(y_f32.data, y_tmp.data, y_f32.numel(), c.stream);
+        kernels::norm::add_bias(y_tmp.data, lin.bias, n, out_cols, c.stream);
+        add_inplace(c, slice_dst, y_tmp);
+    } else {
+        kernels::norm::add_f32_to_bf16(slice_dst.data, y_f32.data, y_f32.numel(), c.stream);
+    }
 }
 
 void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
@@ -48,44 +136,68 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
 
     const gpu::Facts& facts = detail::resolve_facts(lin.facts);
     const gpu::Paths& paths = detail::resolve_paths(lin.paths);
-
     const int step = detail::effective_chunk(rows, lin.chunk_rows);
-    const bool use_gemv = kernels::dense::supports_gemv(lin.w, step);
-    const bool use_native_fp8 =
-        !use_gemv && facts.has_fp8 && lin.w.format == weights::DenseFormat::fp8 &&
-        lin.w.layout == weights::DenseLayout::row_major && lin.w.row_map == nullptr &&
-        lin.w.scales != nullptr && lin.w.zeros == nullptr && lin.w.group_elems == 0 &&
-        step >= 64 && out_cols >= 64 && in_cols >= 256 && (in_cols % 16) == 0;
+    const LinearPath path = pick_linear_path(lin.w, step, facts, paths);
+
+    const bool use_block_120a = (path == LinearPath::block_gemm_120a);
+    const bool use_mx_mma = (path == LinearPath::mx_mma);
+    const bool use_gemv = (path == LinearPath::gemv);
+    const bool use_native_fp8 = (path == LinearPath::native_fp8);
+    const bool use_w8a8 = (path == LinearPath::w8a8);
+    const bool use_bf16 = (path == LinearPath::bf16_dequant);
+    const bool w_native_i8 = use_w8a8 && (lin.w.format == weights::DenseFormat::int8);
+    const bool unpack_native_i8 = w_native_i8 && step >= 1024;
     const int fp8_n_pad = use_native_fp8 ? math::align_up(out_cols, 16) : out_cols;
     const bool pad_fp8_n = use_native_fp8 && (fp8_n_pad != out_cols);
-    const bool want_int8 =
-        prefill_int8_enabled() && !use_gemv && !use_native_fp8 && step >= 192 && step <= 4096 &&
-        lin.w.layout == weights::DenseLayout::s8tc_16x32 && lin.w.row_map == nullptr &&
-        (out_cols % 16) == 0 && (in_cols % 32) == 0 && lin.w.rows == out_cols;
-    const bool use_small_gemm =
-        !use_gemv && !want_int8 && kernels::dense::supports_small_gemm_q8(lin.w, step);
-    const bool use_int8_gemm = want_int8;
     const bool need_dequant =
-        !use_gemv && !use_native_fp8 && !use_small_gemm && !use_int8_gemm &&
-        (lin.w.format != weights::DenseFormat::bf16 || lin.w.row_map != nullptr);
+        use_bf16 && (lin.w.format != weights::DenseFormat::bf16 || lin.w.row_map != nullptr);
     const bool pad_bf16_n =
-        !use_gemv && !use_native_fp8 && (out_cols % 8) != 0 && step >= 16 && out_cols <= 1024 &&
-        in_cols >= 256 && (in_cols % 16) == 0 &&
+        use_bf16 && (out_cols % 8) != 0 && step >= 16 && out_cols <= 1024 && in_cols >= 256 &&
+        (in_cols % 16) == 0 &&
         (need_dequant ||
          (lin.w.format == weights::DenseFormat::bf16 &&
           lin.w.layout == weights::DenseLayout::row_major && lin.w.row_map == nullptr));
     const int bf16_n_pad = pad_bf16_n ? math::align_up(out_cols, 8) : out_cols;
     const bool need_y_tmp = out_kind == detail::OutKind::add_h && (!use_gemv || lin.has_bias());
 
+    if (!c.is_measuring() && use_bf16 && is_unexpected_dequant_fallback(lin.w, step, facts)) {
+        perf::state().note("dense_dequant_fallback",
+                           "nn::Linear accelerated format fell back to bf16 dequant");
+    }
+
     auto outer = c.scope();
     auto w_bf16_buf = (need_dequant || pad_bf16_n) ? c.alloc<__nv_bfloat16>(bf16_n_pad, in_cols)
                                                    : Tensor<__nv_bfloat16>{};
+    auto w_i8_buf = (use_w8a8 && (!w_native_i8 || unpack_native_i8))
+                        ? c.alloc<int8_t>(out_cols, in_cols)
+                        : Tensor<int8_t>{};
+    auto w_i8_scales = (use_w8a8 && !w_native_i8) ? c.alloc<float>(out_cols, 1) : Tensor<float>{};
     auto w_fp8_pad = pad_fp8_n ? c.alloc<uint8_t>(fp8_n_pad, in_cols) : Tensor<uint8_t>{};
     auto w_fp8_scales_pad = pad_fp8_n ? c.alloc<float>(fp8_n_pad, 1) : Tensor<float>{};
-    auto blas_ws = !use_gemv ? c.alloc_ws(lin.blas_workspace_bytes) : Workspace{};
+    auto blas_ws = (use_native_fp8 || use_bf16) ? c.alloc_ws(lin.blas_workspace_bytes)
+                                                : Workspace{};
     const void* w_bf16 = lin.w.data;
     const void* w_fp8_ptr = lin.w.data;
     const float* w_fp8_scales = static_cast<const float*>(lin.w.scales);
+    const void* w_i8_ptr = (w_native_i8 && !unpack_native_i8) ? lin.w.data : w_i8_buf.data;
+    const float* w_i8_scales_ptr =
+        w_native_i8 ? static_cast<const float*>(lin.w.scales) : w_i8_scales.data;
+
+    if (use_w8a8 && !w_native_i8) {
+        if (lin.w.format == weights::DenseFormat::exl3) {
+            auto dq_sc = c.scope();
+            auto stage = c.alloc_ws(kernels::dense::exl3_dequant_fp8_stage_bytes(lin.w));
+            if (!c.is_measuring()) {
+                kernels::dense::exl3_dequant_int8_rows(lin.w, w_i8_buf.data, w_i8_scales.data,
+                                                       stage.data, stage.bytes, c.stream);
+            }
+        } else if (!c.is_measuring()) {
+            kernels::dense::dequant_int8_rows(lin.w, w_i8_buf.data, w_i8_scales.data, c.stream);
+        }
+    } else if (unpack_native_i8 && !c.is_measuring()) {
+        kernels::dense::unpack_int8_rows(lin.w, w_i8_buf.data, out_cols, c.stream);
+    }
+
     if (!c.is_measuring()) {
         if (need_dequant || pad_bf16_n) {
             if (need_dequant) {
@@ -129,6 +241,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         auto exl3_ws = (use_gemv && lin.w.format == weights::DenseFormat::exl3)
                            ? c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(n, lin.w, facts.sms))
                            : Workspace{};
+        auto bg_ws = use_block_120a
+                         ? c.alloc_ws(kernels::dense::block_gemm_120a_scratch_bytes(lin.w, n))
+                         : Workspace{};
         auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, out_cols) : Tensor<__nv_bfloat16>{};
         const bool run_fp8 = use_native_fp8 && n >= 64;
         const int m_pad = run_fp8 ? math::align_up(n, 16) : 0;
@@ -136,6 +251,11 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         auto y_bf16_pad =
             pad_bf16_n ? c.alloc<__nv_bfloat16>(n, bf16_n_pad) : Tensor<__nv_bfloat16>{};
         if (c.is_measuring()) {
+            if (use_w8a8) {
+                auto i8_sc = c.scope();
+                (void)c.alloc<int8_t>(n, in_cols);
+                (void)c.alloc<float>(n, 1);
+            }
             if (run_fp8) {
                 auto fp8_sc = c.scope();
                 (void)c.alloc<uint8_t>(m_pad, in_cols);
@@ -154,138 +274,45 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             norm.apply(c, in, norm_tmp);
             in = norm_tmp;
         }
-
         auto slice_dst = dst_buf.slice(r0, n);
         if (use_gemv) {
-            if (lin.w.format == weights::DenseFormat::exl3) {
-                kernels::dense::exl3_gemv(in.data, n, lin.w, y_f32.data, nullptr, exl3_ws.data,
-                                          exl3_ws.bytes, facts.sms, c.stream);
-            } else if (out_kind == detail::OutKind::write_y && !lin.has_bias()) {
-                // Decode fast path: gemv straight into bf16 (no float staging + convert pass).
-                kernels::dense::gemv_bf16(in.data, n, in_cols, lin.w, slice_dst.data, facts, paths,
-                                          c.stream);
-                continue;
-            } else {
-                kernels::dense::gemv(in.data, n, in_cols, lin.w, y_f32.data, facts, paths, c.stream);
-            }
-            if (out_kind == detail::OutKind::write_y) {
-                kernels::norm::f32_to_bf16(y_f32.data, slice_dst.data, y_f32.numel(), c.stream);
-                if (lin.has_bias()) {
-                    kernels::norm::add_bias(slice_dst.data, lin.bias, n, out_cols, c.stream);
-                }
-            } else if (lin.has_bias()) {
-                kernels::norm::f32_to_bf16(y_f32.data, y_tmp.data, y_f32.numel(), c.stream);
-                kernels::norm::add_bias(y_tmp.data, lin.bias, n, out_cols, c.stream);
-                add_inplace(c, slice_dst, y_tmp);
-            } else {
-                kernels::norm::add_f32_to_bf16(slice_dst.data, y_f32.data, y_f32.numel(), c.stream);
-            }
+            run_gemv_chunk(lin, c, in, n, out_kind, slice_dst, y_f32, exl3_ws, y_tmp, facts, paths);
             continue;
         }
 
-        if (use_int8_gemm && n == step) {
-            // Large prefill chunks: W8A8 per-row int8 tensor-core GEMM (cuBLASLt), weights are
-            // decoded straight from s8tc tiles into int8 (no bf16 materialization).
-            const int m_pad = math::align_up(n, 16);
-            bool int8_ok = true;
-            {
-                auto sc = c.scope();
-                auto w_i8 = c.alloc<int8_t>(out_cols, in_cols);
-                auto w_scales = c.alloc<float>(out_cols, 1);
-                auto x_i8 = c.alloc<int8_t>(m_pad, in_cols);
-                auto x_scales = c.alloc<float>(m_pad, 1);
-                // 96 MiB of int32 staging lets every chunk up to 1024 rows run as one GEMM
-                // for the widest matrix (17408 cols), avoiding a second full weight read.
-                constexpr std::size_t k_max_i32_bytes = std::size_t{96} << 20;
-                const std::size_t row_i32_bytes =
-                    static_cast<std::size_t>(out_cols) * sizeof(int32_t);
-                int m_tile = m_pad;
-                if (row_i32_bytes > 0) {
-                    const int fit = static_cast<int>(k_max_i32_bytes / row_i32_bytes);
-                    m_tile = std::clamp(fit & ~15, 16, m_pad);
-                }
-                // Split rows evenly when more than one tile is required.
-                const int n_tiles_m = (n + m_tile - 1) / m_tile;
-                const int tile_rows = math::align_up((n + n_tiles_m - 1) / n_tiles_m, 16);
-                m_tile = std::min(m_tile, tile_rows);
-                auto y_i32 = c.alloc<int32_t>(m_tile, out_cols);
-                Tensor<__nv_bfloat16> dst =
-                    (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;
-                if (!c.is_measuring()) {
-                    kernels::dense::detail::s8tc_dequant_int8_rows(lin.w, w_i8.data, w_scales.data,
-                                                           c.stream);
-                    kernels::dense::quantize_act_int8(in.data, 1, n, m_pad, in_cols, x_i8.data,
-                                                      x_scales.data, c.stream);
-                    for (int r0 = 0; r0 < n; r0 += m_tile) {
-                        const int r_rows = std::min(m_tile, n - r0);
-                        const int r_pad = math::align_up(r_rows, 16);
-                        const bool ok = kernels::blas::int8_gemm(
-                            x_i8.data + static_cast<std::size_t>(r0) * in_cols, in_cols,
-                            w_i8.data, in_cols, y_i32.data, out_cols, r_pad, out_cols, in_cols,
-                            blas_ws.data, blas_ws.bytes, c.stream, paths.prefill_gemm, facts.sms);
-                        if (!ok) {
-                            int8_ok = false;
-                            break;
-                        }
-                        kernels::dense::scale_i32_to_bf16(
-                            y_i32.data, out_cols,
-                            dst.data + static_cast<std::size_t>(r0) * out_cols, out_cols,
-                            x_scales.data + r0, w_scales.data, r_rows, out_cols, c.stream);
-                    }
-                }
-                if (int8_ok && !c.is_measuring() && lin.has_bias()) {
-                    kernels::norm::add_bias(dst.data, lin.bias, n, out_cols, c.stream);
-                }
-            }
-            if (int8_ok) {
-                if (out_kind == detail::OutKind::add_h) add_inplace(c, slice_dst, y_tmp);
-                continue;
-            }
-            perf::state().note("int8_gemm_fallback", "nn::Linear int8_gemm unsupported; using bf16");
-            // Rare fallback: dequantize to bf16 and use cuBLAS BF16 GEMM.
-            auto fb = c.scope();
-            auto w_tmp = c.alloc<__nv_bfloat16>(out_cols, in_cols);
-            if (c.is_measuring()) continue;
-            kernels::dense::dequant_rows(lin.w, w_tmp.data, c.stream);
-            Tensor<__nv_bfloat16> gemm_dst =
-                (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;
-            kernels::blas::bf16_gemm(in.data, in_cols, w_tmp.data, in_cols, gemm_dst.data,
-                                     out_cols, false, n, out_cols, in_cols, blas_ws.data,
-                                     blas_ws.bytes, c.stream, paths.prefill_gemm, facts.sms);
-            if (lin.has_bias()) {
-                kernels::norm::add_bias(gemm_dst.data, lin.bias, n, out_cols, c.stream);
-            }
-            if (out_kind == detail::OutKind::add_h) add_inplace(c, slice_dst, y_tmp);
-            continue;
-        }
-
-        if (use_small_gemm && n == step) {
-            auto sm_ws = c.alloc_ws(kernels::dense::small_gemm_q8_scratch_bytes(n, in_cols));
-            if (c.is_measuring()) continue;
-            if (out_kind == detail::OutKind::write_y) {
-                kernels::dense::small_gemm_bf16(in.data, n, in_cols, lin.w, slice_dst.data,
-                                                sm_ws.data, sm_ws.bytes, false, facts, paths,
-                                                c.stream);
-                if (lin.has_bias()) {
-                    kernels::norm::add_bias(slice_dst.data, lin.bias, n, out_cols, c.stream);
-                }
-            } else {
-                auto tmp_bf = c.alloc<__nv_bfloat16>(n, out_cols);
-                kernels::dense::small_gemm_bf16(in.data, n, in_cols, lin.w, tmp_bf.data,
-                                                sm_ws.data, sm_ws.bytes, false, facts, paths,
-                                                c.stream);
-                if (lin.has_bias()) {
-                    kernels::norm::add_bias(tmp_bf.data, lin.bias, n, out_cols, c.stream);
-                }
-                add_inplace(c, slice_dst, tmp_bf);
-            }
-            continue;
-        }
-
-        Tensor<__nv_bfloat16> gemm_dst =
-            (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;
+        Tensor<__nv_bfloat16> gemm_dst = (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;
         bool gemm_done = false;
-        if (run_fp8) {
+        if (use_block_120a) {
+            kernels::dense::block_gemm_120a(in.data, n, lin.w, gemm_dst.data, bg_ws.data,
+                                            bg_ws.bytes, facts, paths, c.stream);
+            gemm_done = true;
+        } else if (use_mx_mma) {
+            kernels::dense::mx_mma_bf16(in.data, n, lin.w, gemm_dst.data, facts, paths, c.stream);
+            gemm_done = true;
+        } else if (use_w8a8) {
+            auto i8_sc = c.scope();
+            auto x_i8 = c.alloc<int8_t>(n, in_cols);
+            auto x_scales = c.alloc<float>(n, 1);
+            kernels::dense::quantize_act_int8(in.data, 1, n, n, in_cols, x_i8.data, x_scales.data,
+                                              c.stream);
+            kernels::dense::w8a8_gemm(
+                kernels::dense::W8A8Gemm{
+                    .x_i8 = x_i8.data,
+                    .ldx = in_cols,
+                    .w_i8 = w_i8_ptr,
+                    .ldw = in_cols,
+                    .x_scales = x_scales.data,
+                    .w_scales = w_i8_scales_ptr,
+                    .y_bf16 = gemm_dst.data,
+                    .ldy = out_cols,
+                    .m = n,
+                    .n = out_cols,
+                    .k = in_cols,
+                    .w_sign_mag = w_native_i8 && !unpack_native_i8,
+                },
+                facts, c.stream);
+            gemm_done = true;
+        } else if (run_fp8) {
             auto fp8_sc = c.scope();
             auto x_fp8 = c.alloc<uint8_t>(m_pad, in_cols);
             auto x_scales = c.alloc<float>(m_pad, 1);
@@ -340,7 +367,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     }
 }
 
-}
+}  // namespace
 
 void Linear::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y) const {
     run_linear(*this, c, {}, x, detail::OutKind::write_y, y);
@@ -370,4 +397,4 @@ void Linear::add_to(Ctx& c, const RmsNorm<__nv_bfloat16, float>& norm,
     run_linear(*this, c, detail::NormSpec::from(norm), x, detail::OutKind::add_h, h);
 }
 
-}
+}  // namespace seppia::nn

@@ -28,8 +28,6 @@ constexpr int k_vec_threads = 256;
 constexpr int k_vec_warps = k_vec_threads / 32;
 constexpr int k_fa_stride = k_head_dim_pad + 8;
 constexpr int k_merge_tile_chunk = k_token_chunk / 4;
-constexpr float k_sqrt_2_over_pi = 0.79788456080286535588f;
-constexpr float k_gelu_tanh_c = 0.044715f;
 constexpr float k_fp8_max = 448.0f;
 
 static_assert(k_row_threads * 4 == k_hidden);
@@ -327,17 +325,11 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
             v[dst1] = 0;
             continue;
         }
-        // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
-        constexpr float k_inv_two_pi = 0.15915494309189533577f;
-        constexpr float k_two_pi_hi = 6.28318500518798828125f;
-        constexpr float k_two_pi_lo = 3.019915982909033e-7f;
         const float angle = __fmul_rn(j < k_rope_freqs ? pos_row : pos_col,
                                       inv_freq[j < k_rope_freqs ? j : (j - k_rope_freqs)]);
-        const float turns = rintf(angle * k_inv_two_pi);
-        const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
         float sn = 0.0f;
         float cs = 0.0f;
-        __sincosf(rem, &sn, &cs);
+        sincos_cody_waite(angle, sn, cs);
 
         const float sq0 = w_scale ? (xs * w_scale[c0]) : 1.0f;
         const float sq1 = w_scale ? (xs * w_scale[c1]) : 1.0f;
@@ -374,13 +366,8 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
 }
 
 __device__ __forceinline__ float apply_act(float v, ActKind act) {
-    if (act == ActKind::gelu_tanh) {
-        const float u = k_sqrt_2_over_pi * fmaf(k_gelu_tanh_c, v * v * v, v);
-        return 0.5f * v * (1.0f + tanhf(u));
-    }
-    if (act == ActKind::gelu_exact) {
-        return 0.5f * v * (1.0f + erff(v * vc::k_inv_sqrt2));
-    }
+    if (act == ActKind::gelu_tanh) return gelu_tanh_f32(v);
+    if (act == ActKind::gelu_exact) return gelu_exact_f32(v);
     return v;
 }
 

@@ -20,6 +20,8 @@ constexpr std::optional<weights::DenseFormat> storage_to_dense(weights::Storage 
     switch (s) {
         case weights::Storage::bf16: return weights::DenseFormat::bf16;
         case weights::Storage::q4_0: return weights::DenseFormat::q4_0;
+        case weights::Storage::q2_k: return weights::DenseFormat::q2_k;
+        case weights::Storage::q3_k: return weights::DenseFormat::q3_k;
         case weights::Storage::q4_k: return weights::DenseFormat::q4_k;
         case weights::Storage::q5_k: return weights::DenseFormat::q5_k;
         case weights::Storage::q6_k: return weights::DenseFormat::q6_k;
@@ -36,6 +38,8 @@ constexpr std::optional<weights::ExpertFormat> storage_to_expert(weights::Storag
     switch (s) {
         case weights::Storage::bf16: return weights::ExpertFormat::bf16;
         case weights::Storage::q4_0: return weights::ExpertFormat::q4_0;
+        case weights::Storage::q2_k: return weights::ExpertFormat::q2_k;
+        case weights::Storage::q3_k: return weights::ExpertFormat::q3_k;
         case weights::Storage::q4_k: return weights::ExpertFormat::q4_k;
         case weights::Storage::q5_k: return weights::ExpertFormat::q5_k;
         case weights::Storage::q6_k: return weights::ExpertFormat::q6_k;
@@ -52,16 +56,16 @@ inline std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_
     std::vector<uint64_t> out;
     const gguf::Array* arr = file.kv_array(key);
     if (arr == nullptr) return out;
-    if (const auto* v = std::get_if<std::vector<uint64_t>>(&arr->data)) {
-        out = *v;
-    } else if (const auto* v = std::get_if<std::vector<int64_t>>(&arr->data)) {
-        out.reserve(v->size());
-        for (int64_t x : *v) out.push_back(static_cast<uint64_t>(x));
-    } else if (const auto* v = std::get_if<std::vector<uint32_t>>(&arr->data)) {
-        out.assign(v->begin(), v->end());
-    } else if (const auto* v = std::get_if<std::vector<int32_t>>(&arr->data)) {
-        out.reserve(v->size());
-        for (int32_t x : *v) out.push_back(static_cast<uint64_t>(x));
+    if (const auto* v_u64 = std::get_if<std::vector<uint64_t>>(&arr->data)) {
+        out = *v_u64;
+    } else if (const auto* v_i64 = std::get_if<std::vector<int64_t>>(&arr->data)) {
+        out.reserve(v_i64->size());
+        for (int64_t x : *v_i64) out.push_back(static_cast<uint64_t>(x));
+    } else if (const auto* v_u32 = std::get_if<std::vector<uint32_t>>(&arr->data)) {
+        out.assign(v_u32->begin(), v_u32->end());
+    } else if (const auto* v_i32 = std::get_if<std::vector<int32_t>>(&arr->data)) {
+        out.reserve(v_i32->size());
+        for (int32_t x : *v_i32) out.push_back(static_cast<uint64_t>(x));
     }
     return out;
 }

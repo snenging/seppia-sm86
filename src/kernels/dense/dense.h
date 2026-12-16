@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace seppia::kernels::dense {
@@ -69,6 +70,28 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
                      const gpu::Paths& paths, Stream stream);
 
+bool supports_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
+                     const gpu::Paths& paths) noexcept;
+
+bool supports_mx_mma_pair(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
+                          const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
+
+void mx_mma_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16,
+                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void mx_mma_gate_up_bf16(const void* x_bf16, int m, const weights::Dense& w_gate,
+                         const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
+                         const gpu::Paths& paths, Stream stream);
+
+bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
+                              const gpu::Paths& paths) noexcept;
+
+std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexcept;
+
+void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
+                     std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
+                     Stream stream);
+
 struct Q8Scratch {
     int32_t* qs = nullptr;
     float* ds = nullptr;
@@ -80,7 +103,7 @@ constexpr bool is_native_format(weights::DenseFormat fmt) noexcept {
 }
 
 constexpr bool q8_1_needs_sum(weights::DenseFormat fmt) noexcept {
-    return fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k;
+    return weights::dense_spec(fmt).needs_q8_sum;
 }
 
 struct SiluQ8Spec {
@@ -159,6 +182,30 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 
 void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream);
 
+void dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales, Stream stream);
+
+struct W8A8Gemm {
+    const void* x_i8 = nullptr;
+    int ldx = 0;
+    const void* w_i8 = nullptr;
+    int ldw = 0;
+    const float* x_scales = nullptr;
+    const float* w_scales = nullptr;
+    void* y_bf16 = nullptr;
+    int ldy = 0;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    bool w_sign_mag = false;
+};
+static_assert(std::is_trivially_copyable_v<W8A8Gemm>);
+static_assert(!std::is_polymorphic_v<W8A8Gemm>);
+
+bool supports_w8a8_gemm(int m, int n, int k, int ldx, int ldw, int ldy,
+                        const gpu::Facts& facts) noexcept;
+
+void w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stream);
+
 void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                        Stream stream);
 
@@ -171,54 +218,29 @@ void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void*
 void pack_bf16_to_q8_0(const void* src_bf16, int rows, int cols, void* dst_raw, Stream stream);
 
 constexpr bool s8tc_supports_format(weights::DenseFormat fmt) noexcept {
-    switch (fmt) {
-        case weights::DenseFormat::q4_0:
-        case weights::DenseFormat::q5_0:
-        case weights::DenseFormat::q8_0:
-        case weights::DenseFormat::q4_k:
-        case weights::DenseFormat::q5_k:
-        case weights::DenseFormat::q6_k:
-        case weights::DenseFormat::iq4_nl:
-        case weights::DenseFormat::iq4_xs:
-            return true;
-        default:
-            return false;
-    }
+    return weights::dense_spec(fmt).s8tc_tile_bytes > 0;
 }
 
 constexpr std::size_t s8tc_tile_bytes(weights::DenseFormat fmt) noexcept {
-    switch (fmt) {
-        case weights::DenseFormat::q4_0: return 288;
-        case weights::DenseFormat::q5_0: return 352;
-        case weights::DenseFormat::q8_0: return 544;
-        case weights::DenseFormat::q4_k: return 320;
-        case weights::DenseFormat::q5_k: return 384;
-        case weights::DenseFormat::q6_k: return 448;
-        case weights::DenseFormat::iq4_nl: return 288;
-        case weights::DenseFormat::iq4_xs: return 320;
-        default: return 0;
-    }
+    return weights::dense_spec(fmt).s8tc_tile_bytes;
 }
 
 constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int cols) noexcept {
-    const std::size_t tb = s8tc_tile_bytes(fmt);
-    if (tb == 0 || rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
-    if ((fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k ||
-         fmt == weights::DenseFormat::q6_k || fmt == weights::DenseFormat::iq4_xs) &&
-        (cols % 256) != 0) {
+    const weights::FormatSpec spec = weights::dense_spec(fmt);
+    if (spec.s8tc_tile_bytes == 0 || rows <= 0 || cols <= 0 || (cols % 32) != 0 ||
+        (cols % spec.qk) != 0) {
         return 0;
     }
-    return static_cast<std::size_t>((rows + 15) / 16) * static_cast<std::size_t>(cols / 32) * tb;
+    const std::size_t row_tiles = static_cast<std::size_t>((rows + 15) / 16);
+    const std::size_t col_tiles = static_cast<std::size_t>(cols / 32);
+    if (row_tiles > (std::numeric_limits<std::size_t>::max() / spec.s8tc_tile_bytes) / col_tiles) {
+        return 0;
+    }
+    return row_tiles * col_tiles * spec.s8tc_tile_bytes;
 }
 
 void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int cols,
                     void* dst_tiles, Stream stream);
-
-namespace detail {
-// s8tc tiles -> row-major int8 with per-row float scales (W8A8 prefill).
-void s8tc_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
-                            Stream stream);
-}  // namespace detail
 
 bool exl3_supports_gemv(const weights::Dense& w, int rows) noexcept;
 
@@ -256,6 +278,9 @@ void exl3_dequant_rows_f32(const weights::Dense& w, float* out_f32, Stream strea
 
 void exl3_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
                            void* stage_bf16, std::size_t stage_bytes, Stream stream);
+
+void exl3_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
+                            void* stage_bf16, std::size_t stage_bytes, Stream stream);
 
 void exl3_quant_f32_to_split_q8_0(const float* src_f32, int rows, int cols, void* dst_qs,
                                   void* dst_ds, uint32_t* bad_cnt_dev, Stream stream);
@@ -395,10 +420,6 @@ void scale_bf16_rows_cols(void* y_bf16, int ldy, const float* row_scales, const 
 
 void scale_wproj_bf16(void* proj_bf16, int ldy, const float* row_scales, int row_stride,
                       const float* col_scales, int rows, int cols, Stream stream);
-
-void scale_i32_to_bf16(const int32_t* src_i32, int src_ld, void* dst_bf16, int dst_ld,
-                       const float* row_scales, const float* col_scales, int rows, int cols,
-                       Stream stream);
 
 void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream);
 

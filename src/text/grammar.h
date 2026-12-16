@@ -50,19 +50,28 @@ struct GrammarError : std::runtime_error {
 inline constexpr int k_min_thinking_loop_ngram_tokens = 8;
 inline constexpr int k_max_thinking_loop_ngram_tokens = 128;
 inline constexpr int k_default_thinking_loop_ngram_tokens = 32;
+inline constexpr std::string_view k_default_thinking_close_note =
+    "I have thought enough; I will act now.";
+inline constexpr std::string_view k_default_thinking_loop_note =
+    "I am repeating myself; let me stop thinking and give a direct answer now.";
 
 struct ThinkingGuardOptions {
     int budget_tokens = 0;
     int loop_ngram_tokens = 0;
+    int max_new_tokens = 0;
+    std::string close_note{k_default_thinking_close_note};
+    std::string loop_note{k_default_thinking_loop_note};
 };
 
 class GrammarEngine {
   public:
-    explicit GrammarEngine(const ChatFormat& fmt);
+    explicit GrammarEngine(ChatFormat fmt);
     ~GrammarEngine();
 
     GrammarEngine(const GrammarEngine&) = delete;
     GrammarEngine& operator=(const GrammarEngine&) = delete;
+    GrammarEngine(GrammarEngine&&) noexcept;
+    GrammarEngine& operator=(GrammarEngine&&) noexcept;
 
     std::shared_ptr<TokenConstraint> create_constraint(const ResponseFormat& format,
                                                        std::span<const int32_t> prefill_ids);
@@ -81,7 +90,7 @@ class GrammarEngine {
     struct Impl;
     void ensure_initialized();
 
-    const ChatFormat& fmt_;
+    ChatFormat fmt_;
     std::unique_ptr<Impl> impl_;
 };
 

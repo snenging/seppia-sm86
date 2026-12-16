@@ -6,7 +6,7 @@
 
 Before editing `src/`, `include/`, or `tests/`, follow the core engineering guides plus [DESIGN.md](DESIGN.md):
 - [docs/CODING_STYLE.md](docs/CODING_STYLE.md): single source of truth for C++20/CUDA architecture, Code Judo, layer boundaries, `nn::Ctx` single-source scratch sizing, Rewrite Never Wrap, RAII GPU resources, Windows MSVC `/W4` + CUDA 12.8 rules, and zero prose comments.
-- [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[seppia:perf]` telemetry, static `perf_lint.py` CI rules, `nsys`, `ncu`, `check_spills.py`, `racecheck.sh`, and `profile_mem.py`.
+- [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[seppia:perf]` telemetry, static `perf_lint.py` CI rules, `nsys`, `ncu`, `check_spills.py`, `check_cuda_sanitizers.py`, and `profile_mem.py`.
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): layer architecture, adding a new LLM family under `src/models/<family>/`, and `CMakePresets.json` build/test/spill commands.
 - [docs/MODULES.md](docs/MODULES.md) & [docs/CLI.md](docs/CLI.md): module map, public seams, test inventory, and complete CLI flag reference.
 
@@ -23,7 +23,7 @@ Before editing `src/`, `include/`, or `tests/`, follow the core engineering guid
 | **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Spec/architecture panel (run in parallel with the other 3 Auditors before coding). |
 | **[AUDITOR_CODE_MAINTAINABILITY](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)** | Single source of truth, RAII, atomic commits, CUDA/thread safety. |
 | **[AUDITOR_CODE_EXTENSIBILITY](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)** | Multi-model boundaries, Rule of Two, public seams, Windows/arch portability. |
-| **[AUDITOR_TEST_RIGOR](docs/HOUSE/AUDITOR_TEST_RIGOR.md)** | Real production tests, `cpu-tsan`/`cpu-asan`, `racecheck.sh`, unhappy paths & caps. |
+| **[AUDITOR_TEST_RIGOR](docs/HOUSE/AUDITOR_TEST_RIGOR.md)** | Real production tests, `cpu-tsan`/`cpu-asan`, `check_cuda_sanitizers.py`, unhappy paths & caps. |
 
 ## Canonical `src/` Layout
 
@@ -36,22 +36,24 @@ Keep the layer dependency DAG strictly acyclic:
 - Put each LLM family in `src/models/<family>/` with family-only kernels in `src/models/<family>/kernels/`.
 - Declare explicit CMake targets in [CMakeLists.txt](CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
 
-## Performance Engineering and Verification Tools
+## Pre-Merge Gates & SOTA Verification Matrix
 
-Every PR touching `src/` or `include/` must pass CPU tests (`cmake --workflow --preset cpu-tests`), verify runtime `[seppia:perf]` telemetry on GPU, and pass static gates (`perf_lint.py --strict`, `style_scan.py . --include-tests --strict`, plus `check_spills.py --strict-hot`, `racecheck.sh`, and `profile_mem.py` where applicable).
+- **Single-command verification gate (SSOT):** Run **`python3 scripts/premerge_gate.py --build <dir> --mode <lint|cpu|gpu|auto>`** (`lint`: `style_scan --strict`, `perf_lint --strict`, all `scripts/test_*.py`; `cpu`: `lint` + 0-skip `ctest -L cpu` under `CUDA_VISIBLE_DEVICES=""` + `5×` `ctest -L mt`; `gpu`: `cpu` + `check_spills.py --strict-hot` + `ctest -L l0` + `check_cuda_sanitizers.py`).
 
-### 1. Static Perf-Lint & Style Scan
+| Layer / Gate | Exact Command | What It Guards & When Agents Must Run It |
+| :--- | :--- | :--- |
+| **Single-command pre-merge gate** | `python3 scripts/premerge_gate.py --build build/sm89 --mode <lint\|cpu\|gpu\|auto>` | Mandatory before every PR/handoff (`lint` ~20s; `cpu` 0-skip CPU + `5×` `-L mt`; `gpu` adds spills + `-L l0` + CUDA sanitizers). |
+| **CPU unit & serve tests** | `cmake --workflow --preset cpu-tests` | Zero-GPU host suite (parsers, registry, tokenizer, HTTP/SSE, scheduler, C API). |
+| **Host ASan + LSan + UBSan** | `cmake --workflow --preset cpu-asan` | Memory/UB/leak gate (`scripts/lsan.supp`). Run on parser, HTTP, C ABI, RAII, or memory edits. |
+| **Host ThreadSanitizer (`5×`)** | `cmake --workflow --preset cpu-tsan` + `python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5` | Data-race & lock-order gate across server, scheduler, and concurrency suites. |
+| **SASS register spills** | `python3 scripts/check_spills.py build/dev --strict-hot` | Enforces `0` hot spills (`STACK:0 LOCAL:0 0 STL/LDL`) across `sm_86`/`sm_89`/`sm_120`/`sm_120a`. |
+| **CUDA sanitizers (GPU)** | `python3 scripts/check_cuda_sanitizers.py --build build/sm89` (`--filter <regex>`) | Auto-discovers `-L l0` GPU tests via CTest JSON (`memcheck+synccheck+racecheck`; targeted `--filter` for fast loops). |
+| **VRAM / RSS leak gate** | `python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- ./build/sm89/seppia bench ...` | Enforces `0 MiB` VRAM/RSS/FD leak across repeated runs. |
+| **Nsight Systems / Compute** | `./scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_profile -- ...` / `./scripts/profile_ncu.sh -o /mnt/stash4t/tmp/seppia_ncu -k "<rx>" -- ...` | CUDA Graph replay sanity, idle-gap audit, and Tensor Core / stall-bound roofline profiling. |
 
-```bash
-# CI gate: fails with exit 1 on ANY violation (zero baseline, zero exemptions)
-python3 scripts/perf_lint.py --strict
+### 1. Static Perf-Lint & Style Scan Rules
 
-# Full breakdown by rule and file (exits 0)
-python3 scripts/perf_lint.py --report
-
-# 0-token style, duplicate helper/LUT, and dead golden pre-scanner
-python3 scripts/style_scan.py . --include-tests --strict
-```
+Enforced automatically by `python3 scripts/premerge_gate.py --mode lint` (`scripts/perf_lint.py --strict` and `scripts/style_scan.py . --include-tests --strict`):
 
 Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semantic helpers (reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers):
 - `cudaDeviceSynchronize()` anywhere in `src/` or `include/` (`device-sync`).
@@ -72,7 +74,7 @@ Review requirement enforced by runtime `[seppia:perf]` and code review:
 Printed automatically to `stderr` at the end of every generation request:
 
 ```text
-[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s
+[seppia:perf] decode_graph=ON(replays=128) spec_graph=ON(replays=34) l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s vram=20.48/23.52GiB
 ```
 
 Red flags to investigate immediately:
@@ -81,19 +83,7 @@ Red flags to investigate immediately:
 - Unexpected `reuse=none` on a multi-turn conversation that should hit `extend`, `checkpoint`, or `parked`.
 - Any `[seppia:perf:warn]` line, including `perf::state().note(...)` fallback alerts such as `pageable_h2d`, `uncached_lt`, or `dequant_fallback`.
 
-### 3. One-Command Profilers, Sanitizers & Memory Gates
-
-```bash
-./scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_profile -- \
-  ./build/sm89/seppia bench /path/to/Inkling-2-Mini --spec --tokens 128 --runs 1
-
-./scripts/profile_ncu.sh -o /mnt/stash4t/tmp/seppia_ncu -k "moe_down|moe_up" -n 10 -s 2 -- \
-  ./build/sm89/test_kernels_moe_experts
-
-python3 scripts/check_spills.py build/dev --strict-hot
-bash scripts/racecheck.sh build/sm89
-python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- ./build/sm89/seppia bench ...
-```
+### 3. Profiler Red Flags (`profile_nsys.sh` & `profile_ncu.sh`)
 
 Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 - `profile_nsys.sh` CUDA Graph & Sync Sanity Check flagging `cudaGraphLaunch=0` or any `cudaDeviceSynchronize` stall.

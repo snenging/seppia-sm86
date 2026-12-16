@@ -178,13 +178,15 @@ static_assert(!std::is_polymorphic_v<CommitLayerDesc>);
 
 void commit_conv_all_layers(const CommitLayerDesc* layers_dev, int num_layers, int channels,
                             int conv_k, const TreeCommit* commit_dev, int linear_count,
-                            cudaStream_t stream);
+                            cudaStream_t stream, const int32_t* linear_count_dev = nullptr);
 
 void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
-                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream);
+                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
+                           const int32_t* linear_count_dev = nullptr);
 
 void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
-                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream);
+                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
+                       const int32_t* linear_count_dev = nullptr);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 
@@ -228,11 +230,6 @@ void rms_norm_gated_sigmoid(const __nv_bfloat16* x, const __nv_bfloat16* z,
 bool rms_norm_gated_sigmoid_q8(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
                                int rows, int head_dim, float eps, __nv_bfloat16* out,
                                int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
-
-// Qwen3.5/3.8 GDN output gate: RMSNorm(x) * weight * SiLU(z), contiguous rows.
-void rms_norm_gated_silu(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
-                         int rows, int head_dim, float eps, __nv_bfloat16* out,
-                         cudaStream_t stream);
 
 void rms_norm_gated_sigmoid_strided(const __nv_bfloat16* x, const __nv_bfloat16* z,
                                     int z_row_stride, const float* weight, int tokens, int v_heads,

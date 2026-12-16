@@ -29,7 +29,6 @@ enum class ArchFamily : uint8_t {
     inkling2,
     qwen3,
     qwen4,
-    qwen38,
     llama,
     gemma,
     deepseek,
@@ -40,7 +39,6 @@ inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_
     {"inkling2", ArchFamily::inkling2},
     {"qwen3", ArchFamily::qwen3},
     {"qwen4", ArchFamily::qwen4},
-    {"qwen38", ArchFamily::qwen38},
     {"llama", ArchFamily::llama},
     {"gemma", ArchFamily::gemma},
     {"deepseek", ArchFamily::deepseek},
@@ -97,6 +95,7 @@ struct SpecStats {
     int rounds = 0;
     int accepted_tokens = 0;
     FinishReason finish = FinishReason::stop;
+    bool drafter_synced = true;
 };
 
 class ModelRuntime {
@@ -181,6 +180,10 @@ class ModelRuntime {
     virtual const float* checkpoint_logits_dev() const noexcept = 0;
 
     virtual void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const = 0;
+
+    virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
+    virtual bool wake_from_ram() { return false; }
+    virtual void clear_caches() {}
 };
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {

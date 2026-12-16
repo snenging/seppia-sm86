@@ -28,7 +28,7 @@ compute_gates_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* _
     const float dt_b = dt_bias[h];
     pdl_wait();
     const float a_val = __bfloat162float(a[idx]) + dt_b;
-    g_out[idx] = neg_a * detail::softplus_f32(a_val);
+    g_out[idx] = neg_a * softplus_f32(a_val);
     beta_out[idx] = sigmoid_f32(__bfloat162float(b[idx]));
     pdl_trigger();
 }
@@ -188,7 +188,7 @@ recurrent_step_m1_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat1
     float decay;
     float beta_t;
     if constexpr (k_fused_gates) {
-        const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_b);
+        const float g_val = neg_a * softplus_f32(__bfloat162float(a[h]) + dt_b);
         decay = expf(g_val);
         beta_t = sigmoid_f32(__bfloat162float(b[h]));
     } else {
@@ -274,7 +274,7 @@ recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* 
         float decay;
         float beta_t;
         if constexpr (k_fused_gates) {
-            const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[gh]) + dt_b);
+            const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
             decay = expf(g_val);
             beta_t = sigmoid_f32(__bfloat162float(b[gh]));
         } else {
@@ -371,7 +371,7 @@ recurrent_step_norm_gated_128_q8_kernel(
         kv = V::scale(kv, kinv);
 
         const std::size_t gh = static_cast<std::size_t>(t) * gate_stride + h;
-        const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[gh]) + dt_b);
+        const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
         const float decay = expf(g_val);
         const float beta_t = sigmoid_f32(__bfloat162float(b[gh]));
 
@@ -514,7 +514,7 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
     const float vf0 = s_v[wid * k_rows_per_warp + 0];
     const float vf1 = s_v[wid * k_rows_per_warp + 1];
 
-    const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_b);
+    const float g_val = neg_a * softplus_f32(__bfloat162float(a[h]) + dt_b);
     const float decay = expf(g_val);
     const float beta_t = sigmoid_f32(__bfloat162float(b[h]));
 
@@ -654,7 +654,7 @@ recurrent_step_deferred_norm_gated_128_kernel(
             s_k[wid][lane] = V::scale(kv_p, kinv_p);
             if (lane == 0) {
                 const std::size_t gh = static_cast<std::size_t>(t_p) * gate_stride + h;
-                const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[gh]) + dt_b);
+                const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
                 s_decay[wid] = expf(g_val);
                 s_beta[wid] = sigmoid_f32(__bfloat162float(b[gh]));
             }
@@ -738,13 +738,14 @@ template <int k_head_dim, bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads, int v_heads,
                              int v_per_k, float eps, const TreeCommit* __restrict__ commit_dev,
-                             int linear_count) {
+                             int linear_count, const int32_t* __restrict__ linear_count_dev) {
     using V = VecTraits<k_head_dim>;
     using Vec = typename V::Vec;
     constexpr int k_elems = V::k_elems;
 
     pdl_wait();
-    const int n = commit_dev ? commit_dev->count : linear_count;
+    const int n = commit_dev ? commit_dev->count
+                             : (linear_count_dev ? *linear_count_dev : linear_count);
     if (n <= 0) {
         pdl_trigger();
         return;
@@ -804,7 +805,7 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
                 if (lane == 0) {
                     const std::size_t gh = static_cast<std::size_t>(t) * ba_stride + h;
                     const float g_val =
-                        neg_a * detail::softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
+                        neg_a * softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
                     s_decay_c[c] = expf(g_val);
                     s_beta_c[c] = sigmoid_f32(__bfloat162float(desc.b[gh]));
                 }
@@ -845,7 +846,7 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
             const float kinv = rsqrtf(warp_reduce_sum(V::dot(kv, kv)) + eps);
             kv = V::scale(kv, kinv);
             const std::size_t gh = static_cast<std::size_t>(t) * ba_stride + h;
-            const float g_val = neg_a * detail::softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
+            const float g_val = neg_a * softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
             const float decay = expf(g_val);
             const float beta_t = sigmoid_f32(__bfloat162float(desc.b[gh]));
 
@@ -1249,12 +1250,16 @@ bool recurrent_step_deferred_norm_gated_q8(
 }
 
 void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
-                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream) {
+                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
+                           const int32_t* linear_count_dev) {
     SEPPIA_CHECK(num_layers >= 0 && shape.k_heads > 0 && shape.v_heads > 0 &&
                      (shape.v_heads % shape.k_heads) == 0 &&
                      (shape.head_dim == 128 || shape.head_dim == 64),
                  "gdn::commit_rec_all_layers: invalid shape");
-    if (num_layers == 0 || (commit_dev == nullptr && linear_count <= 0)) return;
+    if (num_layers == 0 ||
+        (commit_dev == nullptr && linear_count_dev == nullptr && linear_count <= 0)) {
+        return;
+    }
     SEPPIA_CHECK(layers_dev != nullptr, "gdn::commit_rec_all_layers: null layers_dev");
     const dim3 grid(static_cast<unsigned>(shape.v_heads),
                     static_cast<unsigned>(shape.head_dim / k_cta_rows),
@@ -1266,16 +1271,19 @@ void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev
                 commit_rec_all_layers_kernel<decltype(hd128_c)::value ? 128 : 64,
                                              decltype(tiled_c)::value, decltype(evict_c)::value>,
                 grid, dim3(k_threads), 0, stream, use_pdl, layers_dev, shape.k_heads,
-                shape.v_heads, shape.v_per_k(), shape.rms_eps, commit_dev, linear_count));
+                shape.v_heads, shape.v_per_k(), shape.rms_eps, commit_dev, linear_count,
+                linear_count_dev));
         },
         shape.head_dim == 128, shape.head_map == HeadMap::tiled, !shape.persist_state_l2);
 }
 
 void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
-                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream) {
+                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
+                       const int32_t* linear_count_dev) {
     commit_conv_all_layers(layers_dev, num_layers, shape.qkv_dim(), shape.conv_k, commit_dev,
-                           linear_count, stream);
-    commit_rec_all_layers(shape, layers_dev, num_layers, commit_dev, linear_count, stream);
+                           linear_count, stream, linear_count_dev);
+    commit_rec_all_layers(shape, layers_dev, num_layers, commit_dev, linear_count, stream,
+                          linear_count_dev);
 }
 
 }  // namespace seppia::kernels::gdn

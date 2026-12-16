@@ -7,7 +7,7 @@
 3. **1-command `scripts/profile_nsys.sh`** — NVIDIA Nsight Systems timeline capture + plain-English summary tables + CUDA Graph & Sync Sanity Check.
 4. **1-command `scripts/profile_ncu.sh`** — NVIDIA Nsight Compute single-pass kernel roofline & warp-stall table.
 5. **Static `scripts/check_spills.py`** — Law 4 zero-spill gate via `cuobjdump --dump-resource-usage` + `--dump-sass` (`STACK`, `LOCAL`, `STL`, `LDL`).
-6. **`scripts/racecheck.sh` & `scripts/profile_mem.py`** — multi-warp CUDA `synccheck`/`racecheck` runner and Linux host-RAM/disk-I/O/VRAM leak scorecard with cgroup & `vram_balloon` stress caps.
+6. **`scripts/check_cuda_sanitizers.py` & `scripts/profile_mem.py`** — CTest-discovered CUDA `memcheck`/`synccheck`/`racecheck`/`initcheck` runner and Linux host-RAM/disk-I/O/VRAM leak scorecard with cgroup & `vram_balloon` stress caps.
 
 ---
 
@@ -16,18 +16,20 @@
 Every generation request writes one structured summary line to `stderr`:
 
 ```text
-[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s
+[seppia:perf] decode_graph=ON(replays=128) spec_graph=ON(replays=34) l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s vram=20.48/23.52GiB
 ```
 
 ### Fields
 
 | Field | Meaning |
 |---|---|
-| `decode_graph`, `spec_graph`, `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
+| `decode_graph`, `spec_graph` | CUDA Graph replay gates: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `ON`, `OFF(<reason>)`, or `N/A`. |
+| `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
 | `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2`). |
 | `reuse`, `reused`, `prefilled` | Prefix cache hit mode (`extend`, `checkpoint`, `parked`, `none`) and token counts. |
 | `generated`, `accept` | Output tokens and average accepted tokens per speculative round. |
 | `prefill`, `decode`, `ttft`, `total` | Wall-clock stage durations in seconds (lower is better). |
+| `vram` | Live GPU VRAM usage over total device VRAM (`vram=X.XX/Y.YYGiB`, omitted when total is unavailable). |
 
 Whenever any fast-path gate unexpectedly drops to `OFF` or a fallback note fires, `seppia` emits a `[seppia:perf:warn]` line explaining why.
 
@@ -80,9 +82,9 @@ Do not annotate routine cold-path syncs or pinned allocations with inline `// pe
 - **`Event` drains (`src/core/stream.h`):** `cuda::sync_download(const Event&)`, `cuda::sync_stage(const Event&)`, `cuda::sync_setup(const Event&)`, `cuda::sync_diagnostic(const Event&)`, `cuda::drain_teardown(const Event&)`.
 - **Budget-checked pinning (`src/core/memory.h`):** `cuda::try_pin()`, `cuda::try_map()`.
 
-Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (`src/core/heap.cpp` VMM teardown and `src/cli/bench.cpp` timing fence).
+Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers — currently only cold VMM teardown before `cuMemUnmap` in `src/core/heap.cpp:373`.
 
-GitHub Actions runs `python3 scripts/perf_lint.py` automatically on every PR touching `src/` or `include/` via `.github/workflows/perf-lint.yml` and `.github/workflows/ci.yml`.
+GitHub Actions runs `python3 scripts/premerge_gate.py --mode lint` (including `style_scan.py --strict`, `perf_lint.py --strict`, and Python linter self-tests) automatically on every PR via `.github/workflows/ci.yml`.
 
 ---
 
@@ -162,19 +164,18 @@ python3 scripts/check_spills.py build/dev --arch sm_120a --filter moe --all --js
 
 ---
 
-## 6. GPU Race/Sync Sanitizer (`scripts/racecheck.sh`) & Memory Profiler (`scripts/profile_mem.py`)
+## 6. GPU Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`) & Memory Profiler (`scripts/profile_mem.py`)
 
-### Multi-Warp CUDA Sanitizer (`scripts/racecheck.sh`)
+### CUDA Compute-Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`)
 
-Runs `compute-sanitizer --tool synccheck --error-exitcode 1` and `--tool racecheck --error-exitcode 1` across Seppia's 17 multi-warp L0 kernel test binaries (`test_nn_primitives`, `test_kernels_dense_gemv`, `test_kernels_moe_experts`, `test_kernels_moe_cache`, `test_kernels_attn_{decode,lb,seal,prefill}`, `test_kernels_gqa_qsa`, `test_kernels_head_sample`, `test_kernels_pruned_unembed`, `test_dflash2_kernels`, `test_kernels_draft_block`, `test_kernels_vision_vit`, `test_kernels_qwen4_vision`, `test_kernels_gdn`, `test_kernels_exl3`):
+Auto-discovers every CTest `-L l0` GPU test via `ctest --show-only=json-v1`, honors exit-77 skips, passes `--fast` to `sanitizer_fast`-labeled tests, and runs `compute-sanitizer --error-exitcode 1` across `memcheck`, `synccheck`, and `racecheck` by default (`--full` adds `initcheck` and `--leak-check full`):
 
 ```bash
-# Auto-detects build/sm89, build/sm86, or build; or pass an explicit directory
-bash scripts/racecheck.sh build/sm89
-bash scripts/racecheck.sh --build-dir build/dev
+# Auto-detects build/sm89, build/sm86, build/dev, or build; or pass an explicit directory
+python3 scripts/check_cuda_sanitizers.py build/sm89
+python3 scripts/check_cuda_sanitizers.py --build build/dev --filter "moe|attn"
+python3 scripts/check_cuda_sanitizers.py --build build/sm89 --full
 ```
-
-Run `compute-sanitizer --tool memcheck --error-exitcode 1` separately on lifecycle tests (`test_tier_disk_pinned`, `test_model_*`).
 
 ### Host RAM, Disk I/O & VRAM Leak Scorecard (`scripts/profile_mem.py`)
 

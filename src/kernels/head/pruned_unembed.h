@@ -51,6 +51,7 @@ constexpr bool supports_format(
             case F::q4_0:
             case F::q5_0:
             case F::q8_0:
+            case F::q3_k:
             case F::q4_k:
             case F::q5_k:
             case F::q6_k:
@@ -61,8 +62,13 @@ constexpr bool supports_format(
             case F::fp8:
             case F::int8:
             case F::int4:
+            case F::q2_k:
             case F::mxfp4:
             case F::exl3:
+            case F::mxfp8:
+            case F::mxfp8_block32:
+            case F::nvfp4:
+            case F::fp8_block:
                 return false;
         }
         return false;
@@ -76,6 +82,8 @@ constexpr bool supports_format(
         case F::q4_0:
         case F::q5_0:
         case F::q8_0:
+        case F::q2_k:
+        case F::q3_k:
         case F::q4_k:
         case F::q5_k:
         case F::q6_k:
@@ -84,6 +92,10 @@ constexpr bool supports_format(
         case F::mxfp4:
             return true;
         case F::exl3:
+        case F::mxfp8:
+        case F::mxfp8_block32:
+        case F::nvfp4:
+        case F::fp8_block:
             return false;
     }
     return false;

@@ -39,13 +39,18 @@ jobs:
   linux-cu134:
     name: Linux CUDA 13.4 (${{ matrix.label }})
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: "sm_86;89 + strict spills"
-            cache_tag: "sm86-sm89"
-            archs: "86;89"
+          - label: "sm_86 + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            spill_flag: "--strict-hot"
+          - label: "sm_89 + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
             spill_flag: "--strict-hot"
           - label: "sm_120 + strict spills"
             cache_tag: "sm120"
@@ -118,6 +123,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=OFF \
             -DSEPPIA_BUILD_CLI=ON
 
@@ -132,11 +138,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/check_spills.py build ${{ matrix.spill_flag }}
+          python3 scripts/check_spills.py build ${{ matrix.spill_flag }} --json build/spills.json
 
   windows-cu128:
     name: Windows MSVC 2022 + CUDA 12.8 (sm_89)
     runs-on: windows-2022
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -171,6 +178,7 @@ jobs:
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
             -DCMAKE_CUDA_ARCHITECTURES="89" \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=OFF \
             -DSEPPIA_BUILD_CLI=ON
 

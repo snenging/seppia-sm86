@@ -80,26 +80,6 @@ __host__ __device__ __forceinline__ constexpr float fwht_sign(int d) noexcept {
     return (((d < 64 ? k_sign_lo : k_sign_hi) >> (d & 63)) & 1ULL) ? -1.0f : 1.0f;
 }
 
-__device__ __forceinline__ void fwht128(float (&x)[4], int lane) {
-    const float a = x[0] + x[1];
-    const float b = x[0] - x[1];
-    const float c = x[2] + x[3];
-    const float d = x[2] - x[3];
-    x[0] = a + c;
-    x[1] = b + d;
-    x[2] = a - c;
-    x[3] = b - d;
-#pragma unroll
-    for (int m = 1; m < 32; m <<= 1) {
-        const bool up = (lane & m) != 0;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const float o = __shfl_xor_sync(0xFFFFFFFFu, x[e], m);
-            x[e] = up ? (o - x[e]) : (x[e] + o);
-        }
-    }
-}
-
 __device__ __forceinline__ void rotate_row(float (&x)[4], int lane) {
 #pragma unroll
     for (int e = 0; e < 4; ++e) x[e] *= fwht_sign(4 * lane + e);
@@ -350,7 +330,7 @@ __device__ __forceinline__ bool split_barrier_last(uint32_t* counter, int splits
     return true;
 }
 
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 template <int Rows>
 __device__ __forceinline__ void cluster_reduce_decode(const float* part, const float* s_sink,
                                                       const float* s_gate, __nv_bfloat16* out,

@@ -111,23 +111,18 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
     TokenConstraint* constraint, draft::Drafter& drafter) {
     const int m = static_cast<int>(batch_tokens.size());
     const int k_draft = m - 1;
-    WidePassOut wp = run_wide_layers(batch_tokens, round_pos, 0, need_dflash_taps, true);
-
-    WideVerifyOut out{0, 0, wp.taps_ptr, std::move(wp.stash)};
-    const nn::LmHead lm_head = make_lm_head();
     const bool is_greedy = sampler.params.temperature <= 0.0f;
     const bool constrain_active = (constraint != nullptr && constraint->is_active());
-    const bool use_s8tc_greedy =
+    const bool use_greedy_wide_head =
         is_greedy && !modifier.is_active() && !constrain_active &&
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1) &&
-        kernels::dense::s8tc_q6k_topk_scratch_bytes(m, weights_->lm_head.cols, model_.vocab_size,
-                                                    1) <= state_->decode_scratch.capacity_bytes();
-    const bool use_pruned_greedy =
-        !use_s8tc_greedy && is_greedy && state_->pruned_unembed.ready && !modifier.is_active() &&
-        !constrain_active;
-    const bool use_q6k_greedy =
-        !use_s8tc_greedy && !use_pruned_greedy && is_greedy && !modifier.is_active() &&
-        !constrain_active && kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+        (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1) ||
+         state_->pruned_unembed.ready);
+    const HeadMode wide_head =
+        use_greedy_wide_head ? HeadMode::pruned_argmax : HeadMode::full_logits;
+    WidePassOut wp = run_wide_layers(batch_tokens, round_pos, need_dflash_taps, wide_head);
+
+    WideVerifyOut out{0, 0, wp.taps_ptr};
+    const nn::LmHead lm_head = make_lm_head();
     const std::size_t s8tc_topk_need =
         (!is_greedy && sampler.params.top_k >= 1 &&
          kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, sampler.params.top_k))
@@ -150,78 +145,65 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, sampler.params.top_k);
     const uint64_t rng_start = rng.counter;
     const int c_mark = constrain_active ? constraint->checkpoint() : 0;
-    const bool batch_fast_head = !constrain_active &&
-                                 (use_s8tc_greedy || use_q6k_greedy || use_pruned_greedy ||
-                                  use_s8tc_topk || use_q6k_topk || use_pruned_topk);
+    const bool batch_fast_head =
+        use_greedy_wide_head ||
+        (!constrain_active && (use_s8tc_topk || use_q6k_topk || use_pruned_topk));
     if (batch_fast_head) {
-        if (use_s8tc_greedy) {
-            kernels::dense::s8tc_q6k_topk(wp.final_h.data, m, weights_->lm_head, model_.vocab_size,
-                                          1, state_->dev_argmax, nullptr,
-                                          state_->decode_scratch.data(),
-                                          state_->decode_scratch.capacity_bytes(), cfg_.facts,
-                                          cfg_.profile.precision.paths, stream_.get());
-        } else if (use_s8tc_topk) {
-            nn::Ctx lm_ctx = nn::Ctx::over(state_->decode_scratch.data(),
-                                           state_->decode_scratch.capacity_bytes(), stream_.get());
-            auto ids_t = lm_ctx.alloc<int32_t>(m, sampler.params.top_k);
-            auto vals_t = lm_ctx.alloc<float>(m, sampler.params.top_k);
-            auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-                m, weights_->lm_head.cols, model_.vocab_size, sampler.params.top_k));
-            kernels::dense::s8tc_q6k_topk(wp.final_h.data, m, weights_->lm_head, model_.vocab_size,
-                                          sampler.params.top_k, ids_t.data, vals_t.data, ws.data,
-                                          ws.bytes, cfg_.facts, cfg_.profile.precision.paths,
-                                          stream_.get());
-            kernels::head::SamplerRng batch_rng{rng.seed, rng_start};
-            kernels::head::sample_topk(ids_t.data, vals_t.data, m, sampler.params.top_k,
-                                       sampler.params, batch_rng, state_->dev_argmax,
-                                       stream_.get());
-        } else {
-            for (int off = 0; off < m; off += k_max_decode_m) {
-                const int slice_m = std::min(k_max_decode_m, m - off);
-                nn::Ctx lm_ctx = nn::Ctx::over(
-                    state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(),
-                    stream_.get());
-                const nn::Tensor<const __nv_bfloat16> h_slice{
-                    wp.final_h.data + static_cast<std::size_t>(off) * model_.hidden, slice_m,
-                    model_.hidden};
-                kernels::head::SamplerRng slice_rng{rng.seed,
-                                                    rng_start + static_cast<uint64_t>(off)};
-                if (use_q6k_greedy &&
-                    kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, slice_m, 1)) {
-                    auto sc = lm_ctx.scope();
-                    auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-                        slice_m, weights_->lm_head.cols, model_.vocab_size, 1));
-                    kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
-                                                  model_.vocab_size, 1, state_->dev_argmax + off,
-                                                  nullptr, ws.data, ws.bytes, cfg_.facts,
-                                                  cfg_.profile.precision.paths, stream_.get());
-                } else if (use_pruned_greedy) {
-                    kernels::head::pruned::argmax(
-                        h_slice.data, slice_m, state_->pruned_unembed.weights,
-                        state_->pruned_unembed.index, state_->dev_argmax + off,
-                        state_->pruned_unembed.ws, stream_.get(), nullptr, 0.0f);
-                } else if (use_q6k_topk && kernels::dense::supports_s8tc_q6k_topk(
-                                               weights_->lm_head, slice_m, sampler.params.top_k)) {
-                    auto sc = lm_ctx.scope();
-                    auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-                        slice_m, weights_->lm_head.cols, model_.vocab_size, sampler.params.top_k));
-                    kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
-                                                  model_.vocab_size, sampler.params.top_k,
-                                                  state_->dev_topk_ids, state_->dev_topk_vals,
-                                                  ws.data, ws.bytes, cfg_.facts,
-                                                  cfg_.profile.precision.paths, stream_.get());
-                    kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, slice_m,
-                                               sampler.params.top_k, sampler.params, slice_rng,
-                                               state_->dev_argmax + off, stream_.get());
-                } else {
-                    kernels::head::pruned::topk(h_slice.data, slice_m, sampler.params.top_k,
-                                                state_->pruned_unembed.weights,
-                                                state_->pruned_unembed.index, state_->dev_topk_ids,
-                                                state_->dev_topk_vals, state_->pruned_unembed.ws,
-                                                stream_.get(), nullptr, false);
-                    kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, slice_m,
-                                               sampler.params.top_k, sampler.params, slice_rng,
-                                               state_->dev_argmax + off, stream_.get());
+        if (!use_greedy_wide_head) {
+            if (use_s8tc_topk) {
+                nn::Ctx lm_ctx = nn::Ctx::over(state_->decode_scratch.data(),
+                                               state_->decode_scratch.capacity_bytes(),
+                                               stream_.get());
+                auto ids_t = lm_ctx.alloc<int32_t>(m, sampler.params.top_k);
+                auto vals_t = lm_ctx.alloc<float>(m, sampler.params.top_k);
+                auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+                    m, weights_->lm_head.cols, model_.vocab_size, sampler.params.top_k));
+                kernels::dense::s8tc_q6k_topk(wp.final_h.data, m, weights_->lm_head,
+                                              model_.vocab_size, sampler.params.top_k, ids_t.data,
+                                              vals_t.data, ws.data, ws.bytes, cfg_.facts,
+                                              cfg_.profile.precision.paths, stream_.get());
+                kernels::head::SamplerRng batch_rng{rng.seed, rng_start};
+                kernels::head::sample_topk(ids_t.data, vals_t.data, m, sampler.params.top_k,
+                                           sampler.params, batch_rng, state_->dev_argmax,
+                                           stream_.get());
+            } else {
+                for (int off = 0; off < m; off += k_max_decode_m) {
+                    const int slice_m = std::min(k_max_decode_m, m - off);
+                    nn::Ctx lm_ctx = nn::Ctx::over(
+                        state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(),
+                        stream_.get());
+                    const nn::Tensor<const __nv_bfloat16> h_slice{
+                        wp.final_h.data + static_cast<std::size_t>(off) * model_.hidden, slice_m,
+                        model_.hidden};
+                    kernels::head::SamplerRng slice_rng{rng.seed,
+                                                        rng_start + static_cast<uint64_t>(off)};
+                    if (use_q6k_topk && kernels::dense::supports_s8tc_q6k_topk(
+                                            weights_->lm_head, slice_m, sampler.params.top_k)) {
+                        auto sc = lm_ctx.scope();
+                        auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+                            slice_m, weights_->lm_head.cols, model_.vocab_size,
+                            sampler.params.top_k));
+                        kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
+                                                      model_.vocab_size, sampler.params.top_k,
+                                                      state_->dev_topk_ids, state_->dev_topk_vals,
+                                                      ws.data, ws.bytes, cfg_.facts,
+                                                      cfg_.profile.precision.paths, stream_.get());
+                        kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                                   slice_m, sampler.params.top_k, sampler.params,
+                                                   slice_rng, state_->dev_argmax + off,
+                                                   stream_.get());
+                    } else {
+                        kernels::head::pruned::topk(h_slice.data, slice_m, sampler.params.top_k,
+                                                    state_->pruned_unembed.weights,
+                                                    state_->pruned_unembed.index,
+                                                    state_->dev_topk_ids, state_->dev_topk_vals,
+                                                    state_->pruned_unembed.ws, stream_.get(),
+                                                    nullptr, false);
+                        kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                                   slice_m, sampler.params.top_k, sampler.params,
+                                                   slice_rng, state_->dev_argmax + off,
+                                                   stream_.get());
+                    }
                 }
             }
         }
@@ -442,6 +424,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                 on_tokens, cancel, prompt_ids);
     }
 
+    struct DraftPromptSyncGuard {
+        Qwen4Runtime* rt;
+        ~DraftPromptSyncGuard() noexcept { rt->sync_pending_draft_prompt(); }
+    } draft_prompt_guard{this};
+
     SpecStats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
@@ -465,10 +452,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
     if (constraint != nullptr) constraint->accept(anchor);
     modifier.commit(std::span<const int32_t>(&anchor, 1), stream_.get());
     ++stats.generated_tokens;
-    struct DraftPromptSyncGuard {
-        Qwen4Runtime* rt;
-        ~DraftPromptSyncGuard() noexcept { rt->sync_pending_draft_prompt(); }
-    } draft_prompt_guard{this};
 
     if (on_tokens) {
         const std::array<int32_t, 1> emitted{anchor};
@@ -591,7 +574,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int accepted = 0;
         int32_t next_tok = 0;
         const uint16_t* round_taps_ptr = taps_dev;
-        WideDeferredStash wide_stash{};
         flush_pending_tree_commit();
 
         if (is_wide) {
@@ -604,7 +586,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
             accepted = wv.accepted;
             next_tok = wv.next_tok;
             round_taps_ptr = wv.taps_ptr;
-            wide_stash = std::move(wv.stash);
         } else if (is_tree) {
             const auto* tree_spec_dev =
                 static_cast<const kernels::TreeSpec*>(prop.tree_spec_dev);
@@ -646,11 +627,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 batch_tokens[static_cast<std::size_t>(i + 1)] = state_->host_emitted_pinned[i];
             }
         } else {
-            const int max_k =
-                std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
-            const bool have_host_suffix =
-                !is_wide && wide_raw >= k_max_decode_m && prop.tree_spec_dev == nullptr &&
-                prop.tokens_dev != nullptr && max_k > 0;
+            const int max_k_bound = std::min({k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+            const bool have_host_suffix = !is_wide && wide_raw >= k_max_decode_m &&
+                                          prop.tree_spec_dev == nullptr && max_k_bound > 0;
+            const int max_k = have_host_suffix
+                                  ? max_k_bound
+                                  : std::min(prop.max_tokens, max_k_bound);
             if (have_host_suffix) {
                 k_draft = std::min(max_k, wide_raw);
                 std::memcpy(state_->host_draft_tokens_pinned, batch_tokens.data() + 1,
@@ -705,18 +687,18 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());
                 ++stats.generated_tokens;
                 ++stats.rounds;
-                bool hit_cancel = false;
-                if (on_tokens) {
-                    const std::array<int32_t, 1> emitted{single_tok};
-                    if (!on_tokens(emitted)) hit_cancel = true;
-                }
                 const bool hit_stop = is_stop_token(single_tok, stop_ids);
                 const bool hit_len = stats.generated_tokens >= max_new_tokens;
                 const bool hit_ctx = pos >= state_->max_ctx;
-                if (hit_cancel || hit_stop || hit_len || hit_ctx || cancel.is_requested()) {
+                const bool pre_cancel = cancel.is_requested();
+                if (pre_cancel || hit_stop || hit_len || hit_ctx) {
                     drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, stream_.get());
-                    stats.finish =
-                        finish_reason_of(hit_cancel || cancel.is_requested(), hit_stop, hit_len);
+                    bool hit_cancel = pre_cancel;
+                    if (on_tokens) {
+                        const std::array<int32_t, 1> emitted{single_tok};
+                        if (!on_tokens(emitted)) hit_cancel = true;
+                    }
+                    stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
                     break;
                 }
                 const std::array<int32_t, 1> verified{single_tok};
@@ -726,6 +708,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
                                        sampler.params.temperature, next_draft_seed(),
                                        stream_.get());
+                if (on_tokens && !on_tokens(verified)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
                 continue;
             }
 
@@ -738,10 +725,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
             set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                        round_pos);
-            draft::Proposal clipped = prop;
-            clipped.max_tokens = k_draft;
-            clipped.host_count = k_draft;
-            clipped.count_dev = nullptr;
+            const draft::Proposal clipped =
+                draft::bind_verify_proposal(prop, state_->dev_tokens + 1, k_draft, have_host_suffix);
 
             if (use_fast_greedy) {
                 (void)run_decode_impl(m, true, true, HeadMode::pruned_argmax, 0);
@@ -815,17 +800,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
         stats.generated_tokens += emit_n;
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
-        bool hit_cancel = cancel.is_requested();
-        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
-            hit_cancel = true;
-        }
+        const bool pre_cancel = cancel.is_requested();
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
-        const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
-        const int keep_acc = terminal ? std::max(0, emit_n - 1) : keep_round_acc;
+        const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
+        const int keep_acc = pre_terminal ? std::max(0, emit_n - 1) : keep_round_acc;
 
         if (is_wide) {
-            commit_wide_deferred(wide_stash, keep_acc + 1, round_pos);
+            commit_wide_deferred(k_draft + 1, keep_acc + 1, round_pos);
         } else if (is_tree) {
             if (keep_acc < accepted) {
                 *state_->host_commit_count_pinned = keep_acc + 1;
@@ -833,7 +815,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            state_->host_commit_count_pinned, sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream_.get()));
             }
-            if (!terminal && state_->aux_stream) {
+            if (!pre_terminal && state_->aux_stream) {
                 if (need_dflash_taps && state_->dev_taps != nullptr && keep_acc + 1 > 1) {
                     kernels_q4::compact_rows_u16(state_->dev_taps, num_taps_ * model_.hidden,
                                                  state_->dev_tree_commit, stream_.get());
@@ -856,10 +838,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
         pos = round_pos + keep_acc + 1;
         state_->cur_pos = pos;
 
-        if (terminal) {
+        if (pre_terminal) {
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
                 nullptr, round_taps_ptr, round_pos + 1, stream_.get());
+            bool hit_cancel = pre_cancel;
+            if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+                hit_cancel = true;
+            }
             stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             break;
         }
@@ -879,6 +865,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, round_taps_ptr, round_pos + 1, sampler.params.temperature, next_draft_seed(),
             stream_.get());
+
+        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
     }
 
     return stats;

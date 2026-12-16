@@ -48,29 +48,6 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
 
     const int step = detail::effective_chunk(rows, mlp.chunk_rows);
 
-    // Decode fast path: one fused gate+up+SwiGLU gemv (reads x once, quantized once).
-    if (split && mlp.act == Activation::swiglu && rows >= 1 && rows <= 8 && !norm.active() &&
-        kernels::dense::can_prepare_q8_1(mlp.fc1.w, rows) &&
-        kernels::dense::supports_gemv_swiglu(mlp.fc1.w, mlp.up.w, rows)) {
-        auto sc = c.scope();
-        auto act_buf = c.alloc<__nv_bfloat16>(rows, hidden);
-        if (!c.is_measuring()) {
-            kernels::dense::prepare_q8_1(x.data, rows, in_cols,
-                                         kernels::dense::q8_1_needs_sum(mlp.fc1.w.format), c.stream,
-                                         0);
-            (void)kernels::dense::gemv_swiglu_bf16_prepared(
-                x.data, rows, in_cols, mlp.fc1.w, mlp.up.w, act_buf.data,
-                detail::resolve_facts(mlp.fc1.facts), detail::resolve_paths(mlp.fc1.paths), c.stream,
-                0, -1);
-        }
-        if (out_kind == detail::OutKind::write_y) {
-            mlp.fc2.forward(c, act_buf, dst_buf);
-        } else {
-            mlp.fc2.add_to(c, act_buf, dst_buf);
-        }
-        return;
-    }
-
     for (int r0 = 0; r0 < rows; r0 += step) {
         auto tmp = c.scope();
         const int n = std::min(step, rows - r0);
@@ -84,18 +61,30 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
 
         Tensor<__nv_bfloat16> act_in{};
         if (split) {
-            auto gate_buf = c.alloc<__nv_bfloat16>(n, hidden);
-            {
-                auto up_scope = c.scope();
-                auto up_buf = c.alloc<__nv_bfloat16>(n, hidden);
-                mlp.fc1.forward(c, in, gate_buf);
-                mlp.up.forward(c, in, up_buf);
+            const gpu::Facts& facts = detail::resolve_facts(mlp.fc1.facts);
+            const gpu::Paths& paths = detail::resolve_paths(mlp.fc1.paths);
+            if (!mlp.fc1.has_bias() && !mlp.up.has_bias() &&
+                kernels::dense::supports_mx_mma_pair(mlp.fc1.w, mlp.up.w, n, facts, paths)) {
+                auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
                 if (!c.is_measuring()) {
-                    kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
-                                                gate_buf.numel(), c.stream);
+                    kernels::dense::mx_mma_gate_up_bf16(in.data, n, mlp.fc1.w, mlp.up.w,
+                                                        act_buf.data, facts, paths, c.stream);
                 }
+                act_in = act_buf;
+            } else {
+                auto gate_buf = c.alloc<__nv_bfloat16>(n, hidden);
+                {
+                    auto up_scope = c.scope();
+                    auto up_buf = c.alloc<__nv_bfloat16>(n, hidden);
+                    mlp.fc1.forward(c, in, gate_buf);
+                    mlp.up.forward(c, in, up_buf);
+                    if (!c.is_measuring()) {
+                        kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
+                                                    gate_buf.numel(), c.stream);
+                    }
+                }
+                act_in = gate_buf;
             }
-            act_in = gate_buf;
         } else if (mlp.act == Activation::swiglu) {
             auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
             {

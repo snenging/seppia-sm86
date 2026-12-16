@@ -17,10 +17,6 @@
 #include "models/inkling2/inkling2.h"
 #include "models/qwen4/qwen4.h"
 
-namespace seppia::models::qwen38 {
-std::unique_ptr<Engine> open_engine(const Options& options);
-}
-
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -168,7 +164,8 @@ std::string derive_model_id(std::string_view family, edit::Kind edit_kind) {
 
 class LiveEngine final : public Engine {
   public:
-    explicit LiveEngine(const Options& options) : device_index_(options.device_index) {
+    explicit LiveEngine(const Options& options) {
+        Engine::device_index_ = options.device_index;
         const auto t_start = std::chrono::steady_clock::now();
         CUDA_CHECK(cudaSetDevice(device_index_));
 
@@ -200,11 +197,13 @@ class LiveEngine final : public Engine {
         const bool has_native_mtp = runtime_->has_native_mtp();
         draft::Kind drafter_kind = resolved.profile.drafter;
         if (!requested && has_dflash2_path && drafter_kind != draft::Kind::none) {
-            drafter_kind = draft::Kind::hybrid;
+            drafter_kind =
+                draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
         }
         if (runtime_->family_name() != "inkling2" && !requested) {
             if (has_dflash2_path) {
-                drafter_kind = draft::Kind::hybrid;
+                drafter_kind =
+                    draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
             } else if (has_native_mtp) {
                 drafter_kind = draft::Kind::mtp;
             } else if (drafter_kind == draft::Kind::dspark ||
@@ -246,6 +245,21 @@ class LiveEngine final : public Engine {
         const int draft_ctx =
             fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine", runtime_->config(),
                              runtime_->kv_format());
+        std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
+        if (resolved.profile.ctx.mode == gpu::CtxMode::fixed) {
+            draft_reserve_bytes +=
+                kv::total_bytes(runtime_->kv_format(), draft_ctx, runtime_->config());
+        }
+        if (resolved.options.vram_budget_bytes > 0) {
+            const std::size_t free_now = free_vram_bytes();
+            if (resolved.free_vram_bytes >= free_now) {
+                const std::size_t used = resolved.free_vram_bytes - free_now;
+                const std::size_t left =
+                    resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
+                if (free_now > left) draft_reserve_bytes += (free_now - left);
+            }
+        }
+        draft_settings.vram_reserve_bytes = draft_reserve_bytes;
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
                                       std::string(draft::name_of(drafter_kind)) + " drafter");
@@ -271,11 +285,7 @@ class LiveEngine final : public Engine {
         gpu::Precision precision = resolved.profile.precision;
         if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
         if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
-        const bool is_exl3_model = (precision.w13_expert == weights::ExpertFormat::exl3) ||
-                                   (resolved_policy.head == weights::DenseFormat::exl3);
-        if (is_exl3_model && !resolved_policy.wproj.empty()) {
-            precision.dense = resolved_policy.wproj[0];
-        }
+        if (!resolved_policy.wproj.empty()) precision.dense = resolved_policy.wproj[0];
         precision.kv = runtime_->kv_format();
         if (resolved.options.overrides.kv == kv::Format::k8v4 &&
             precision.kv == kv::Format::fp8) {
@@ -350,6 +360,71 @@ class LiveEngine final : public Engine {
     bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
     int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
 
+    std::size_t resident_vram_bytes() const noexcept override {
+        std::lock_guard lock(stats_mu_);
+        return parked_ ? 0 : cached_stats_.vram_used_bytes;
+    }
+
+    bool is_parked() const noexcept override {
+        std::lock_guard lock(stats_mu_);
+        return parked_;
+    }
+
+    bool sleep_to_ram(std::size_t ram_floor_bytes) override {
+        {
+            std::lock_guard lock(stats_mu_);
+            if (parked_) return true;
+        }
+        CUDA_CHECK(cudaSetDevice(device_index_));
+        if (runtime_) cuda::drain_teardown(runtime_->stream());
+        if (session_) session_->forget_state();
+        if (!runtime_ || !runtime_->sleep_to_ram(ram_floor_bytes)) {
+            perf::state().note("ram_park_unsupported",
+                               "model runtime does not support VMM RAM parking");
+            return false;
+        }
+        if (drafter_ && !drafter_->sleep_to_ram(ram_floor_bytes)) {
+            (void)runtime_->wake_from_ram();
+            perf::state().note("ram_park_unsupported",
+                               "drafter does not support VMM RAM parking");
+            return false;
+        }
+        {
+            std::lock_guard lock(stats_mu_);
+            parked_ = true;
+        }
+        refresh_vram_cache();
+        return true;
+    }
+
+    bool wake_from_ram() override {
+        {
+            std::lock_guard lock(stats_mu_);
+            if (!parked_) return true;
+        }
+        CUDA_CHECK(cudaSetDevice(device_index_));
+        if (!runtime_ || !runtime_->wake_from_ram()) return false;
+        if (drafter_ && !drafter_->wake_from_ram()) {
+            (void)runtime_->sleep_to_ram(0);
+            return false;
+        }
+        {
+            std::lock_guard lock(stats_mu_);
+            parked_ = false;
+        }
+        refresh_vram_cache();
+        return true;
+    }
+
+    void clear_caches() override {
+        CUDA_CHECK(cudaSetDevice(device_index_));
+        if (runtime_) cuda::drain_teardown(runtime_->stream());
+        if (session_) session_->clear_caches();
+        if (runtime_) runtime_->clear_caches();
+        if (drafter_) drafter_->clear_caches();
+        refresh_vram_cache();
+    }
+
     LiveStats live_stats() const override {
         LiveStats out;
         {
@@ -364,7 +439,8 @@ class LiveEngine final : public Engine {
                            std::span<const int32_t> stop_ids,
                            const std::function<bool(std::span<const int32_t>)>& on_tokens,
                            CancelToken cancel,
-                           const std::function<void(int)>& on_prefill,
+                           const std::function<void(int reused_tokens, int cache_created_tokens)>&
+                               on_prefill,
                            const std::function<void(std::span<const TokenLogprob>)>&
                                on_token_logprobs) override {
         if (prompt.ids.empty()) {
@@ -375,7 +451,7 @@ class LiveEngine final : public Engine {
         }
         validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
         CUDA_CHECK(cudaSetDevice(device_index_));
-        perf::state().reset_request();
+        perf::RequestScope perf_scope(&engine_perf_);
 
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
         const int max_ctx = runtime_->max_ctx_tokens();
@@ -418,8 +494,9 @@ class LiveEngine final : public Engine {
             const Session::PrefillOutcome pre = session_->prepare_and_prefill(prompt, cancel);
             stats.reuse = pre.reuse;
             stats.reused_tokens = pre.reused_tokens;
-            if (on_prefill) {
-                on_prefill(pre.cancelled ? 0 : pre.reused_tokens);
+            stats.cache_created_tokens = pre.cache_created_tokens;
+            if (on_prefill && !pre.cancelled) {
+                on_prefill(pre.reused_tokens, pre.cache_created_tokens);
             }
 
             if (pre.cancelled) {
@@ -428,7 +505,7 @@ class LiveEngine final : public Engine {
                 stats.finish = FinishReason::cancelled;
                 cuda::drain_teardown(runtime_->stream());
                 session_->forget_state();
-                finalize_request_metrics(stats);
+                finalize_request_metrics(perf_scope, stats);
                 return stats;
             }
 
@@ -437,7 +514,7 @@ class LiveEngine final : public Engine {
                 stats.prefill_s = seconds_since(t_req);
                 stats.ttft_s = stats.prefill_s;
                 stats.finish = hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
-                finalize_request_metrics(stats);
+                finalize_request_metrics(perf_scope, stats);
                 return stats;
             }
 
@@ -483,10 +560,10 @@ class LiveEngine final : public Engine {
 
             const std::size_t materialized = generated.empty() ? 0 : generated.size() - 1;
             const bool drafter_synced =
-                drafter_ == nullptr || use_spec || materialized == 0;
+                drafter_ == nullptr || (use_spec && dec.drafter_synced) || materialized == 0;
             session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
                                    drafter_synced);
-            finalize_request_metrics(stats);
+            finalize_request_metrics(perf_scope, stats);
             return stats;
         } catch (...) {
             cuda::drain_teardown(runtime_->stream());
@@ -533,7 +610,10 @@ class LiveEngine final : public Engine {
     void refresh_vram_cache() noexcept {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
         std::lock_guard lock(stats_mu_);
         cached_stats_.vram_used_bytes = total_bytes - free_bytes;
         cached_stats_.vram_total_bytes = total_bytes;
@@ -541,7 +621,7 @@ class LiveEngine final : public Engine {
         if (store_) cached_stats_.parking = store_->stats();
     }
 
-    void finalize_request_metrics(const GenerateStats& stats) {
+    void finalize_request_metrics(const perf::RequestScope& perf_scope, const GenerateStats& stats) {
         refresh_vram_cache();
         std::size_t vram_used_bytes = 0;
         std::size_t vram_total_bytes = 0;
@@ -551,7 +631,7 @@ class LiveEngine final : public Engine {
             vram_used_bytes = cached_stats_.vram_used_bytes;
             vram_total_bytes = cached_stats_.vram_total_bytes;
         }
-        perf::state().emit(perf::Summary{
+        perf::emit(perf_scope, perf::Summary{
             .kv_format = kv::name_of(kv_format_),
             .reuse_mode = name_of(stats.reuse),
             .prompt_tokens = stats.prompt_tokens,
@@ -567,10 +647,10 @@ class LiveEngine final : public Engine {
         });
     }
 
-    int device_index_ = 0;
     std::string model_id_;
     kv::Format kv_format_ = kv::Format::int8;
     tier::Fingerprint fingerprint_{};
+    perf::EnginePerf engine_perf_{};
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
@@ -578,44 +658,16 @@ class LiveEngine final : public Engine {
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};
+    bool parked_ = false;
 };
 
 }  // namespace
 
 std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& model_path) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path abs = fs::absolute(model_path, ec).lexically_normal();
-    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
-    if (dir.filename().empty()) dir = dir.parent_path();
-    const std::string stem = parse::ascii_lower(os::path_utf8(dir.filename()));
-    const std::array<std::pair<fs::path, std::string>, 4> wanted{{
-        {dir, "dflash2"},
-        {dir.parent_path(), stem + "-dflash2"},
-        {dir.parent_path(), stem + "_dflash2"},
-        {dir.parent_path(), "dflash2"},
-    }};
-    for (const auto& [root, name] : wanted) {
-        if (root.empty()) continue;
-        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_directory(ec)) continue;
-            if (parse::ascii_lower(os::path_utf8(it->path().filename())) != name) continue;
-            if (dflash2::is_dflash2_checkpoint(it->path())) return it->path();
-        }
-        ec.clear();
-    }
-    return std::nullopt;
+    return dflash2::discover_checkpoint(model_path);
 }
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
-    try {
-        const models::DetectedModel detected = models::detect_model(options.model_path);
-        if (detected.family == models::ArchFamily::qwen38) {
-            return models::qwen38::open_engine(options);
-        }
-    } catch (...) {
-        // Fall through to the existing LiveEngine path.
-    }
     return std::make_unique<LiveEngine>(options);
 }
 

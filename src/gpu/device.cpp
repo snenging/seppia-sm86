@@ -1,7 +1,7 @@
 #include "seppia/gpu.h"
 
 #include "core/cuda_check.h"
-#include "core/os.h"
+#include "core/memory.h"
 #include "kernels/common/l2.h"
 
 #include <cuda_runtime.h>
@@ -14,13 +14,12 @@
 namespace seppia::gpu {
 
 namespace detail {
+cudaError_t probe_kernel_image() noexcept;
 int max_potential_cluster_size() noexcept;
 }  // namespace detail
 
 Facts read(int device_index) {
-    static const bool has_driver =
-        os::open_library({"nvcuda.dll", "libcuda.so.1", "libcuda.so"}) != nullptr;
-    if (!has_driver) throw std::runtime_error("gpu::read: NVIDIA CUDA driver not found");
+    if (!cuda::has_driver()) throw std::runtime_error("gpu::read: NVIDIA CUDA driver not found");
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
     if (count <= 0) throw std::runtime_error("gpu::read: no CUDA devices available");
@@ -70,6 +69,29 @@ Facts read(int device_index) {
 
     CUDA_CHECK(cudaRuntimeGetVersion(&f.cuda_runtime_version));
     CUDA_CHECK(cudaDriverGetVersion(&f.cuda_driver_version));
+
+    if (const cudaError_t err = detail::probe_kernel_image(); err != cudaSuccess) {
+        (void)cudaGetLastError();
+        const std::string drv = format_cuda_version(f.cuda_driver_version);
+        const std::string rt = format_cuda_version(f.cuda_runtime_version);
+        const std::string dev_info =
+            "device " + std::to_string(device_index) + " (" + std::string(f.name.data()) +
+            ", sm_" + std::to_string(f.cc()) + ", driver CUDA " + (drv.empty() ? "?" : drv) +
+            ", runtime CUDA " + (rt.empty() ? "?" : rt) + "): " + cudaGetErrorName(err);
+        const bool is_image_err =
+            err == cudaErrorNoKernelImageForDevice || err == cudaErrorInvalidDeviceFunction ||
+            err == cudaErrorUnsupportedPtxVersion || err == cudaErrorInvalidPtx ||
+            err == cudaErrorJitCompilerNotFound;
+        if (is_image_err) {
+            throw std::runtime_error(
+                "gpu::read: no runnable CUDA kernel image for " + dev_info +
+                "; select a supported sm_86/sm_89/sm_120 GPU (--device / CUDA_VISIBLE_DEVICES), "
+                "update your NVIDIA driver or use the cu128 build, or rebuild with "
+                "-DCMAKE_CUDA_ARCHITECTURES=" + std::to_string(f.cc()));
+        }
+        throw std::runtime_error("gpu::read: CUDA kernel probe failed on " + dev_info + " (" +
+                                 cudaGetErrorString(err) + ")");
+    }
 
     int coop = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));

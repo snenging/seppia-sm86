@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace seppia::models::qwen4 {
 namespace {
@@ -368,6 +369,8 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
         case weights::Storage::q8_0:
         case weights::Storage::iq4_nl:
         case weights::Storage::mxfp4:
+        case weights::Storage::q2_k:
+        case weights::Storage::q3_k:
         case weights::Storage::q4_k:
         case weights::Storage::q5_k:
         case weights::Storage::q6_k:
@@ -1000,6 +1003,121 @@ void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* 
     };
 
     dispatch_range(n, gather_range);
+}
+
+void PlePrefetchWorker::run_loop() noexcept {
+    for (;;) {
+        QueueItem item{};
+        bool skip_for_err = false;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            work_cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            if (stop_) return;
+            item = std::move(queue_.front());
+            queue_.pop_front();
+            skip_for_err = (err_ != nullptr);
+        }
+
+        const auto slot = static_cast<std::size_t>(item.job.slot);
+        std::exception_ptr step_err;
+        if (!skip_for_err) {
+            try {
+                if (item.job.before_gather) item.job.before_gather();
+                if (item.job.table != nullptr && !item.job.row_ids.empty()) {
+                    item.job.table->gather_rows_raw(item.job.row_ids, item.job.host_dst);
+                }
+                if (item.job.after_gather) item.job.after_gather();
+            } catch (...) {
+                step_err = std::current_exception();
+            }
+        }
+        item.job = {};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (step_err && !err_) err_ = step_err;
+            completed_seq_[slot] = item.seq;
+        }
+        done_cv_.notify_all();
+    }
+}
+
+void PlePrefetchWorker::drop_pending_unlocked() noexcept {
+    std::deque<QueueItem> dropped;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const QueueItem& item : queue_) {
+            completed_seq_[static_cast<std::size_t>(item.job.slot)] = item.seq;
+        }
+        dropped.swap(queue_);
+    }
+    done_cv_.notify_all();
+    dropped.clear();
+}
+
+void PlePrefetchWorker::submit(PlePrefetchJob job) {
+    SEPPIA_CHECK(job.slot == 0 || job.slot == 1, "ple_prefetch: slot must be 0 or 1");
+    const auto slot = static_cast<std::size_t>(job.slot);
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&] { return stop_ || completed_seq_[slot] == submitted_seq_[slot]; });
+        if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
+        if (stop_) return;
+        if (!thread_.joinable()) {
+            thread_ = std::thread(&PlePrefetchWorker::run_loop, this);
+        }
+        const uint64_t seq = next_seq_ + 1;
+        queue_.push_back(QueueItem{seq, std::move(job)});
+        next_seq_ = seq;
+        submitted_seq_[slot] = seq;
+    }
+    work_cv_.notify_one();
+}
+
+void PlePrefetchWorker::wait_slot(int slot) {
+    SEPPIA_CHECK(slot == 0 || slot == 1, "ple_prefetch: slot must be 0 or 1");
+    const auto idx = static_cast<std::size_t>(slot);
+    std::unique_lock<std::mutex> lk(mu_);
+    done_cv_.wait(lk, [&] { return stop_ || completed_seq_[idx] == submitted_seq_[idx]; });
+    if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
+}
+
+void PlePrefetchWorker::cancel_pending() {
+    drop_pending_unlocked();
+    drain();
+}
+
+void PlePrefetchWorker::drain() {
+    std::unique_lock<std::mutex> lk(mu_);
+    done_cv_.wait(lk, [&] {
+        return completed_seq_[0] == submitted_seq_[0] && completed_seq_[1] == submitted_seq_[1];
+    });
+    if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
+}
+
+void PlePrefetchWorker::cancel_noexcept() noexcept {
+    drop_pending_unlocked();
+    std::unique_lock<std::mutex> lk(mu_);
+    done_cv_.wait(lk, [&] {
+        return completed_seq_[0] == submitted_seq_[0] && completed_seq_[1] == submitted_seq_[1];
+    });
+    err_ = nullptr;
+}
+
+void PlePrefetchWorker::shutdown() noexcept {
+    std::deque<QueueItem> dropped;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+        for (const QueueItem& item : queue_) {
+            completed_seq_[static_cast<std::size_t>(item.job.slot)] = item.seq;
+        }
+        dropped.swap(queue_);
+    }
+    work_cv_.notify_all();
+    done_cv_.notify_all();
+    dropped.clear();
+    if (thread_.joinable()) thread_.join();
+    err_ = nullptr;
 }
 
 }  // namespace seppia::models::qwen4

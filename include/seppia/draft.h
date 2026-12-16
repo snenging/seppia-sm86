@@ -5,6 +5,7 @@
 #include "seppia/weights.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -48,7 +49,9 @@ struct Settings {
     int max_tokens = 7;
     bool max_tokens_explicit = false;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
-    bool host_codebooks = true;
+    std::optional<bool> host_codebooks;
+    bool has_dflash2_suffix = true;
+    std::size_t vram_reserve_bytes = 0;
 };
 
 struct Proposal {
@@ -145,6 +148,10 @@ class Drafter {
         return true;
     }
     virtual bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) = 0;
+
+    virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
+    virtual bool wake_from_ram() { return false; }
+    virtual void clear_caches() {}
 };
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
