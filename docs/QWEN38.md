@@ -26,11 +26,14 @@ RTX 3080 20 GB, `Qwen3.8-27B-Ultimate-Heretic-...-MTP-Q4_K_M.gguf` (15.4 GiB wei
 - Startup: ~9 s (weights loaded + repacked to s8tc tiles + state + KV), `qwen38 | gguf`
   detected by `doctor`.
 - Short Chinese prompt: coherent reasoning + answer.
-- Prefill: 21-token prompt 0.070 s TTFT (~303 tok/s, INT8 small-GEMM path); 419-token prompt
-  0.288 s warm (~1,454 tok/s, was 0.550 s); 724-token prompt 0.381 s (~1,899 tok/s, was
-  0.525 s); 1021-token prompt 0.471 s (~2,167 tok/s, one chunk); 1493-token prompt 0.773 s
-  (~1,932 tok/s); 2046-token prompt 0.951 s (~2,152 tok/s, two balanced chunks); first
-  request after startup pays ~0.4 s one-time driver module load.
+- Prefill (steady clocks, measured in a tight request burst — idle gaps let the card drop to
+  low-power clocks and single requests can run ~1.4x slower until boost returns): 21-token
+  prompt 0.070 s TTFT (~303 tok/s, INT8 small-GEMM path); 419-token prompt 0.290 s
+  (~1,445 tok/s, was 0.550 s); 724-token prompt 0.386 s (~1,876 tok/s, was 0.525 s);
+  1021-token prompt 0.474 s (~2,154 tok/s, one chunk); 1493-token prompt 0.657 s
+  (~2,272 tok/s, one chunk, was 0.773 s); 2046-token prompt 0.840 s (~2,436 tok/s, one
+  chunk, was 0.951 s). First request after startup pays a one-time driver/cuBLASLt
+  algorithm-warm cost.
 - Decode: **34.8 tok/s** steady (greedy, graph replay), up from 24.7 tok/s before the
   optimization pass (+40%); per-token stage split at ~30 ms: MLP 17.4 ms, GDN 7.6 ms,
   attention 2.3 ms, norms 1.4 ms, LM head 1.55 ms.
@@ -61,12 +64,17 @@ seppia.exe serve E:/LM_models/.../Qwen3.8-27B-...-Q4_K_M.gguf --ctx 4096 --no-vi
   sm_86 tile pin) runs the GEMM, followed by `scale_i32_to_bf16`. Set
   `QWEN38_NO_INT8_PREFILL=1` to fall back to the previous bf16 path (for A/B or bit-stable
   prefill; outputs before and after are both coherent, first reasoning tokens can differ
-  slightly due to per-row int8 rounding). Prefill chunks are capped at **1024 tokens** and
-  prompts longer than that are split into **evenly balanced** chunks (e.g. 1493 → 747+746)
-  so no tiny tail chunk falls onto the slow bf16 path; the int32 GEMM staging budget was
-  raised to 96 MiB so every chunk ≤1024 runs as a single cuBLASLt GEMM for the widest
-  matrices (17408 cols), avoiding a second full weight read. `prefill_arena_` is 512 MiB
-  (peak at 1024 tokens is ~394 MB). `QWEN38_PEAK=1` logs arena peak bytes per forward.
+  slightly due to per-row int8 rounding). Prefill chunks are capped at **2048 tokens** and
+  prompts longer than that are split into **evenly balanced** chunks so no tiny tail chunk
+  falls onto the slow bf16 path; the int32 GEMM staging budget was raised to 96 MiB so
+  every chunk ≤1024 runs as a single cuBLASLt GEMM for the widest matrices (17408 cols),
+  avoiding a second full weight read. Chunk size and `prefill_arena_` are chosen
+  **adaptively from the VRAM left after the KV cache**: the arena estimate is 224 MiB +
+  205 KiB/token (measured peaks: 1024 tokens → 394 MiB, 2048 tokens → 593 MiB), picking the
+  largest of {2048, 1536, 1024, 768, 512, 384, 256} that fits with 64 MiB headroom. On the
+  3080 20 GB this selects chunk 2048 / arena 640 MiB at both `--ctx 4096` (711 MiB free)
+  and `--ctx 8192` (577 MiB free). `QWEN38_PEAK=1` logs arena peak bytes per forward;
+  startup logs `qwen38: prefill chunk=... arena=... MiB`.
 - **CUDA Graph decode** (`engine.cpp`, `forward.cpp`): position is passed as a device
   scalar (`dev_pos_`) to RoPE / KV pack / GQA decode, so the whole decode forward is
   captured once (after one warm step) and replayed with `cudaGraphLaunch`. Token id and
@@ -78,11 +86,41 @@ seppia.exe serve E:/LM_models/.../Qwen3.8-27B-...-Q4_K_M.gguf --ctx 4096 --no-vi
 Note: s8tc repack adds ~9% weight footprint (+1.45 GiB) because tiles pad 16×32 rows;
 this fits 20 GB with 24 GB cards having ample headroom. Prefill for ≥192-row chunks uses
 per-row W8A8 int8 GEMM (cuBLASLt), ~3–3.6× faster than the earlier bf16 fallback on 3080.
-Remaining prefill cost per chunk (~470 ms at 1024 tokens) is roughly: cuBLASLt int8 GEMM
-~50%, s8tc→int8 weight dequantization ~30% (reads tiles twice for the exact row amax + writes
-int8), i32→bf16 epilogue scaling ~10%, GDN recurrence/attention ~10%. Further gains need a
-direct block-scaled W8A8 GEMM that reads s8tc tiles without the row-major int8 conversion
-(closer to q4_k/q6_k block scales, would also remove the per-row quantization drift).
+
+### Prefill phase measurements (`QWEN38_MBENCH=1`)
+
+Startup microbenchmark at M=1024 on `mlp_gate` (N=17408, K=5120, 89.1M weights), steady
+clocks:
+
+| phase | time | effective |
+|---|---:|---|
+| `s8tc_dequant_int8_rows` (2-pass exact row amax, read tiles twice + write int8) | 0.41–0.43 ms | ~490 GB/s |
+| `blas::int8_gemm` (cuBLASLt, sm_86 pin) | 0.87–1.13 ms | ~161 TOPS (≈68% of 238 TOPS dense peak) |
+| `scale_i32_to_bf16` epilogue | 0.157 ms | ~680 GB/s |
+| `quantize_act_int8` | 0.026 ms | — |
+
+Model-wide, the per-chunk dequant pass is a fixed **~110 ms** (independent of token count:
+~37% of a 419-token prefill, ~23% of a 1021-token prefill); `mlp_down` dequant (320 tiles,
+K=17408) is the slowest shape at ~0.6 ms vs ~0.3 ms for `gdn_qkv`.
+
+Two alternatives were evaluated and rejected on sm_86:
+
+- **Direct block-scaled s8tc W8A8 GEMM** (read 16×32 tiles straight into `mma.m16n8k32.s8`
+  with per-32-element `(d, m)` scaling): on paper the int8 MACs take ~0.195 ms/token on
+  238 TOPS, but the per-k-block fp32 epilogue (int32→float + scale + `-m*sum` correction per
+  output element per 32 k) needs ~3 ops per element vs 32 MACs → ~0.20 ms/token of pure
+  ALU (~2x the tensor time when accounting for issue slots). Since cuBLASLt already reaches
+  68% of peak with per-row scales, the block-scaled kernel would be slower end-to-end; the
+  per-row quantization drift it would fix is small (outputs remain coherent and correct).
+- **Multi-stream overlap of dequant with int8 GEMM** (N-sliced double buffering on a second
+  stream): isolated benchmark showed no overlap — sequential full 1.42 ms vs sliced
+  pipelined 1.46–1.72 ms — because the cuBLASLt kernel occupies the SMs completely, so the
+  dequant kernel cannot co-reside; events/launches only added overhead. A first version
+  also lacked a cross-call stream ordering event and corrupted arena buffers; fixed but
+  then reverted as non-beneficial.
+- **Coalesced write staging in the dequant kernel** (SMEM tile staging + full-sector
+  `uint4` stores): measured 0.426 ms vs 0.408 ms baseline, no gain (the original 4-byte
+  stores already merged in L2); reverted.
 
 ## Implementation map
 
@@ -111,8 +149,8 @@ direct block-scaled W8A8 GEMM that reads s8tc tiles without the row-major int8 c
    EXL3 loaders are not implemented for this family.
 5. **Performance**: decode is CUDA-Graphed but still dense GEMV at ~35 tok/s (memory
    bandwidth bound, ~17.3 GiB read/token); no speculative decoding yet. Prefill uses
-   W8A8 per-row int8 GEMM in balanced ≥192-row chunks (cap 1024), small-GEMM for
-   shorter chunks.
+   W8A8 per-row int8 GEMM in balanced ≥192-row chunks (cap 2048, arena adaptive to free
+   VRAM), small-GEMM for shorter chunks.
 6. **Product features**: prefix reuse/parking, logprobs, `validate`/`ppl` integration and
    checkpoint APIs are not exposed yet (engine implements `Engine` directly rather than
    `ModelRuntime` + `LiveEngine`).

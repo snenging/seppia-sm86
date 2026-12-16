@@ -6,6 +6,7 @@
 #include "core/memory.h"
 #include "core/os.h"
 #include "engine/options.h"
+#include "kernels/blas/blas.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/qwen38/kernels.h"
@@ -16,7 +17,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -62,10 +65,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
 
     weights_ = load_weights(options.model_path, model_, stream_.get());
 
-    prefill_chunk_ =
-        std::clamp(profile_.prefill_chunk_tokens > 0 ? profile_.prefill_chunk_tokens : 1024, 32, 1024);
     decode_arena_ = cuda::DeviceBuffer(std::size_t{64} << 20);
-    prefill_arena_ = cuda::DeviceBuffer(std::size_t{512} << 20);
 
     // GDN recurrent/conv states, allocated once and zeroed.
     const std::size_t state_total = gdn_state_bytes(model_);
@@ -91,10 +91,21 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         gdn_rec_[static_cast<std::size_t>(g)] = reinterpret_cast<float*>(state_base + off + conv_bytes);
     }
 
+    // Prefill arena sizing: chunks up to 2048 tokens keep a single weight-dequant per chunk.
+    // Measured arena peaks: 1024 tokens -> 394 MiB, 2048 tokens -> 593 MiB; the estimate keeps
+    // ~200 KB/token on top of a 224 MiB fixed part (activations, 96 MiB int32 staging, weight
+    // buffer up to 89 MiB).
+    const int desired_chunk =
+        std::clamp(profile_.prefill_chunk_tokens > 0 ? profile_.prefill_chunk_tokens : 2048, 32,
+                   2048);
+    auto arena_need = [](int chunk) -> std::size_t {
+        return (std::size_t{224} << 20) + static_cast<std::size_t>(chunk) * (std::size_t{205} << 10);
+    };
+
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     const int cap = profile_.ctx.tokens > 0 ? std::min(profile_.ctx.tokens, k_native_ctx) : k_native_ctx;
-    const std::size_t margin_bytes = std::size_t{64} << 20;
+    const std::size_t margin_bytes = (std::size_t{64} << 20) + arena_need(desired_chunk);
     const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv_fmt_, cap, model_);
     if (profile_.ctx.mode == gpu::CtxMode::fixed) {
         const int want = profile_.ctx.tokens;
@@ -128,6 +139,31 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     kv_bytes_total_ =
         static_cast<std::size_t>(full_visits) * (k_bytes + v_bytes + aux_bytes);
 
+    // Pick the largest chunk whose arena fits the remaining free VRAM after KV allocation.
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const std::size_t arena_reserve = std::size_t{64} << 20;
+    const std::size_t arena_budget =
+        free_bytes > arena_reserve ? free_bytes - arena_reserve : std::size_t{0};
+    int chosen_chunk = 256;
+    std::size_t arena_bytes = 0;
+    for (int c : {2048, 1536, 1024, 768, 512, 384, 256}) {
+        if (c > desired_chunk) continue;
+        if (arena_need(c) <= arena_budget) {
+            chosen_chunk = c;
+            arena_bytes = math::align_up(arena_need(c), std::size_t{16} << 20);
+            break;
+        }
+    }
+    if (arena_bytes == 0) {
+        // Tight VRAM: keep the minimum working set; the fit check above normally prevents this.
+        arena_bytes = std::max<std::size_t>(arena_budget, std::size_t{128} << 20);
+        chosen_chunk = 256;
+    }
+    prefill_chunk_ = std::clamp(chosen_chunk, 32, 2048);
+    prefill_arena_ = cuda::DeviceBuffer(arena_bytes);
+    log::info("qwen38: prefill chunk=" + std::to_string(prefill_chunk_) + " arena=" +
+              std::to_string(arena_bytes >> 20) + " MiB");
+
     const int vocab = model_.vocab_size;
     dev_tokens_ = cuda::DeviceBuffer(static_cast<std::size_t>(prefill_chunk_) * sizeof(int32_t));
     dev_logits_ = cuda::DeviceBuffer(static_cast<std::size_t>(vocab) * sizeof(float));
@@ -144,6 +180,74 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     models::bind_penalty_host(penalty_host_.data(), penalty_buf_);
 
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+
+    if (const char* mb = std::getenv("QWEN38_MBENCH"); mb != nullptr && mb[0] == '1') {
+        auto run_case = [&](const weights::Dense& w, const char* tag) {
+            const int M = 1024;
+            const int N = w.rows;
+            const int K = w.cols;
+            cuda::DeviceBuffer w_i8(static_cast<std::size_t>(N) * K);
+            cuda::DeviceBuffer w_sc(static_cast<std::size_t>(N) * sizeof(float));
+            cuda::DeviceBuffer x_bf(static_cast<std::size_t>(M) * K * sizeof(__nv_bfloat16));
+            cuda::DeviceBuffer x_i8(static_cast<std::size_t>(M) * K);
+            cuda::DeviceBuffer x_sc(static_cast<std::size_t>(M) * sizeof(float));
+            cuda::DeviceBuffer y_i32(static_cast<std::size_t>(M) * N * sizeof(int32_t));
+            cuda::DeviceBuffer y_bf(static_cast<std::size_t>(M) * N * sizeof(__nv_bfloat16));
+            cuda::DeviceBuffer ws(std::size_t{64} << 20);
+            CUDA_CHECK(cudaMemsetAsync(x_bf.data(), 0x3e, x_bf.bytes(), stream_.get()));
+            auto bench = [&](const std::string& name, auto&& fn) {
+                for (int i = 0; i < 80; ++i) fn();
+                CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+                cudaEvent_t a = nullptr;
+                cudaEvent_t b = nullptr;
+                CUDA_CHECK(cudaEventCreate(&a));
+                CUDA_CHECK(cudaEventCreate(&b));
+                const int reps = 20;
+                CUDA_CHECK(cudaEventRecord(a, stream_.get()));
+                for (int i = 0; i < reps; ++i) fn();
+                CUDA_CHECK(cudaEventRecord(b, stream_.get()));
+                CUDA_CHECK(cudaEventSynchronize(b));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "mbench %s %s: %.3f ms (M=%d N=%d K=%d)", tag,
+                              name.c_str(), ms / reps, M, N, K);
+                log::info(buf);
+                CUDA_CHECK(cudaEventDestroy(a));
+                CUDA_CHECK(cudaEventDestroy(b));
+            };
+            bench("dequant_int8", [&] {
+                kernels::dense::detail::s8tc_dequant_int8_rows(
+                    w, static_cast<int8_t*>(w_i8.data()), static_cast<float*>(w_sc.data()),
+                    stream_.get());
+            });
+            bench("quant_act", [&] {
+                kernels::dense::quantize_act_int8(x_bf.data(), 1, M, M, K,
+                                                  static_cast<int8_t*>(x_i8.data()),
+                                                  static_cast<float*>(x_sc.data()), stream_.get());
+            });
+            bool ok = true;
+            bench("int8_gemm", [&] {
+                ok = kernels::blas::int8_gemm(x_i8.data(), K, w_i8.data(), K,
+                                              static_cast<int32_t*>(y_i32.data()), N, M, N, K,
+                                              ws.data(), ws.bytes(), stream_.get(),
+                                              paths_.prefill_gemm, facts_.sms);
+            });
+            bench("scale_out", [&] {
+                kernels::dense::scale_i32_to_bf16(
+                    static_cast<const int32_t*>(y_i32.data()), N, y_bf.data(), N,
+                    static_cast<const float*>(x_sc.data()),
+                    static_cast<const float*>(w_sc.data()), M, N, stream_.get());
+            });
+            log::info(std::string("mbench ") + tag + " int8_gemm ok=" + (ok ? "1" : "0"));
+        };
+        run_case(weights_->layers[0].mlp.gate, "gate_warm");
+        run_case(weights_->layers[0].mlp.gate, "mlp_gate");
+        run_case(weights_->layers[0].mlp.down, "mlp_down");
+        run_case(weights_->layers[0].gdn.qkv, "gdn_qkv");
+        CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+    }
+
     ready_s_ = seconds_since(t_start);
     log::info("qwen38: ready (" + std::string(facts_.name.data()) + ", " +
               std::to_string(max_ctx_) + " ctx, kv=" + std::string(kv::name_of(kv_fmt_)) + ")");
