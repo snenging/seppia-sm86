@@ -65,8 +65,10 @@ Notes:
   long-prompt checks (3372 tokens) stay within ~1% for IQ4_XS and Orca.
 - The earlier Q4_K_M baseline model remains supported by the k-quant kernels, but the
   primary optimized targets are IQ4_XS / IQ3_S (Orca GSQ-RCO) / Q2_0 (Ternary).
-- DFlash2/MTP performance still needs a final greedy output-vs-plain-decode token-by-token
-  acceptance check before treating speculative output as production-verified.
+- Greedy token-alignment acceptance: strict token-for-token equality with plain decode
+  currently **fails** for DFlash2/MTP (first divergence 16–105 tokens even with bf16;
+  batched verify kernels are not bit-identical to m=1 decode). The speculative
+  `max_tokens` off-by-one count was fixed; see `docs/SPEC_ALIGNMENT.md`.
 
 ## CHUNK scaling and prefill arena
 

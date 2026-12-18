@@ -66,7 +66,7 @@ cmd /c '"D:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\Tool
 
 - Orca + 外部 DFlash2：**~131 tok/s**（96 gen，13 轮，接受 81；无投机约 54）。
 - Ternary + 原生 MTP：**79.4 tok/s**（96 gen，14 轮，接受 80；无投机约 67）。
-- 仍需补一轮 greedy 投机输出与普通解码逐 token 对齐的最终验收。
+- 逐 token 对齐验收：**严格逐 token 未通过**（DFlash2/MTP/bf16 均在前 16–105 token 分叉），详见 `docs/SPEC_ALIGNMENT.md`；另修复了投机路径 `max_tokens` 少输出 1 token 的计数 bug。
 
 Prefill chunk 对比（IQ4_XS，6695-token 提示）：
 

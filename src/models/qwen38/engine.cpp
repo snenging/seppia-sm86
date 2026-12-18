@@ -1187,7 +1187,7 @@ GenerateStats Qwen38Engine::generate(
                    static_cast<const float*>(dev_logits_.data()), 1);
         int32_t anchor = argmax_host[0];
         int pos = prompt_tokens;
-        int generated = 1;
+        int generated = 0;
         int rounds = 0;
         int accepted_total = 0;
         FinishReason finish = FinishReason::length;
