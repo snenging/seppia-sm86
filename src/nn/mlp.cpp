@@ -2,7 +2,6 @@
 
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
-#include "models/qwen38/prof.h"
 #include "nn/nn_internal.h"
 
 #include <algorithm>
@@ -64,20 +63,16 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
                     x.data, rows, in_cols, kernels::dense::q8_1_needs_sum(mlp.fc1.w.format),
                     c.stream, slot);
             }
-            models::qwen38::prof_begin(c.stream);
             (void)kernels::dense::gemv_swiglu_bf16_prepared(
                 x.data, rows, in_cols, mlp.fc1.w, mlp.up.w, act_buf.data,
                 detail::resolve_facts(mlp.fc1.facts), detail::resolve_paths(mlp.fc1.paths), c.stream,
                 slot, -1);
-            models::qwen38::prof_end(models::qwen38::kProfMlpGateUp, c.stream);
         }
-        models::qwen38::prof_begin(c.stream);
         if (out_kind == detail::OutKind::write_y) {
             mlp.fc2.forward(c, act_buf, dst_buf);
         } else {
             mlp.fc2.add_to(c, act_buf, dst_buf);
         }
-        models::qwen38::prof_end(models::qwen38::kProfMlpDown, c.stream);
         return;
     }
 
