@@ -14,10 +14,12 @@
 #include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
 #include "models/common/weight_helpers.h"
+#include "models/common/sm86_flags.h"
 #include "nn/moe.h"
 #include "kernels/rope/rope.h"
 #include "models/common/suffix.h"
 #include "models/qwen4/kernels.h"
+#include "models/qwen4/ple_hash.h"
 
 #include <cuda_runtime.h>
 
@@ -554,6 +556,53 @@ void Qwen4Runtime::stage_ple_sync_slot(int slot, std::span<const int32_t> tokens
     }
     const std::size_t copy_bytes = n_rows * state_->ple_row_bytes;
     state_->ple_dev_raw[idx].copy_from_host_async(host_dst, copy_bytes,
+                                                  state_->ple_copy_stream.get());
+    state_->ple_ready_event[idx].record(state_->ple_copy_stream.get());
+    state_->ple_host_done[idx].record(state_->ple_copy_stream.get());
+    state_->ple_host_in_flight[idx] = true;
+    state_->ple_active_slot = slot;
+}
+
+void Qwen4Runtime::stage_ple_tree_sync_slot(int slot, const kernels::TreeSpec& tree) {
+    if (!state_->has_ple) return;
+    SEPPIA_CHECK(slot == 0 || slot == 1, "qwen4: invalid PLE tree staging slot");
+    state_->ple_prefetch.wait_slot(slot);
+    const PleParams& pp = weights_->ple_table.params();
+    constexpr int n_tokens = k_max_decode_m;
+    static_assert(n_tokens == kernels::k_max_tree_nodes);
+    SEPPIA_CHECK(n_tokens <= state_->ple_max_stage_tokens,
+                 "qwen4: PLE tree tokens exceed staging capacity");
+    const std::size_t n_rows = static_cast<std::size_t>(n_tokens) * pp.n_heads;
+    const auto idx = static_cast<std::size_t>(slot);
+    std::array<int32_t, n_tokens> tokens{};
+    std::array<int8_t, n_tokens> parent{};
+    const int active = std::clamp(tree.num_nodes, 1, n_tokens);
+    for (int i = 0; i < n_tokens; ++i) {
+        if (i < active) {
+            tokens[static_cast<std::size_t>(i)] = tree.tokens[i];
+            parent[static_cast<std::size_t>(i)] =
+                i == 0 ? static_cast<int8_t>(-1) : tree.parent[i];
+        } else {
+            tokens[static_cast<std::size_t>(i)] = tree.tokens[0];
+            parent[static_cast<std::size_t>(i)] = static_cast<int8_t>(-1);
+        }
+    }
+    std::array<int32_t, k_max_decode_m * k_max_ple_heads> row_ids{};
+    hash_tokens_tree(pp, tokens.data(), n_tokens, parent.data(),
+                     ple_history_prev(state_->token_history, pp.ngram_size),
+                     std::span<int32_t>(row_ids.data(), n_rows));
+    if (state_->ple_host_in_flight[idx]) {
+        cuda::sync_stage(state_->ple_host_done[idx]);
+        state_->ple_host_in_flight[idx] = false;
+    }
+    weights_->ple_table.gather_rows_raw(std::span<const int32_t>(row_ids.data(), n_rows),
+                                        state_->ple_host_ring[idx].data());
+    if (state_->ple_dev_in_use[idx]) {
+        state_->ple_consumed_event[idx].wait(state_->ple_copy_stream.get());
+        state_->ple_dev_in_use[idx] = false;
+    }
+    const std::size_t copy_bytes = n_rows * state_->ple_row_bytes;
+    state_->ple_dev_raw[idx].copy_from_host_async(state_->ple_host_ring[idx].data(), copy_bytes,
                                                   state_->ple_copy_stream.get());
     state_->ple_ready_event[idx].record(state_->ple_copy_stream.get());
     state_->ple_host_done[idx].record(state_->ple_copy_stream.get());
@@ -1491,9 +1540,15 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             }
         }
         if (!c.is_measuring()) {
+            const bool cache_ok =
+                deferred == nullptr && pos_dev == nullptr &&
+                kv::is_sealed(state_->kv_fmt) && state_->prefill_unpack_tokens > 0 &&
+                state_->prefill_unpack_tokens >= pos0 + tokens &&
+                state_->prefill_unpack_cache.data() != nullptr && state_->num_full > 0 &&
+                full_idx >= 0 && full_idx < state_->num_full;
             const bool direct_bf16 =
-                (deferred == nullptr && pos_dev == nullptr && pos0 == 0 &&
-                 kv::is_sealed(state_->kv_fmt));
+                !cache_ok && deferred == nullptr && pos_dev == nullptr && pos0 == 0 &&
+                kv::is_sealed(state_->kv_fmt);
             kernels::attn::GqaPrefill pre{};
             pre.q = q.data;
             pre.gate = gate_ptr;
@@ -1515,6 +1570,19 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             pre.top_blocks = use_sparse ? top_blocks : 0;
             pre.compress_ratio = idx_ratio;
             pre.budget_tokens = idx_budget;
+            if (cache_ok) {
+                const std::size_t kv_elems =
+                    static_cast<std::size_t>(state_->prefill_unpack_tokens) *
+                    static_cast<std::size_t>(model_.kv_heads) *
+                    static_cast<std::size_t>(model_.head_dim);
+                auto* const base =
+                    static_cast<uint16_t*>(state_->prefill_unpack_cache.data());
+                auto* const layer =
+                    base + static_cast<std::size_t>(full_idx) * 2 * kv_elems;
+                pre.unpack_k_bf16 = layer;
+                pre.unpack_v_bf16 = layer + kv_elems;
+                pre.unpack_cap_tokens = state_->prefill_unpack_tokens;
+            }
             pre.out = attn_out.data;
             pre.shape = shape;
             kernels::attn::gqa_prefill(pre, c.stream);
@@ -1898,6 +1966,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
     const int req_top_k =
         head_mode == HeadMode::pruned_argmax ? 1
         : (head_mode == HeadMode::pruned_topk ? pruned_top_k : 0);
+    const int head_s8tc = models::sm86_head_s8tc_mode();
     const models::HeadPath head_path = models::select_head_path({
         .m = m,
         .top_k = req_top_k,
@@ -1906,6 +1975,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
         .has_pruned = state_->pruned_unembed.ready,
         .has_s8tc_q6k = req_top_k > 0 &&
                         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, req_top_k),
+        .prefer_s8tc_q6k_argmax = (head_s8tc >= 2) || (head_s8tc == 1 && m > 1),
     });
     if (head_path == models::HeadPath::pruned_argmax) {
         if (!c.is_measuring()) {
@@ -1963,6 +2033,21 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
         }
     } else if (ple_uva) {
         upload_ple_prev_from_history();
+    } else if (state_->has_ple) {
+        SEPPIA_CHECK(state_->ple_tree_host.is_pinned() &&
+                         state_->ple_tree_host.bytes() >= sizeof(kernels::TreeSpec) &&
+                         static_cast<bool>(state_->ple_tree_done),
+                     "qwen4: direct PLE tree staging is not allocated");
+        CUDA_CHECK(cudaMemcpyAsync(state_->ple_tree_host.data(), tree_spec_dev,
+                                   sizeof(kernels::TreeSpec), cudaMemcpyDeviceToHost,
+                                   stream_.get()));
+        state_->ple_tree_done.record(stream_.get());
+        cuda::sync_stage(state_->ple_tree_done);
+        const auto* tree = static_cast<const kernels::TreeSpec*>(
+            static_cast<const void*>(state_->ple_tree_host.data()));
+        SEPPIA_CHECK(valid_ple_tree(*tree, model_.vocab_size), "qwen4: invalid PLE tree spec");
+        stage_ple_tree_sync_slot(0, *tree);
+        state_->ple_ready_event[0].wait(stream_.get());
     }
 
     const bool use_graph = allow_graph && graphs_enabled_;
@@ -2003,7 +2088,7 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                          tree_spec_dev);
     }
 
-    if (state_->has_ple && !ple_uva && !is_tree) {
+    if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
         state_->ple_dev_in_use[0] = true;
     }
@@ -2567,7 +2652,73 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     int prefetched_slot = -1;
     int prefetched_done = -1;
 
+    const bool balanced_chunks = sm86_balanced_prefill_chunks_enabled();
+    const int num_chunks = std::max(1, (total + chunk_cap - 1) / chunk_cap);
+    const int base_chunk = total / num_chunks;
+    const int extra_chunk = total % num_chunks;
+    const int tail_chunk = total - chunk_cap * (num_chunks - 1);
+    auto chunk_len = [&](int idx) noexcept {
+        if (idx >= num_chunks) return 0;
+        if (!balanced_chunks) {
+            return idx + 1 < num_chunks ? chunk_cap : tail_chunk;
+        }
+        return base_chunk + (idx < extra_chunk ? 1 : 0);
+    };
+
+    struct PrefillUnpackGuard {
+        State* st = nullptr;
+        Stream stream{};
+        ~PrefillUnpackGuard() noexcept {
+            if (st != nullptr && st->prefill_unpack_tokens > 0) {
+                if (stream) (void)cudaStreamSynchronize(stream);
+                st->prefill_unpack_cache.reset();
+                st->prefill_unpack_tokens = 0;
+            }
+        }
+    } unpack_guard{state_.get(), stream_.get()};
+
+    if (sm86_prefill_unpack_cache_enabled() && kv::is_sealed(state_->kv_fmt) &&
+        req.start_pos == 0 && !has_images && total > chunk_cap && total > 0 &&
+        total <= kernels::attn::k_gqa_prefill_unpack_max_kv && state_->num_full > 0 &&
+        model_.kv_heads > 0 && model_.head_dim > 0) {
+        const std::size_t elems =
+            static_cast<std::size_t>(state_->num_full) * static_cast<std::size_t>(total) *
+            static_cast<std::size_t>(model_.kv_heads) *
+            static_cast<std::size_t>(model_.head_dim);
+        const std::size_t cache_bytes = elems * 2 * sizeof(uint16_t);
+        std::size_t free_b = 0;
+        std::size_t total_b = 0;
+        const std::size_t headroom =
+            static_cast<std::size_t>(sm86_prefill_unpack_headroom_mb()) << 20;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+            free_b > cache_bytes + headroom) {
+            try {
+                state_->prefill_unpack_cache = cuda::DeviceBuffer(cache_bytes);
+                state_->prefill_unpack_tokens = total;
+                log::info("qwen4: seal prefill unpack cache=" +
+                          std::to_string(cache_bytes >> 20) + " MiB tokens=" +
+                          std::to_string(total) + " free=" +
+                          std::to_string((free_b - cache_bytes) >> 20) + " MiB");
+            } catch (const std::exception& e) {
+                (void)cudaGetLastError();
+                log::info(std::string("qwen4: seal prefill unpack cache allocation failed: ") +
+                          e.what());
+                perf::state().note("qwen4_unpack_cache",
+                                   "qwen4: prefill unpack cache allocation failed; fallback");
+            }
+        } else {
+            const std::size_t free_mb = free_b >> 20;
+            log::info("qwen4: seal prefill unpack cache skipped (need=" +
+                      std::to_string(cache_bytes >> 20) + " MiB headroom=" +
+                      std::to_string(headroom >> 20) + " free=" + std::to_string(free_mb) +
+                      " MiB)");
+            perf::state().note("qwen4_unpack_cache",
+                               "qwen4: VRAM headroom too low; prefill uses transient scratch");
+        }
+    }
+
     int done = 0;
+    int chunk_idx = 0;
     log::progress("prefill", "done=0 total=" + std::to_string(total));
     while (done < total) {
         if (req.cancel.is_requested()) {
@@ -2577,7 +2728,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             }
             return PrefillResult{nullptr, done, true};
         }
-        const int n = std::min(chunk_cap, total - done);
+        const int n = std::min(chunk_len(chunk_idx), total - done);
         const int pos0 = req.start_pos + done;
         ensure_kv_capacity(pos0 + n);
         const std::span<const int32_t> chunk_toks =
@@ -2700,7 +2851,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 state_->ple_dev_in_use[slot_idx] = true;
                 if (done + n < total) {
                     const int next_done = done + n;
-                    const int next_n = std::min(chunk_cap, total - next_done);
+                    const int next_n = chunk_len(chunk_idx + 1);
                     if (wants_ple_async(next_n)) {
                         const int next_slot = state_->ple_ring_slot;
                         state_->ple_ring_slot ^= 1;
@@ -2766,6 +2917,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         state_->token_history.insert(state_->token_history.end(), chunk_toks.begin(),
                                      chunk_toks.end());
         done += n;
+        ++chunk_idx;
         state_->cur_pos = pos0 + n;
         log::progress("prefill",
                       "done=" + std::to_string(done) + " total=" + std::to_string(total));

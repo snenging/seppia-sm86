@@ -2,7 +2,9 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/log.h"
 #include "core/perf.h"
+#include "models/common/sm86_flags.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/kernels.h"
 #include "models/common/logprob_capture.h"
@@ -497,12 +499,29 @@ SpecStats Qwen4Runtime::run_spec_decode(
         !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
         sampler.params.top_k <= kernels::head::pruned::k_max_top_k;
 
+    const bool direct_ple_tree_ok = [&]() noexcept {
+        if (!state_->has_ple) return true;
+        if (weights_->ple_uva_dev_ptr != nullptr) return true;
+        const std::size_t rows =
+            static_cast<std::size_t>(k_max_decode_m) * weights_->ple_table.params().n_heads;
+        const std::size_t stage_bytes = rows * state_->ple_row_bytes;
+        return state_->ple_row_bytes > 0 && state_->ple_max_stage_tokens >= k_max_decode_m &&
+               state_->ple_tree_host.is_pinned() &&
+               state_->ple_tree_host.bytes() >= sizeof(kernels::TreeSpec) &&
+               static_cast<bool>(state_->ple_tree_done) &&
+               state_->ple_host_ring[0].bytes() >= stage_bytes &&
+               state_->ple_dev_raw[0].bytes() >= stage_bytes;
+    }();
     const bool supports_tree_verify =
-        drafter.supports_tree_mode() && !weights_->embed_on_host &&
-        (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
+        sm86_direct_ple_tree_enabled() && drafter.supports_tree_mode() &&
+        !weights_->embed_on_host && direct_ple_tree_ok &&
         (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16 ||
          kv::is_sealed(state_->kv_fmt)) &&
         !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
+    if (sm86_direct_ple_tree_enabled() && drafter.supports_tree_mode()) {
+        log::info(std::string("qwen4: spec tree verify=") +
+                  (supports_tree_verify ? "ON (direct-PLE staging)" : "OFF"));
+    }
     const float tree_temp = (sampler.params.temperature <= 0.0f) ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};
     bool tree_mode_enabled = false;

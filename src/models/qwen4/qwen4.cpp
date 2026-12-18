@@ -9,7 +9,9 @@
 #include "core/math.h"
 #include "models/common/weight_helpers.h"
 #include "core/perf.h"
+#include "kernels/dense/dense.h"
 #include "models/common/registry.h"
+#include "models/common/sm86_flags.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
 
@@ -833,6 +835,15 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->ple_ring_slot = 0;
         state_->ple_active_slot = 0;
         state_->ple_row_bytes = weights_->ple_table.row_bytes();
+        if (sm86_direct_ple_tree_enabled()) {
+            if (auto tree_host = cuda::try_pin(sizeof(kernels::TreeSpec))) {
+                state_->ple_tree_host = std::move(*tree_host);
+                state_->ple_tree_done = cuda::Event::create();
+            } else {
+                perf::state().note("unpinned_host",
+                                   "qwen4: PLE tree staging fell back to pageable");
+            }
+        }
         const int n_heads = weights_->ple_table.params().n_heads;
         const int chunk_cap = std::max(k_max_decode_m, cfg_.profile.prefill_chunk_tokens);
         const std::size_t per_tok_bytes = static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
@@ -1153,8 +1164,12 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
 }
 
 bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
-    return cfg_.use_pruned_unembed && weights_ != nullptr &&
-           model::PrunedHead::supports(weights_->lm_head);
+    if (!cfg_.use_pruned_unembed || weights_ == nullptr) return false;
+    if (sm86_head_s8tc_mode() >= 2 &&
+        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1)) {
+        return false;
+    }
+    return model::PrunedHead::supports(weights_->lm_head);
 }
 
 std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {

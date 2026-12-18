@@ -1,5 +1,6 @@
 #include "core/os.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/ple_hash.h"
 
 #include "core/check.h"
 #include "core/gguf.h"
@@ -305,52 +306,12 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
 void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
                  std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows) noexcept {
     const int n_tokens = static_cast<int>(tokens.size());
-    const int n_gram = params.ngram_size;
     const int n_heads = params.n_heads;
-    const int per_gram = params.heads_per_ngram;
-    const int32_t eos = params.eos_token_id;
-    const int32_t fallback_tok = params.image_token_id != 0 ? params.image_token_id : eos;
     const int n_prev = static_cast<int>(prev_tokens.size());
-
+    const int32_t* const prev = n_prev > 0 ? prev_tokens.data() : nullptr;
     for (int i = 0; i < n_tokens; ++i) {
-        std::array<int64_t, k_max_ple_ngram> ctx{};
-        const int32_t cur = tokens[static_cast<std::size_t>(i)];
-        ctx[0] = cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(fallback_tok);
-
-        bool cut = false;
-        for (int s = 1; s < n_gram; ++s) {
-            int32_t t = -1;
-            if (!cut) {
-                if (i >= s) {
-                    t = tokens[static_cast<std::size_t>(i - s)];
-                } else {
-                    const int prev_idx = n_prev - (s - i);
-                    if (prev_idx >= 0 && prev_idx < n_prev) {
-                        t = prev_tokens[static_cast<std::size_t>(prev_idx)];
-                    }
-                }
-            }
-            if (cut || t < 0 || t == eos) {
-                cut = true;
-                ctx[static_cast<std::size_t>(s)] = eos;
-            } else {
-                ctx[static_cast<std::size_t>(s)] = t;
-            }
-        }
-
-        uint64_t mixed = static_cast<uint64_t>(ctx[0]) * params.multipliers[0];
-        for (int n = 2; n <= n_gram; ++n) {
-            mixed ^= static_cast<uint64_t>(ctx[static_cast<std::size_t>(n - 1)]) *
-                     params.multipliers[static_cast<std::size_t>(n - 1)];
-            const int base = (n - 2) * per_gram;
-            for (int g = 0; g < per_gram; ++g) {
-                const int h = base + g;
-                const uint64_t row =
-                    (mixed % params.head_vocab_sizes[static_cast<std::size_t>(h)]) +
-                    params.head_offsets[static_cast<std::size_t>(h)];
-                out_rows[static_cast<std::size_t>(i * n_heads + h)] = static_cast<int32_t>(row);
-            }
-        }
+        hash_node_rows(params, tokens.data(), i, nullptr, prev, n_prev,
+                       out_rows.data() + static_cast<std::size_t>(i) * n_heads);
     }
 }
 

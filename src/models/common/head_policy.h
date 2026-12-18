@@ -18,6 +18,7 @@ struct HeadQuery {
     int pruned_max_k = 64;
     bool has_pruned = false;
     bool has_s8tc_q6k = false;
+    bool prefer_s8tc_q6k_argmax = false;
 };
 
 constexpr HeadPath select_head_path(const HeadQuery& q) noexcept {
@@ -25,6 +26,7 @@ constexpr HeadPath select_head_path(const HeadQuery& q) noexcept {
     const bool pruned_ok =
         q.has_pruned && q.m <= q.pruned_max_m && q.top_k <= q.pruned_max_k;
     if (q.top_k == 1) {
+        if (q.prefer_s8tc_q6k_argmax && q.has_s8tc_q6k) return HeadPath::s8tc_q6k_topk;
         if (pruned_ok) return HeadPath::pruned_argmax;
         if (q.has_s8tc_q6k) return HeadPath::s8tc_q6k_topk;
         return HeadPath::dense_logits;

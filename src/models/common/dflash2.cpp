@@ -912,7 +912,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override {
-        tree_wide_win_ = 8;
+        if (!models::sm86_dflash2_wide_keep_enabled() || enabled != tree_mode_enabled_) {
+            tree_wide_win_ = 8;
+        }
         SuffixHybridMixin::set_tree_mode(enabled, tree_temp, depth_decay, max_width);
     }
 
@@ -1017,7 +1019,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                         static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
                     stream);
             }
-            tree_wide_win_ = 8;
+            tree_wide_win_ = models::sm86_dflash2_wide_keep_enabled()
+                                 ? std::max(8, tree_wide_win_ / 2)
+                                 : 8;
             if (m.count > 0 && m.match_len >= 6) {
                 inner_.set_suffix_hint(
                     m.match_len,
@@ -1066,7 +1070,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                         static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
                     stream);
             }
-            tree_wide_win_ = 8;
+            tree_wide_win_ = models::sm86_dflash2_wide_keep_enabled()
+                                 ? std::max(8, tree_wide_win_ / 2)
+                                 : 8;
             if (m.count > 0 && m.match_len >= 6) {
                 inner_.set_suffix_hint(
                     m.match_len,

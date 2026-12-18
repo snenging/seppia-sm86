@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "kernels/head/head.h"
 #include "models/common/model.h"
+#include "models/common/sm86_flags.h"
 #include "models/common/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
@@ -522,8 +523,10 @@ class SuffixHybridMixin : public Base {
         : inner_(std::forward<Args>(inner_args)...),
           suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap), placeholder_id),
           placeholder_id_(placeholder_id),
-          wide_max_tokens_(draft::wide_max_tokens(settings.max_tokens_explicit,
-                                                  settings.max_tokens)) {
+          wide_max_tokens_(draft::wide_max_tokens(
+              settings.max_tokens_explicit &&
+                  (!sm86_dflash2_wide_keep_enabled() || settings.max_tokens >= 15),
+              settings.max_tokens)) {
         if (settings.suffix_corpus_path.has_value()) {
             suffix_.load_corpus(*settings.suffix_corpus_path);
         }

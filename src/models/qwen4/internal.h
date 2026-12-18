@@ -358,6 +358,8 @@ struct State {
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
     int prefill_chunk_cap = 0;
+    int prefill_unpack_tokens = 0;
+    cuda::DeviceBuffer prefill_unpack_cache;
 
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;
@@ -379,6 +381,8 @@ struct State {
     int ple_max_stage_tokens = 0;
     std::size_t ple_row_bytes = 0;
     PlePrefetchWorker ple_prefetch;
+    cuda::PinnedHost ple_tree_host;
+    cuda::Event ple_tree_done;
 
     cuda::PinnedHost io_pinned;
     int32_t* host_tokens_pinned = nullptr;
@@ -540,6 +544,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void stage_ple_sync_slot(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
     void stage_ple_from_history(int slot, std::span<const int32_t> tokens);
+    void stage_ple_tree_sync_slot(int slot, const kernels::TreeSpec& tree);
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
     void upload_ple_prev_from_history();
