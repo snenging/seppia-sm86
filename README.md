@@ -16,6 +16,10 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini —
 
 ---
 
+> [!NOTE]
+> **Community hardware-focused fork branch: `sm86-rtx3080-20g`.**
+> Based on Seppia v0.7.0 (`b6953c6`) plus Qwen3.8-27B dense support, targeting RTX 3080 20GB (`sm_86`) optimization. Original v0.7.0 model paths (Qwen4-35B-A3B, Inkling-2-Mini) remain available; see [docs/BRANCH_RTX3080_20G.md](docs/BRANCH_RTX3080_20G.md) for scope, gating rules, and compatibility checks.
+
 > [!WARNING]
 > **Super early beta.** `seppia` is under active development. Expect rough edges and breaking CLI changes.
 
