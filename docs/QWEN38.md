@@ -1,230 +1,179 @@
-# Qwen3.8-27B dense support (on Seppia v0.7.0)
+# Qwen3.8-27B dense support (Seppia v0.7.0 fork)
 
-This fork adds a **text-only, all-weights-in-VRAM** engine path for Qwen3.8-27B (HF
-`Qwen3_5ForCausalLM`, GGUF architecture `qwen35`) on top of **Seppia v0.7.0**
-(upstream `b6953c6`, imported as commit `3e4ed5d`).
+Last updated: 2026-12-18
+
+This fork adds a **text-only, all-weights-in-VRAM** engine path for Qwen3.8-27B
+(GGUF architecture `qwen35`) on top of **Seppia v0.7.0** (upstream `b6953c6`, imported as
+commit `3e4ed5d`).
 
 ## What works
 
-- GGUF loading (single-file or split GGUF) for Qwen3.8-27B:
-  - 64 layers: 48 Gated DeltaNet layers + 16 gated full-attention layers (interval 4)
-  - hidden 5120, FFN 17408 (dense SwiGLU), vocab 248320
-  - GDN 16 QK heads / 48 V heads / head_dim 128 / conv_k 4
-  - full attention 24 Q / 4 KV / head_dim 256, Q+gate interleaved, per-head QK RMSNorm,
-    partial RoPE (rotary_dim 64, theta 1e7)
-  - MTP layer (`nextn_predict_layers=1`, block 64) is skipped
-- Dense weights stay resident in VRAM; KV cache uses the generic GQA kernels in
-  `fp8` (default) or `bf16` mode. GDN recurrent/conv state (~150 MiB) is fixed-size.
-- Seppia HTTP server (`seppia serve`), OpenAI-compatible chat completions, greedy and
-  temperature sampling, repetition/presence/frequency penalties and logit bias via the
-  shared `LogitModifier`; stop ids, callbacks and cancellation are supported.
-- The Qwen3.8 engine is hooked into `seppia::open_engine()` by checking
-  `models::detect_model()`; other families continue to use the upstream `LiveEngine`.
+- **Model architecture**: 64 layers — 48 Gated DeltaNet layers + 16 gated full-attention
+  layers (interval 4); hidden 5120, FFN 17408 (dense SwiGLU), vocab 248320; GDN
+  16 QK heads / 48 V heads / head_dim 128 / conv_k 4; full attention 24 Q / 4 KV /
+  head_dim 256, interleaved Q+gate, per-head QK RMSNorm, partial RoPE (rotary_dim 64,
+  theta 1e7).
+- **GGUF weight loading**:
+  - `bf16` / `f16` / `f32` tensors, plus quantized dense tensors:
+    `q4_k`, `q5_k`, `q6_k`, `iq4_xs`, `iq3_s`, `iq2_xxs`, `iq2_xs`, `iq2_s`,
+    and `q2_0` (GGUF type 42, used by the Ternary-Bonsai model).
+  - **Prism Hadamard metadata** (`prism.hadamard.version` 1/2, block size 1024,
+    normalized Sylvester–Walsh transform, sign widths/values and optional
+    `gdn_v_grouped` / inverse-weight names) is detected and applied for Ternary Q2_0.
+  - Default dense weight layout is **raw row-major** (`QWEN38_S8TC=1` opts back into
+    `s8tc_16x32` repack; on IQ4_XS/IQ3_S that adds roughly 4 GiB and may leave no room
+    for KV/drafter).
+  - Raw `q8_0` tensors are still rejected; HF safetensors / EXL3 are not supported for
+    this family.
+- **KV cache (all-VRAM)**:
+  - `bf16`, `fp8`, `seal4`, `seal42`, `seal3`, `seal2`.
+  - Compatibility mapping: `int8` / `k8v4` → `fp8`; `int4` / `fp4` / `tq4` → `seal4`;
+    `tq3` → `seal3`.
+  - SealKV prefill uses a persistent unpack cache for multi-chunk prompts
+    (`QWEN38_NO_UNPACK_CACHE=1` disables it).
+- **Speculative decoding** (greedy only: `temperature <= 0`, no forced tokens,
+  constraints or logit modifiers; `QWEN38_NO_SPEC=1` disables):
+  - External **DFlash2** drafter: auto-discovered or supplied via `--drafter-path`
+    (int4 weights, block size 8, tap layers `[5, 19, 33, 47, 61]`, ~1.1 GiB VRAM reserve).
+  - Embedded **native MTP** block (`blk.64`, `nextn_predict_layers=1`) when no external
+    DFlash2 drafter is used; default `max_tokens = 7` (range 1–7 via drafter options /
+    `SEPPIA_DRAFT_TOKENS`).
+- **Runtime features**: `seppia serve` HTTP server, OpenAI-compatible chat completions,
+  greedy/temperature sampling, shared repetition/presence/frequency penalties and logit
+  bias, stop ids, callbacks and cancellation; sequential requests reset GDN/MTP state.
+- **Prefill**: manual `--prefill-chunk` / `SEPPIA_PREFILL_CHUNK`, default **2048**,
+  clamped to `[32, 8192]`; no auto-probing or silent step-down. Arena + tap buffers are
+  budgeted from a measured peak (`measure_prefill_arena_bytes`), and startup fails with
+  a clear message if the chosen chunk does not fit. Multi-chunk prompts are split into
+  balanced chunks.
 
-## Verified locally (v0.7.0 baseline)
+## Verified models and performance (RTX 3080 20 GB, sm_86)
 
-RTX 3080 20 GB, `Qwen3.8-27B-Ultimate-Heretic-...-MTP-Q4_K_M.gguf` (15.4 GiB weights,
-17,288 MiB after s8tc repack), `--ctx 4096 --quant kv=fp8`:
+All numbers below are steady-state after warm-up, greedy (`temperature=0`), RTX 3080
+20 GB. `free VRAM` is the engine-reported free memory after weight load and before KV /
+arena / drafter allocation. `no-spec decode` uses `QWEN38_NO_SPEC=1` and `--drafter none`.
 
-- Startup: ~10 s load + repack, ~20 s to ready banner on v0.7.0.
-- Correctness: `7*8 -> 56`, France capital -> `Paris`, clear-sky color -> `Blue`,
-  Chinese self-introduction coherent (reasoning content + final answer).
-- Decode: **34.0–34.2 tok/s** steady (greedy, CUDA Graph replay), matching the previous
-  v0.6.4-fork level (~34.8 tok/s) within measurement noise.
-- Prefill (steady clocks, request burst):
-  - 21–23-token prompt: ~70 ms TTFT (~300–328 tok/s, small-GEMM path)
-  - 916-token prompt: 0.461 s (~1,988 tok/s)
-  - 1,277-token prompt: 0.547–0.560 s (~2,280–2,340 tok/s)
-  - 2,419-token prompt (2 balanced chunks of ~1,210): 1.532 s (~1,579 tok/s)
-- Sequential requests on the same server work (GDN state is reset per request).
+| Model | Weight VRAM | Free VRAM after load | No-spec decode | Prefill | Speculative decode |
+|---|---:|---:|---:|---:|---:|
+| IQ4_XS (`Qwen3.8-27B-Uncensored-FIT-13.5G-IQ4_XS.gguf`) | 13,853 MiB | 4,899 MiB | **41.6 tok/s** bf16 / **41.2** seal4 | seal4: 2,290 tok/s @ chunk 2048; 2,575 @ 8192 | — |
+| Orca GSQ-RCO (`...IQ3_XXS-v2.1.gguf`) | 9,847 MiB | 8,767 MiB | **53.9 tok/s** bf16 / **53.3** seal4 (3372-token prompt) | seal4: ~1,855 tok/s @ chunk 8192 | DFlash2: **~131 tok/s** (96 gen, 81 accepted / 13 rounds) |
+| Ternary Q2_0 (`...Q2_0-mtp.gguf`) | 7,490 MiB | 11,275 MiB | **67.4 tok/s** bf16 / **67.0** seal4 | seal4: 1,724 tok/s @ chunk 8192; 1,481 @ 2048 (6695-token prompt) | native MTP: **79.4 tok/s** (96 gen, 80 accepted / 14 rounds) |
 
-Example:
+Notes:
 
-```powershell
-seppia.exe serve E:/LM_models/.../Qwen3.8-27B-...-Q4_K_M.gguf --ctx 4096 --no-vision --kv-grow off --quant kv=fp8
-```
+- Decode measurements use a 121-token prompt + 256 generated tokens unless noted;
+  long-prompt checks (3372 tokens) stay within ~1% for IQ4_XS and Orca.
+- The earlier Q4_K_M baseline model remains supported by the k-quant kernels, but the
+  primary optimized targets are IQ4_XS / IQ3_S (Orca GSQ-RCO) / Q2_0 (Ternary).
+- DFlash2/MTP performance still needs a final greedy output-vs-plain-decode token-by-token
+  acceptance check before treating speculative output as production-verified.
 
-## Migration from the v0.6.4 fork
+## CHUNK scaling and prefill arena
 
-Upstream v0.7.0 refactored dense kernels and the model layer heavily; this port keeps the
-Qwen3.8 model layer and re-applies only the minimal delta needed on the new base:
+IQ4_XS + seal4 prefill speed on a 6,695-token prompt (gen=1), and the measured arena
+sizes after the arena fix:
 
-- **Moved as-is**: `src/models/qwen38/` (arch/config probe, GGUF loader, forward, engine
-  with CUDA Graph decode + adaptive prefill chunk/arena, kernels, profiler) and
-  `src/kernels/gdn/norm_gated_silu.cu` (GDN output gate uses **SiLU**; upstream's
-  `rms_norm_gated_sigmoid*` stays untouched for other families). `gdn.h` declares
-  `rms_norm_gated_silu`.
-- **Registration**: `ArchFamily::qwen38` in `models/common/model.h`, family entry in
-  `models/common/registry.cpp`, `seppia::open_engine()` interception in
-  `src/engine/live.cpp`, and CMake targets `seppia_model_qwen38_host` /
-  `seppia_model_qwen38`. `seppia_model_qwen38_host` is linked by
-  `seppia_models_common_host` (private) and `seppia_engine_host`; `seppia_model_qwen38`
-  is linked by `seppia_engine_cuda`.
-- **Prefill without full-matrix dequant**:
-  - ≥128-row chunks use upstream v0.7.0 native `nn::Linear` W8A8 path:
-    `dequant_int8_rows` (s8tc → row-major int8 + per-row scale) → `quantize_act_int8`
-    → fused sm_86+ `w8a8_gemm` (`mma.m16n8k32.s8`, fused scale + bf16 epilogue). This
-    replaces the v0.6.4 fork's cuBLASLt-based W8A8 path.
-  - 9..127-row chunks are routed back to `small_gemm_bf16` (s8tc GEMV tiles) in
-    `nn/linear.cpp`; otherwise v0.7.0 falls back to full bf16 weight dequantization
-    (~4× slower short-prompt TTFT).
-- **Decode fast paths restored in `nn`**:
-  - `nn/linear.cpp`: when a GEMV writes the final output without bias, call
-    `gemv_bf16` directly (no float scratch + `f32_to_bf16` pass).
-  - `nn/mlp.cpp`: the fork preserves the fused gate+up+SwiGLU GEMV
-    (`prepare_q8_1` + `gemv_swiglu_bf16_prepared`, s8tc branch) for rows 1..8.
-- **Shape support**: `k_q8_max_blocks` 512 → 576 (`gemv_common.cuh`); native GEMV
-  accepts `cols == 5120` / `17408` (`gemv.cu` `supports_gemv` and `gemv_native.cu`
-  dispatch). These are required for hidden 5120 / FFN 17408.
-- **Engine API updates for v0.7.0**: `Engine::generate` callback `on_prefill` now takes
-  `(int reused_tokens, int cache_created_tokens)`; `LiveStats` fields stay compatible.
-- **Unchanged from the v0.6.4 fork**: adaptive prefill chunk (up to 2048) and arena
-  sizing (224 MiB + 205 KiB/token, chosen from free VRAM after KV allocation), GDN
-  state reset per request, balanced multi-chunk prompt split, CUDA Graph decode with
-  device position scalar.
+| CHUNK | IQ4_XS bf16 prefill | IQ4_XS seal4 prefill | Notes |
+|---:|---:|---:|---:|
+| 1024 | 2,238 tok/s | 2,101 tok/s | small chunks lose GEMM efficiency |
+| 2048 | 2,442 tok/s | 2,290 tok/s | default, safe baseline |
+| 4096 | 2,687 tok/s | 2,502 tok/s | best speed/VRAM trade-off |
+| 8192 | 2,756 tok/s | 2,575 tok/s | +3% over 4096 for much more arena |
+
+- Post-fix measured arena: IQ4_XS chunk 8192 = **1,360 MiB**; Orca chunk 8192 =
+  **1,456 MiB**; Ternary Q2_0 chunk 8192 = **2,336 MiB**, chunk 2048 = **768 MiB**.
+- Before the measured-arena fix, Ternary Q2_0 with chunk 4096/8192 failed with
+  `bump: overflow`. After the fix both chunks run, and the IQ4_XS regression output
+  hash is unchanged.
+
+## KV quantisation measurements and reliability
+
+Decode overhead from seal4 vs bf16 is about **1–1.5%**; prefill overhead is about
+**6–7%**. Examples:
+
+- IQ4_XS: decode 41.6 → 41.2 tok/s; prefill @ chunk 2048: 2,442 → 2,290 tok/s.
+- Orca GSQ-RCO: decode 53.9 → 53.3 tok/s (3372-token prompt).
+- Ternary Q2_0: decode 65.7 → 64.9 tok/s; short-prompt bf16 67.4 / seal4 67.0.
+
+Determinism (same short prompt, `temperature=0`, `ctx 4096`, `chunk 8192`,
+`QWEN38_NO_SPEC=1`, `--drafter none`):
+
+- `bf16` and `fp8`: repeatable across all runs (fp8 25/25 identical hash).
+- `seal4`: 5/5 short and 5/5 long consistent after the arena fix; before the fix,
+  repeated runs produced different hashes alongside the arena overflow.
+- `seal2`: 17 runs total, 16 consistent and 1 divergent (output length 929 vs 934).
+- `seal3` 5/5 and `seal42` 6/6 consistent, but sample size is small.
+
+The seal core kernels (`seal_codec.cuh`, `seal_pack.cu`, `gqa_pack.cu`, `gqa_decode*.cu`,
+`gqa_prefill.cu`, `kv.h`) are byte-identical to upstream Seppia v0.7.0; Qwen3.8 only adds
+format mapping and glue. The low-frequency `seal2` divergence therefore appears to be an
+upstream seal-path issue rather than a Qwen3.8 adaptation regression, but the exact
+kernel line has not been isolated yet. Prefer `bf16`/`fp8` when bit-exact repeatability
+is required.
 
 ## Debug switches
 
-- `QWEN38_NO_GRAPH=1`: disable CUDA Graph decode capture (eager forward; also disabled
-  when `QWEN38_PROFILE=1`).
-- `QWEN38_PROFILE=1`: per-stage timing (embed/norm/gdn/attn/mlp/head) per token, synced
-  at each stage boundary (adds runtime overhead; for breakdowns only).
+- `QWEN38_NO_GRAPH=1`: disable decode CUDA Graph capture.
+- `QWEN38_PROFILE=1`: per-stage timing (embed/norm/gdn/attn/mlp/head; disables graph).
 - `QWEN38_PEAK=1`: log prefill arena peak bytes per forward.
-- `QWEN38_STATS=1`: log engine-side per-request `prefill/decode` seconds and tok/s.
-- `QWEN38_GEMVBENCH=1`: startup microbenchmark of `gemv_bf16` / `gemv_f32` /
-  `gemv_bf16_prepared` on `mlp_gate` (17408×5120), `mlp_down` (5120×17408),
-  `gdn_qkv` (10240×5120), `gdn_z` (6144×5120).
-- `QWEN38_PBENCH=1`: startup prefill microbenchmark over the 10 projection shapes
-  (weighted by 48 GDN + 16 full-attention layers) at M=1024 and M=2048: logs
-  `dequant_int8_rows`, `quantize_act_int8`, `w8a8_gemm` and `w8a8_gemm_s8tc` (fused)
-  times plus weighted `old_total` vs `fused_total` (about 5 s of burn-in first to lift
-  GPU clocks).
-- `QWEN38_NO_W8A8_FUSED=1`: force the staged dequant + `w8a8_gemm` path.
-- `QWEN38_FUSED_PREFILL_MAX_M=<int>`: max prefill rows for using the fused s8tc kernel
-  (default 1280; longer chunks keep the amortised dequant path).
-- Graph capture status is logged: `qwen38: CUDA graph captured` or a warning with the
-  CUDA error string.
-
-## Prefill dequant/GEMM split (measured 2026-12-16, RTX 3080 20 GB)
-
-`QWEN38_PBENCH=1` measures the ten Qwen3.8 projection shapes weighted by their layer
-counts (48 GDN + 16 full-attention layers, 24.33B projection weights):
-
-| M | `dequant_int8_rows` | `quantize_act_int8` | `w8a8_gemm` | dequant+quant share |
-|---:|---:|---:|---:|---:|
-| 1024 | 124.2 ms | 17.5 ms | 256.1 ms | 35.6% (of 397.8 ms projections) |
-| 2048 | 124.7 ms | 33.9 ms | 520.4 ms | 23.4% (of 678.9 ms projections) |
-
-- Dequant cost is constant per chunk (weights don't depend on M). The original kernel read
-  every s8tc tile twice (row-amax pass + write pass) at ~330–460 GB/s effective. GEMM
-  achieves ~194 TOPS (≈82% of the 3080's 238 TOPS INT8 peak) at both sizes.
-- Real profiles (`QWEN38_PROFILE=1`, ~890-token prompt, steady burst): gdn+attn+mlp =
-  412 ms of which dequant+quant ≈ 141 ms (~34%); the remaining ~20 ms/layer across
-  stages is attention/GDN/conv/SwiGLU/residual kernels. At ~900–1024 tokens dequant
-  is ~30–33% of prefill wall; at a full 2048-token chunk it is ~21%.
-- Decision on MMQ-style in-GEMM k-quant decode (Basalt/llama.cpp style): **rejected**.
-  Ampere has no block-scaled MMA, so per-32-K-block scales force an fp32 epilogue per
-  mma (llama.cpp MMQ does the same); our earlier block-scaled W8A8 experiment
-  measured ~2× tensor time, which eats the dequant saving.
-
-### Dequant kernel optimization (implemented)
-
-- `weights::Dense::int8_row_scales` (mirrored in `nn::CodedTensor`, so `nn` views keep
-  it) is filled once at load by `kernels::dense::s8tc_precompute_int8_row_scales`
-  (`s8tc_int8_row_scales_kernel`: one amax pass over each 16-row tile, scale =
-  amax/127). Qwen3.8's projections need ~3.9M rows = ~15.6 MB VRAM; other s8tc users
-  (qwen4) leave it null and keep the old path. `dequant_int8_rows` dispatches to a
-  single-pass cached kernel when the field is set, copying the scales (D2D) to the
-  caller's `out_scales`.
-- The cached kernel splits K freely to fill the SMs (`target_ctas = 12 × SMs`,
-  `k_splits ≤ 32`); first version with a 2×SM target was 104.2 ms, the 12× target
-  99.5 ms (fixes starved `mlp_down`, 320 tiles only).
-- Measured with `QWEN38_PBENCH=1` (RTX 3080 20 GB):
-
-  | M | before | after | note |
-  |---:|---:|---:|---|
-  | 1024 | 124.2 ms | 99.5 ms | -20%; `mlp_down` 0.585→0.427, `gdn_qkv` 0.282→0.205 |
-  | 2048 | 124.7 ms | 99.9 ms | -20% |
-  | 917-token prompt, steady burst (wall) | 461 ms (1,988 tok/s) | 429 ms (2,136 tok/s) | +7% |
-
-- Rejected micro-variants: 4×4 lane-transpose to 16-byte `uint4` stores was slower
-  (110.7 ms vs 104.2 ms) — stores weren't the limiter; kept 4-byte stores.
-- Remaining staging cost: ~99.5 ms dequant + 17.5 ms quant per chunk (~31% of
-  projection time at M=1024).
-
-### Fused s8tc→int8 decode W8A8 GEMM (implemented)
-
-`kernels::dense::w8a8_gemm_s8tc` (`src/kernels/dense/w8a8_gemm.cu`) reads weights
-directly from `s8tc_16x32` tiles and decodes them into the swizzled int8 SMEM B tile
-inside the GEMM K loop, removing the 24.3 GB int8 staging write+read per chunk. It is
-used by `nn::Linear` when the weight has `int8_row_scales` (q4_k / q5_k / q6_k) and
-the prefill step is at most `QWEN38_FUSED_PREFILL_MAX_M` (default 1280 rows).
-
-- Pipeline: raw tile words (`ql`, `qh`, `dm`/`sc`) are prefetched into registers before
-  the MMA section of each K step; decode work is split into 4-value "word tasks"
-  (16 rows × 16 cols of an s8tc tile each, one per 32-lane warp) and interleaved between
-  the MMA sub-steps so ALU work overlaps tensor work. Output SMEM offsets and per-row
-  inverse scales are hoisted out of the K loop; out-of-range rows get `inv = 0` and a
-  zeroed tile, producing zero bytes without branches.
-- Decode math replaces int↔float conversion-pipe ops (the first bottleneck: 32 I2FP +
-  32 F2I per warp per K step) with full-rate ALU magic-number conversion: `PRMT` places
-  a byte into the low bits of `0x4B400000`, one `FADD` yields `float(b)`, and
-  `fmaf(f, inv, 1.5*2^23)` rounds directly into the low byte so 3 `PRMT`s pack four int8
-  values. Iteration count went 531 → 237 → 211 instructions per warp per K step
-  (256x128, 4×4 warps), and ~29% slower than the bare GEMM remains decode ALU that
-  cannot fully overlap.
-- Configs and dispatch: `256x128` (1 CTA/SM, 4×4 warps), `256x64` (2 CTAs/SM),
-  `128x128`, `128x64`, `64x64`. A wave-cost model picks the config (e.g. `256x64` wins
-  partial-wave-heavy `N=5120` shapes by spreading the tail wave across 2× SMs; `256x128`
-  wins `N=17408`). `512x32` was tried and rejected: quarter-tile decode per warp looked
-  ideal, but halving `BN` doubles the int8 activation matrix re-reads from DRAM and it
-  ran ~2.5× slower.
-- Measured on RTX 3080 20 GB (`--ctx 4096 --kv fp8`, greedy outputs **identical** to the
-  old dequant+GEMM path):
-  - 395-token prompt, steady burst: **219–221 ms TTFT** (fused) vs 265–266 ms (old), ~17% faster.
-  - 845-token prompt: **764 ms** vs 838 ms, ~9% faster.
-  - `QWEN38_PBENCH=1`, M=1024: fused total 445.2 ms vs old total 459.8 ms (+3.2% in that
-    thermal state); M=2048: 689.0 vs 637.3 ms (**-8.1%**) because the fixed 99.5 ms
-    dequant pass amortises as M grows. Threshold 1280 keeps the old path for longer
-    chunks; raise/lower it with `QWEN38_FUSED_PREFILL_MAX_M` or force off with
-    `QWEN38_NO_W8A8_FUSED=1`.
-
-## History / what the v0.6.4 fork contributed (retained in `main`)
-
-The earlier fork (`main`, commit `4ad8f9a`) achieved prefill improvements with a
-hand-written W8A8 path (`s8tc_dequant_int8_rows` + cuBLASLt int8 GEMM + i32→bf16
-scaling) and adaptive chunk up to 2048 tokens. On v0.7.0 the same prefill outcome is
-provided by upstream's fused `w8a8_gemm`, and the adaptive chunk/arena logic in
-`src/models/qwen38/engine.cpp` is kept unchanged. Experiments rejected in that
-milestone (block-scaled self-written W8A8, multi-stream dequant/GEMM overlap, SMEM
-coalesced dequant store) remain documented in git history under `main`.
+- `QWEN38_STATS=1`: log `prefill/decode` timing and speculative round/accept counts.
+- `QWEN38_NO_SPEC=1`: disable DFlash2 and native MTP speculation.
+- `QWEN38_NO_DRAFT_GRAPH=1`: disable drafter-side CUDA Graph.
+- `QWEN38_NO_UNPACK_CACHE=1`: disable seal prefill unpack cache.
+- `QWEN38_ROW_MAJOR=1`: force all quantized weights to stay raw row-major.
+- `QWEN38_S8TC=1`: opt into s8tc weight repacking (higher VRAM, not default).
+- `QWEN38_GEMVBENCH=1` / `QWEN38_PBENCH=1`: startup decode/prefill microbenchmarks.
+- `QWEN38_NO_W8A8_FUSED=1` / `QWEN38_FUSED_PREFILL_MAX_M=<int>`: prefill kernel controls
+  (s8tc path; default max rows 1280).
+- `QWEN38_VEC_RESIDENT=<int>` / `QWEN38_WPR_GEMV=1`: GEMV occupancy/layout experiments.
+- `QWEN38_SPEC_SELFTEST=1`, `QWEN38_SPEC_DEBUG=1`, `QWEN38_SPEC_DUMP=<path>`,
+  `QWEN38_TAP_DELTA=<int>`, `QWEN38_SKIP_TAPS=1`: speculative-decoding diagnostics.
+- `QWEN38_TRACE=1` / `QWEN38_TOKTRACE=1`: request/decode tracing.
 
 ## Implementation map
 
-- `src/models/qwen38/arch.h` — dimensions, layer schedule, default `ModelConfig`.
-- `src/models/qwen38/probe.cpp` — `qwen35` / `qwen3_5` family detection, JSON and GGUF config.
-- `src/models/qwen38/load.cpp` — GGUF weight loading into `weights::Dense`, norm vectors
-  (GGUF stores offset RMSNorm `1+w` already baked), small alpha/beta projections dequantized to BF16.
-- `src/models/qwen38/forward.cpp` — eager forward: embedding, GDN layers, gated GQA layers,
-  dense SwiGLU MLP, final norm, LM head.
-- `src/models/qwen38/engine.cpp` — `Engine` implementation (chunked prefill, decode loop,
-  sampling/penalties, context auto-fit, CUDA Graph decode, debug switches).
-- `src/models/qwen38/kernels.cu` — Q extraction (from interleaved Q+gate) with per-head RMSNorm.
-- `src/kernels/gdn/norm_gated_silu.cu` — GDN gated RMSNorm with **SiLU** gate (Qwen3.5/3.8),
-  added alongside the existing sigmoid variant used by Qwen4.
-- `src/models/common/model.h`, `registry.cpp`, `engine/live.cpp`, `CMakeLists.txt` — family
-  registration and engine dispatch (qwen38 paths bypass `LiveEngine` for now).
+- `src/models/qwen38/arch.h` — dimensions, layer schedule, KV format mapping, config.
+- `src/models/qwen38/probe.cpp` — `qwen35` / `qwen3_5` detection and config parsing.
+- `src/models/qwen38/load.cpp` — GGUF loading, Prism Hadamard metadata, MTP block,
+  Iq4 row scales, norm vectors, row-major/s8tc selection.
+- `src/models/qwen38/forward.cpp` — prefill/decode forward, GDN/GQA layers, dense MLP,
+  MTP forward, tap collection, seal step, measured prefill arena (`forward_ctx`,
+  `measure_prefill_arena_bytes`).
+- `src/models/qwen38/engine.cpp` — `Engine` implementation: chunked prefill, decode loop,
+  CUDA Graph, DFlash2/native-MTP spec loops, GDN state replay, sampling, arena/chunk
+  validation.
+- `src/models/qwen38/kernels.cu` — Q extraction + per-head RMSNorm.
+- `src/kernels/gdn/norm_gated_silu.cu` — GDN gated RMSNorm with **SiLU** gate.
+- `src/kernels/dense/iq_ext.cu`, `iq3s_grid.cuh`, `iq_grids.cuh`,
+  `gemv_iq2xs_fast.cuh`, `hadamard.cu` — IQ/Q2_0 dequant/GEMV and Hadamard kernels.
+- `src/kernels/dense/` — dp4a/MMA GEMV, fused SwiGLU, q8 activation quant,
+  `s8tc` repack and fused W8A8 GEMM paths.
+- `src/kernels/attn/gqa_prefill_seal.cu`, `gqa_qsa.h` — seal prefill unpack cache.
+- `src/models/common/dflash2*` — DFlash2 drafter integration and kernels.
+- `src/engine/live.cpp`, `src/models/common/model.h`, `registry.cpp`, `CMakeLists.txt` —
+  engine dispatch and build wiring.
+- `docs/QWEN38_SPEC_HANDOFF.md` — current handoff notes, benchmarks and open items.
 
 ## Known limitations / next steps
 
-1. **No speculative decoding yet**: DFlash2 (`Qwen3.8-27B-DFlash2` Q4_K_M/Q8_0 GGUF is
-   available locally) and the native MTP layer are not wired in; decode is plain GEMV at
-   ~34 tok/s (bandwidth-bound). v0.7.0 brings ready DFlash2/Suffix infrastructure to build on.
-2. **No vision**: `mmproj` vision tower is not supported (`--no-vision`); text only.
-3. **KV formats**: `bf16`/`fp8` only; upstream SealKV (`seal2`/`seal4` etc.) is not wired
-   to this path yet.
-4. **Weight formats**: GGUF only; q8_0 raw tensors currently rejected; HF safetensors and
-   EXL3 loaders are not implemented for this family.
-5. **Product features**: prefix reuse/parking, logprobs, `validate`/`ppl` integration and
+1. **SealKV non-determinism**: rare `seal2` divergence remains; root cause not isolated.
+   Needs a single-layer / kernel-level repeatability test and/or upstream model repro.
+2. **No vision**: `mmproj` vision tower is unsupported (`--no-vision`); text only.
+3. **Weight formats**: GGUF only; raw `q8_0` rejected; no HF safetensors or EXL3 loader.
+4. **KV aliases**: `int8` currently maps to `fp8`, not a true int8 cache.
+5. **Memory trade-off**: IQ4_XS leaves only ~4.9 GiB after load; chunk 8192 + large ctx
+   + external drafter can exceed VRAM, so keep chunk 2048 or lower the chunk if startup
+   reports insufficient arena/tap space.
+6. **Product features**: prefix reuse/parking, logprobs, `validate`/`ppl` integration and
    checkpoint APIs are not exposed yet (engine implements `Engine` directly rather than
    `ModelRuntime` + `LiveEngine`).
+
+## History
+
+The original v0.6.4 fork targeted Q4_K_M and added a hand-written W8A8 prefill path,
+balanced chunking, CUDA Graph decode, and fused GEMV/SwiGLU. After migration to the
+v0.7.0 base, this fork added multi-quant GEMV/dequant paths (IQ4_XS, IQ3_S, IQ2 family,
+Q2_0/Hadamard), SealKV formats and prefill unpack cache, DFlash2 and native MTP
+speculation, measured prefill arena sizing, and the current CHUNK defaults. Earlier
+dequant/s8tc microbenchmark details remain available in git history (`dad3409` and
+earlier commits) and in `docs/` history files.

@@ -64,6 +64,7 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
         case weights::DenseFormat::q5_k:
         case weights::DenseFormat::q6_k:
         case weights::DenseFormat::iq4_xs:
+        case weights::DenseFormat::iq3_s:
             return (w.cols % 256) == 0;
         case weights::DenseFormat::int4:
             return w.layout == weights::DenseLayout::row_major && w.group_elems == 128 &&
@@ -112,6 +113,11 @@ void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, i
         kernels::dense::gemv_bf16(in.data, n, in_cols, lin.w, slice_dst.data, facts, paths,
                                   c.stream);
         return;
+    } else if (out_kind == detail::OutKind::add_h && !lin.has_bias() &&
+               kernels::dense::gemv_bf16_add(in.data, n, in_cols, lin.w, slice_dst.data,
+                                             slice_dst.data, facts, paths, c.stream)) {
+        // Decode add_h fast path: fused q8 quantize + vec GEMV + residual add, no float staging.
+        return;
     } else {
         kernels::dense::gemv(in.data, n, in_cols, lin.w, y_f32.data, facts, paths, c.stream);
     }
@@ -128,8 +134,11 @@ void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, i
 }
 
 void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
-                detail::OutKind out_kind, Tensor<__nv_bfloat16> dst_buf) {
+                detail::OutKind out_kind, Tensor<__nv_bfloat16> dst_buf,
+                const QuantizedAct8* prepared_act = nullptr) {
     const int rows = x.rows;
+    const bool has_prepared_act =
+        prepared_act != nullptr && !norm.active() && prepared_act->matches(rows, lin.in_features());
     const int in_cols = lin.in_features();
     const int out_cols = lin.out_features();
     if (x.cols != in_cols) throw std::invalid_argument("Linear: input cols mismatch");
@@ -160,8 +169,15 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     // (constant per call) dominates, i.e. shorter prefill chunks; longer chunks keep
     // the amortized dequant + GEMM path. QWEN38_FUSED_PREFILL_MAX_M overrides the limit.
     int fused_max_m = 1280;
+    bool fused_env = false;
     if (const char* env = std::getenv("QWEN38_FUSED_PREFILL_MAX_M")) {
         fused_max_m = std::atoi(env);
+        fused_env = true;
+    }
+    if (lin.w.format == weights::DenseFormat::iq4_xs && !fused_env) {
+        // Per-element IQ4_XS LUT+rescale makes on-the-fly fusion slower than the
+        // precomputed-scale dequant path; keep it opt-in via QWEN38_FUSED_PREFILL_MAX_M.
+        fused_max_m = 0;
     }
     const bool w8a8_fused =
         use_w8a8 && !w_native_i8 && step <= fused_max_m &&
@@ -277,7 +293,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 auto sm_sc = c.scope();
                 (void)c.alloc_ws(kernels::dense::small_gemm_q8_scratch_bytes(n, in_cols));
             }
-            if (use_w8a8) {
+            if (use_w8a8 && !has_prepared_act) {
                 auto i8_sc = c.scope();
                 (void)c.alloc<int8_t>(n, in_cols);
                 (void)c.alloc<float>(n, 1);
@@ -331,17 +347,26 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             gemm_done = true;
         } else if (use_w8a8) {
             auto i8_sc = c.scope();
-            auto x_i8 = c.alloc<int8_t>(n, in_cols);
-            auto x_scales = c.alloc<float>(n, 1);
-            kernels::dense::quantize_act_int8(in.data, 1, n, n, in_cols, x_i8.data, x_scales.data,
-                                              c.stream);
+            const int8_t* x_i8_ptr = nullptr;
+            const float* x_scales_ptr = nullptr;
+            if (has_prepared_act) {
+                x_i8_ptr = prepared_act->x_i8 + static_cast<std::size_t>(r0) * in_cols;
+                x_scales_ptr = prepared_act->scales + r0;
+            } else {
+                auto x_i8 = c.alloc<int8_t>(n, in_cols);
+                auto x_scales = c.alloc<float>(n, 1);
+                kernels::dense::quantize_act_int8(in.data, 1, n, n, in_cols, x_i8.data,
+                                                  x_scales.data, c.stream);
+                x_i8_ptr = x_i8.data;
+                x_scales_ptr = x_scales.data;
+            }
             if (w8a8_fused) {
                 kernels::dense::w8a8_gemm_s8tc(
                     kernels::dense::W8A8GemmS8tc{
-                        .x_i8 = x_i8.data,
+                        .x_i8 = x_i8_ptr,
                         .ldx = in_cols,
                         .w = &lin.w,
-                        .x_scales = x_scales.data,
+                        .x_scales = x_scales_ptr,
                         .y_bf16 = gemm_dst.data,
                         .ldy = out_cols,
                         .m = n,
@@ -350,11 +375,11 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             } else {
                 kernels::dense::w8a8_gemm(
                     kernels::dense::W8A8Gemm{
-                        .x_i8 = x_i8.data,
+                        .x_i8 = x_i8_ptr,
                         .ldx = in_cols,
                         .w_i8 = w_i8_ptr,
                         .ldw = in_cols,
-                        .x_scales = x_scales.data,
+                        .x_scales = x_scales_ptr,
                         .w_scales = w_i8_scales_ptr,
                         .y_bf16 = gemm_dst.data,
                         .ldy = out_cols,
@@ -427,6 +452,64 @@ void Linear::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16
     run_linear(*this, c, {}, x, detail::OutKind::write_y, y);
 }
 
+bool Linear::can_share_act8(int rows) const noexcept {
+    const int step = detail::effective_chunk(rows, chunk_rows);
+    if (rows <= 0 || step < 128) return false;
+    const gpu::Facts& facts = detail::resolve_facts(this->facts);
+    const gpu::Paths& paths = detail::resolve_paths(this->paths);
+    return pick_linear_path(w, step, facts, paths) == LinearPath::w8a8;
+}
+
+bool Linear::can_use_preq_gemv(int rows) const noexcept {
+    if (rows < 1 || rows > 8 || has_bias()) return false;
+    if (w.layout != weights::DenseLayout::row_major &&
+        w.layout != weights::DenseLayout::s8tc_16x32) {
+        return false;
+    }
+    const gpu::Facts& facts = detail::resolve_facts(this->facts);
+    const gpu::Paths& paths = detail::resolve_paths(this->paths);
+    const int step = detail::effective_chunk(rows, chunk_rows);
+    return pick_linear_path(w, step, facts, paths) == LinearPath::gemv &&
+           kernels::dense::can_prepare_q8_1(w, rows);
+}
+
+void Linear::forward_preq_gemv(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
+                               int q8_slot) const {
+    const int in_cols = in_features();
+    const int out_cols = out_features();
+    if (x.cols != in_cols) throw std::invalid_argument("Linear: input cols mismatch");
+    if (y.rows != x.rows || y.cols != out_cols) {
+        throw std::invalid_argument("Linear::forward_preq_gemv: output shape mismatch");
+    }
+    if (x.rows <= 0 || in_cols <= 0 || out_cols <= 0) return;
+    if (!can_use_preq_gemv(x.rows) || c.is_measuring()) {
+        run_linear(*this, c, {}, x, detail::OutKind::write_y, y);
+        return;
+    }
+    const gpu::Facts& facts = detail::resolve_facts(this->facts);
+    const gpu::Paths& paths = detail::resolve_paths(this->paths);
+    kernels::dense::gemv_bf16_prepared(x.data, x.rows, in_cols, w, y.data, facts, paths, c.stream,
+                                      q8_slot);
+}
+
+void Linear::forward_preq(Ctx& c, Tensor<const __nv_bfloat16> x, const QuantizedAct8& act,
+                          Tensor<__nv_bfloat16> y) const {
+    run_linear(*this, c, {}, x, detail::OutKind::write_y, y, &act);
+}
+
+SharedAct8 quantize_shared_act8(Ctx& c, Tensor<const __nv_bfloat16> x) {
+    SharedAct8 out;
+    if (x.rows <= 0 || x.cols <= 0) return out;
+    out.x_i8 = c.alloc<int8_t>(x.rows, x.cols);
+    out.scales = c.alloc<float>(x.rows, 1);
+    if (!c.is_measuring()) {
+        kernels::dense::quantize_act_int8(x.data, 1, x.rows, x.rows, x.cols, out.x_i8.data,
+                                          out.scales.data, c.stream);
+    }
+    out.view = QuantizedAct8{out.x_i8.data, out.scales.data, x.rows, x.cols};
+    return out;
+}
+
 void Linear::forward(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<const __nv_bfloat16> x,
                      Tensor<__nv_bfloat16> y) const {
     run_linear(*this, c, detail::NormSpec::from(norm), x, detail::OutKind::write_y, y);
@@ -439,6 +522,26 @@ void Linear::forward(Ctx& c, const RmsNorm<__nv_bfloat16, float>& norm,
 
 void Linear::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h) const {
     run_linear(*this, c, {}, x, detail::OutKind::add_h, h);
+}
+
+void Linear::add_to_preq_gemv(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
+                              int q8_slot) const {
+    const int in_cols = in_features();
+    const int out_cols = out_features();
+    if (x.cols != in_cols || h.rows != x.rows || h.cols != out_cols) {
+        throw std::invalid_argument("Linear::add_to_preq_gemv: shape mismatch");
+    }
+    if (x.rows <= 0 || in_cols <= 0 || out_cols <= 0) return;
+    if (!can_use_preq_gemv(x.rows) || c.is_measuring()) {
+        add_to(c, x, h);
+        return;
+    }
+    const gpu::Facts& facts = detail::resolve_facts(this->facts);
+    const gpu::Paths& paths = detail::resolve_paths(this->paths);
+    if (!kernels::dense::gemv_bf16_add_prepared(x.data, x.rows, in_cols, w, h.data, h.data,
+                                                facts, paths, c.stream, q8_slot)) {
+        add_to(c, x, h);
+    }
 }
 
 void Linear::add_to(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<const __nv_bfloat16> x,

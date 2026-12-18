@@ -365,12 +365,22 @@ class DFlash2 final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const Config& config() const noexcept { return cfg_; }
+    struct DebugProposal {
+        int rows = 0;
+        int k = 0;
+        std::vector<int32_t> ids;     // [rows][k] unary top-k candidate ids
+        std::vector<float> unary;     // [rows][k] unary logits (parallel to ids)
+        std::vector<int32_t> tokens;  // [rows] selector-chosen draft tokens
+        std::vector<uint16_t> stages;  // [(num_layers+1)][block][hidden] bf16 residual snapshots
+    };
+    bool debug_dump_last(DebugProposal& out, Stream stream) const;
     std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
     std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
     bool codebooks_on_host() const noexcept { return codebooks_on_host_; }
     std::size_t codebook_bytes() const noexcept { return codebook_bytes_; }
     std::size_t heap_bytes() const noexcept { return heap_.used_bytes(); }
     int length() const noexcept { return length_; }
+    std::string debug_ring_stats(Stream stream) const;
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
@@ -497,6 +507,11 @@ class DFlash2 final : public draft::Drafter {
 
     cuda::DeviceBuffer compact_q4_buf_;
     int compact_q4_vocab_ = 0;
+    cuda::DeviceBuffer dbg_cand_buf_;
+    cuda::DeviceBuffer dbg_unary_buf_;
+    cuda::DeviceBuffer dbg_stage_buf_;
+    int dbg_rows_ = 0;
+    int dbg_k_ = 0;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

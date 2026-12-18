@@ -277,6 +277,10 @@ struct GqaPrefill {
     GqaShape shape{};
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
+    // Optional persistent bf16 K/V cache across chunked prefill calls (one layer slice).
+    uint16_t* unpack_k_bf16 = nullptr;
+    uint16_t* unpack_v_bf16 = nullptr;
+    int unpack_cap_tokens = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);

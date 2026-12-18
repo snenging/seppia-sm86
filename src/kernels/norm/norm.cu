@@ -61,6 +61,30 @@ row_norm_kernel(const ActT* x, const WeightT* __restrict__ weight, const WeightT
 }
 
 __global__ void __launch_bounds__(k_block_threads)
+add_rms_norm_bf16_kernel(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ mix,
+                         const float* __restrict__ weight, int rows, int cols, float eps,
+                         __nv_bfloat16* __restrict__ out) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    __nv_bfloat16* dr = dst + static_cast<std::size_t>(row) * cols;
+    const __nv_bfloat16* mr = mix + static_cast<std::size_t>(row) * cols;
+    __nv_bfloat16* yr = out + static_cast<std::size_t>(row) * cols;
+    __shared__ float shared[k_block_threads / k_warp_size];
+    float ss = 0.0f;
+    for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
+        const float v = __bfloat162float(dr[c]) + __bfloat162float(mr[c]);
+        const __nv_bfloat16 h = __float2bfloat16_rn(v);
+        dr[c] = h;
+        const float hv = __bfloat162float(h);
+        ss = fmaf(hv, hv, ss);
+    }
+    const float inv = rsqrtf(block_reduce_sum_256(ss, shared) / static_cast<float>(cols) + eps);
+    for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
+        yr[c] = __float2bfloat16_rn(__bfloat162float(dr[c]) * inv * weight[c]);
+    }
+}
+
+__global__ void __launch_bounds__(k_block_threads)
 add_inplace_bf16_kernel(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ src,
                         std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
@@ -147,12 +171,159 @@ swiglu_split_kernel(const T* gate, const T* __restrict__ up, T* out, std::size_t
     out[i] = from_f32<T>(silu_f32(to_f32(gate[i])) * to_f32(up[i]));
 }
 
+
+// Single-row fast path for decode: 512 threads, 8 bf16 per vector load, values kept
+// in registers across the reduction so x is read once and weight once.
+__device__ __forceinline__ float block_reduce_sum_512(float v, float* smem) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float total = (lane < 16) ? smem[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        if (lane == 0) smem[0] = total;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* p, float (&f)[8]) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 q = __bfloat1622float2(b[i]);
+        f[2 * i] = q.x;
+        f[2 * i + 1] = q.y;
+    }
+}
+
+__device__ __forceinline__ void load_f32x8(const float* p, float (&f)[8]) {
+    const float4* q = reinterpret_cast<const float4*>(p);
+    const float4 a = q[0];
+    const float4 b = q[1];
+    f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w;
+    f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
+}
+
+__device__ __forceinline__ void store_bf16x8(__nv_bfloat16* p, const float (&f)[8]) {
+    uint4 raw;
+    __nv_bfloat162* b = reinterpret_cast<__nv_bfloat162*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        b[i] = __floats2bfloat162_rn(f[2 * i], f[2 * i + 1]);
+    *reinterpret_cast<uint4*>(p) = raw;
+}
+
+__global__ void __launch_bounds__(512)
+rms_norm_bf16_f32w_vec8_kernel(const __nv_bfloat16* __restrict__ x,
+                               const float* __restrict__ weight, int cols, float eps,
+                               __nv_bfloat16* __restrict__ out) {
+    __shared__ float smem[16];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nvec = cols >> 3;
+    float a0[8], a1[8], w0[8], w1[8];
+    float ss = 0.0f;
+    const bool has0 = tid < nvec;
+    const bool has1 = tid + 512 < nvec;
+    if (has0) {
+        load_bf16x8(x + tid * 8, a0);
+        load_f32x8(weight + tid * 8, w0);
+    }
+    if (has1) {
+        load_bf16x8(x + (tid + 512) * 8, a1);
+        load_f32x8(weight + (tid + 512) * 8, w1);
+    }
+    if (has0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss = fmaf(a0[j], a0[j], ss);
+    }
+    if (has1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss = fmaf(a1[j], a1[j], ss);
+    }
+    const float inv =
+        rsqrtf(block_reduce_sum_512(ss, smem) / static_cast<float>(cols) + eps);
+    if (has0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a0[j] = a0[j] * inv * w0[j];
+        store_bf16x8(out + tid * 8, a0);
+    }
+    if (has1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a1[j] = a1[j] * inv * w1[j];
+        store_bf16x8(out + (tid + 512) * 8, a1);
+    }
+}
+
+__global__ void __launch_bounds__(512)
+add_rms_norm_bf16_f32w_vec8_kernel(__nv_bfloat16* __restrict__ dst,
+                                   const __nv_bfloat16* __restrict__ mix,
+                                   const float* __restrict__ weight, int cols, float eps,
+                                   __nv_bfloat16* __restrict__ out) {
+    __shared__ float smem[16];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nvec = cols >> 3;
+    float h0[8], h1[8], w0[8], w1[8];
+    float ss = 0.0f;
+    const bool has0 = tid < nvec;
+    const bool has1 = tid + 512 < nvec;
+    if (has0) {
+        float a[8], b[8];
+        load_bf16x8(dst + tid * 8, a);
+        load_bf16x8(mix + tid * 8, b);
+        load_f32x8(weight + tid * 8, w0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            h0[j] = __bfloat162float(__float2bfloat16_rn(a[j] + b[j]));
+            ss = fmaf(h0[j], h0[j], ss);
+        }
+        store_bf16x8(dst + tid * 8, h0);
+    }
+    if (has1) {
+        float a[8], b[8];
+        load_bf16x8(dst + (tid + 512) * 8, a);
+        load_bf16x8(mix + (tid + 512) * 8, b);
+        load_f32x8(weight + (tid + 512) * 8, w1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            h1[j] = __bfloat162float(__float2bfloat16_rn(a[j] + b[j]));
+            ss = fmaf(h1[j], h1[j], ss);
+        }
+        store_bf16x8(dst + (tid + 512) * 8, h1);
+    }
+    const float inv =
+        rsqrtf(block_reduce_sum_512(ss, smem) / static_cast<float>(cols) + eps);
+    if (has0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) h0[j] = h0[j] * inv * w0[j];
+        store_bf16x8(out + tid * 8, h0);
+    }
+    if (has1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) h1[j] = h1[j] * inv * w1[j];
+        store_bf16x8(out + (tid + 512) * 8, h1);
+    }
+}
 template <bool CenterMean, class ActT, class WeightT>
 void launch_row_norm(const ActT* x, const WeightT* weight, const WeightT* bias, int rows, int cols,
                      float eps, ActT* out, cudaStream_t stream) {
     SEPPIA_CHECK(rows >= 0 && cols >= 0, "norm: negative rows or cols");
     if (rows == 0 || cols == 0) return;
     SEPPIA_CHECK(x != nullptr && out != nullptr, "norm: null x or out");
+    if constexpr (!CenterMean && std::is_same_v<ActT, __nv_bfloat16> &&
+                  std::is_same_v<WeightT, float>) {
+        if (rows == 1 && cols <= 8192 && (cols & 7) == 0) {
+            rms_norm_bf16_f32w_vec8_kernel<<<1, 512, 0, stream>>>(x, weight, cols, eps, out);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     row_norm_kernel<ActT, WeightT, CenterMean><<<static_cast<unsigned>(rows), k_block_threads, 0,
                                                  stream>>>(x, weight, bias, rows, cols, eps, out);
     CUDA_CHECK(cudaGetLastError());
@@ -235,6 +406,22 @@ void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count
         add_inplace_bf16_kernel<<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(
             dst, src, count);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void add_rms_norm(__nv_bfloat16* dst, const __nv_bfloat16* mix, const float* weight, int rows,
+                  int cols, float eps, __nv_bfloat16* out, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(dst != nullptr && mix != nullptr && weight != nullptr && out != nullptr,
+                 "norm::add_rms_norm: null pointer");
+    if (rows == 1 && cols <= 8192 && (cols & 7) == 0) {
+        add_rms_norm_bf16_f32w_vec8_kernel<<<1, 512, 0, stream>>>(dst, mix, weight, cols, eps,
+                                                                  out);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    add_rms_norm_bf16_kernel<<<static_cast<unsigned>(rows), k_block_threads, 0, stream>>>(
+        dst, mix, weight, rows, cols, eps, out);
     CUDA_CHECK(cudaGetLastError());
 }
 

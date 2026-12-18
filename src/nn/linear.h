@@ -14,6 +14,21 @@
 
 namespace seppia::nn {
 
+struct QuantizedAct8 {
+    const int8_t* x_i8 = nullptr;
+    const float* scales = nullptr;
+    int rows = 0;
+    int cols = 0;
+
+    constexpr bool matches(int r, int c) const noexcept { return rows == r && cols == c; }
+};
+
+struct SharedAct8 {
+    Tensor<int8_t> x_i8{};
+    Tensor<float> scales{};
+    QuantizedAct8 view{};
+};
+
 struct Linear {
     weights::Dense w{};
     const __nv_bfloat16* bias = nullptr;
@@ -25,6 +40,13 @@ struct Linear {
     constexpr int out_features() const noexcept { return w.rows; }
     constexpr int in_features() const noexcept { return w.cols; }
     constexpr bool has_bias() const noexcept { return bias != nullptr; }
+
+    bool can_share_act8(int rows) const noexcept;
+    bool can_use_preq_gemv(int rows) const noexcept;
+    void forward_preq(Ctx& c, Tensor<const __nv_bfloat16> x, const QuantizedAct8& act,
+                      Tensor<__nv_bfloat16> y) const;
+    void forward_preq_gemv(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
+                           int q8_slot) const;
 
     Tensor<__nv_bfloat16> operator()(Ctx& c, Tensor<const __nv_bfloat16> x) const {
         auto y = c.alloc<__nv_bfloat16>(x.rows, out_features());
@@ -52,6 +74,8 @@ struct Linear {
                  Tensor<__nv_bfloat16> y) const;
 
     void add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h) const;
+    void add_to_preq_gemv(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
+                          int q8_slot) const;
     void add_to(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<const __nv_bfloat16> x,
                 Tensor<__nv_bfloat16> h) const;
     void add_to(Ctx& c, const RmsNorm<__nv_bfloat16, float>& norm, Tensor<const __nv_bfloat16> x,
@@ -60,5 +84,10 @@ struct Linear {
 
 static_assert(std::is_trivially_copyable_v<Linear>);
 static_assert(!std::is_polymorphic_v<Linear>);
+
+// Quantize one bf16 activation matrix to int8 once and share the result across several
+// W8A8 Linears that consume the same input (gate/up, q/k/v, GDN qkv/z).
+bool can_share_act8(const Linear& lin, int rows) noexcept;
+SharedAct8 quantize_shared_act8(Ctx& c, Tensor<const __nv_bfloat16> x);
 
 }

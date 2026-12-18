@@ -315,6 +315,11 @@ struct S8tcRawTile {
     uint32_t aux2;
     uint32_t s0_bits;
     uint32_t s1_bits;
+    // Row-major IQ4_XS path: 4 packed qs bytes per row for the current 32-col subblock.
+    uint32_t iq_qs0;
+    uint32_t iq_qs1;
+    float iq_dl0;
+    float iq_dl1;
 };
 
 __device__ __forceinline__ float2 half2_bits_to_float2(uint32_t bits) {
@@ -349,13 +354,15 @@ __device__ __forceinline__ S8tcRawTile<Fmt> load_s8tc_raw(const uint8_t* __restr
 }
 
 template <int k_bm, int k_bn, int k_bk, int k_wm, int k_wn, int k_stages, int k_min_ctas,
-          weights::DenseFormat k_fmt>
+          weights::DenseFormat k_fmt, bool k_pair = false>
 __global__ void __launch_bounds__(k_wm * k_wn * 32, k_min_ctas)
 w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
                            const uint8_t* __restrict__ w_tiles,
                            const float* __restrict__ x_scales,
                            const float* __restrict__ w_scales,
-                           uint16_t* __restrict__ y_bf16, int ldy, int m, int n, int k) {
+                           uint16_t* __restrict__ y_bf16, int ldy, int m, int n, int k,
+                           const uint8_t* __restrict__ w_tiles2 = nullptr,
+                           const float* __restrict__ w_scales2 = nullptr) {
     static_assert(k_bk == 64);
     static_assert(k_stages >= 2);
     static_assert((k_bm % (k_wm * 16)) == 0);
@@ -368,7 +375,8 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
     constexpr int k_m_tiles = k_warp_m / 16;
     constexpr int k_n_tiles = k_warp_n / 8;
     constexpr int k_a_stage_bytes = k_bm * k_bk;
-    constexpr int k_b_stage_bytes = k_bn * k_bk;
+    constexpr int k_b_one_bytes = k_bn * k_bk;
+    constexpr int k_b_stage_bytes = k_b_one_bytes * (k_pair ? 2 : 1);
     constexpr int k_stage_bytes = k_a_stage_bytes + k_b_stage_bytes;
     constexpr int k_smem_bytes = k_stages * k_stage_bytes;
     constexpr int k_epi_stride = k_bn + 8;
@@ -452,7 +460,8 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
     const int b_row0 = bn * k_bn;
 
     // Prefetch raw s8tc tile words for one B stage (issued before MMA to hide latency).
-    auto load_b_raw = [&](S8tcRawTile<k_fmt> (&raw)[k_raw_tiles_per_warp], int kt) {
+    auto load_b_raw = [&](const uint8_t* wt, S8tcRawTile<k_fmt> (&raw)[k_raw_tiles_per_warp],
+                          int kt) {
         const int blk_k0 = kt * 2;
 #pragma unroll
         for (int j = 0; j < k_raw_tiles_per_warp; ++j) {
@@ -461,13 +470,41 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
                                           : (warp_id >> 2);
             const int trow_local = tile_in_stage >> 1;
             const int blk_local = tile_in_stage & 1;
-            const int trow_global = b_tile_row0 + trow_local;
-            if (trow_global < n_row_tiles) {
-                const std::size_t tile_off =
-                    (static_cast<std::size_t>(trow_global) * n_blks + blk_k0 + blk_local) * k_tb;
-                raw[j] = load_s8tc_raw<k_fmt>(w_tiles + tile_off, lane, gid);
+            if constexpr (k_fmt == weights::DenseFormat::iq4_xs) {
+                const int gr0 = b_row0 + trow_local * 16 + gid;
+                const int gr1 = gr0 + 8;
+                const int sb = blk_k0 + blk_local;
+                const int blocks_per_row = k >> 8;
+                const int block_idx = sb >> 3;
+                const int ib = sb & 7;
+                S8tcRawTile<k_fmt> out{};
+                auto load_row = [&](int gr, uint32_t& qs, float& dl) {
+                    if (gr < n) {
+                        const std::uint8_t* p =
+                            wt +
+                            (static_cast<std::size_t>(gr) * blocks_per_row + block_idx) *
+                                sizeof(BlockIQ4_XS);
+                        const float d = quant_f16_to_f32(load_u16_unaligned(p));
+                        const uint32_t scales_l = load_u32_unaligned(p + 4);
+                        const uint16_t scales_h = load_u16_unaligned(p + 2);
+                        const int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0x0Fu) |
+                                                        (((scales_h >> (2 * ib)) & 3u) << 4));
+                        dl = d * static_cast<float>(ls - 32);
+                        qs = load_u32_unaligned(p + 8 + ib * 16 + gth * 4);
+                    }
+                };
+                load_row(gr0, out.iq_qs0, out.iq_dl0);
+                load_row(gr1, out.iq_qs1, out.iq_dl1);
+                raw[j] = out;
             } else {
-                raw[j] = S8tcRawTile<k_fmt>{};
+                const int trow_global = b_tile_row0 + trow_local;
+                if (trow_global < n_row_tiles) {
+                    const std::size_t tile_off =
+                        (static_cast<std::size_t>(trow_global) * n_blks + blk_k0 + blk_local) * k_tb;
+                    raw[j] = load_s8tc_raw<k_fmt>(wt + tile_off, lane, gid);
+                } else {
+                    raw[j] = S8tcRawTile<k_fmt>{};
+                }
             }
         }
     };
@@ -476,6 +513,8 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
     // Out-of-range rows get inv=0, which makes every decoded byte zero without a branch.
     float tile_inv0[k_raw_tiles_per_warp];
     float tile_inv1[k_raw_tiles_per_warp];
+    float tile_inv0_u[k_pair ? k_raw_tiles_per_warp : 1];
+    float tile_inv1_u[k_pair ? k_raw_tiles_per_warp : 1];
 #pragma unroll
     for (int j = 0; j < k_raw_tiles_per_warp; ++j) {
         const int tile_in_stage = (k_word_tasks_per_warp >= 4)
@@ -488,6 +527,12 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
         const float s1 = (gr1 < n) ? __ldg(w_scales + gr1) : 0.0f;
         tile_inv0[j] = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
         tile_inv1[j] = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
+        if constexpr (k_pair) {
+            const float u0 = (gr0 < n) ? __ldg(w_scales2 + gr0) : 0.0f;
+            const float u1 = (gr1 < n) ? __ldg(w_scales2 + gr1) : 0.0f;
+            tile_inv0_u[j] = (u0 > 0.0f) ? (1.0f / u0) : 0.0f;
+            tile_inv1_u[j] = (u1 > 0.0f) ? (1.0f / u1) : 0.0f;
+        }
     }
 
     // Per-task smem byte offsets are invariant across K: precompute once per block.
@@ -511,12 +556,30 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
     // Decode one 4-value word-task (tile j, q: 0=row0 low,1=row0 high,2=row1 low,3=row1 high)
     // from prefetched raw words and store it at the precomputed SMEM offset.
     auto decode_chunk_into = [&](const S8tcRawTile<k_fmt>& r, int j, int q, uint32_t off,
-                                 uint8_t* dst_base) {
+                                 uint8_t* dst_base, const float* tinv0, const float* tinv1) {
         const bool row1 = (q & 2) != 0;
         const bool hi = (q & 1) != 0;
         uint32_t word = 0u;
         float dw = 0.0f;
         float dm = 0.0f;
+        if constexpr (k_fmt == weights::DenseFormat::iq4_xs) {
+            const uint32_t qs = row1 ? r.iq_qs1 : r.iq_qs0;
+            const float dl = row1 ? r.iq_dl1 : r.iq_dl0;
+            const float inv = row1 ? tinv1[j] : tinv0[j];
+            const uint32_t nib_shift = hi ? 4u : 0u;
+            const uint32_t sel = (qs >> nib_shift) & 0x0F0F0F0Fu;
+            const uint32_t lut = static_cast<uint32_t>(iq4nl_decode4_nibbles(sel));
+            uint32_t pk[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float f = dl * static_cast<float>(
+                                         static_cast<int8_t>((lut >> (8 * k)) & 0xFFu));
+                pk[k] = __float_as_uint(fmaf(f, inv, 12582912.0f));
+            }
+            const uint32_t lo = __byte_perm(pk[0], pk[1], 0x0040u);
+            const uint32_t hi2 = __byte_perm(pk[2], pk[3], 0x0040u);
+            *reinterpret_cast<uint32_t*>(dst_base + off) = __byte_perm(lo, hi2, 0x5410u);
+        } else {
         if constexpr (k_fmt == weights::DenseFormat::q4_k) {
             const uint32_t bits = row1 ? r.ql.y : r.ql.x;
             word = hi ? ((bits >> 4) & 0x0F0F0F0Fu) : (bits & 0x0F0F0F0Fu);
@@ -552,7 +615,7 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
             dw = f.x;
             dm = f.y;
         }
-        const float inv = row1 ? tile_inv1[j] : tile_inv0[j];
+        const float inv = row1 ? tinv1[j] : tinv0[j];
         uint32_t pk[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -575,6 +638,7 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
         const uint32_t lo = __byte_perm(pk[0], pk[1], 0x0040u);
         const uint32_t hi2 = __byte_perm(pk[2], pk[3], 0x0040u);
         *reinterpret_cast<uint32_t*>(dst_base + off) = __byte_perm(lo, hi2, 0x5410u);
+        }
     };
 
     const int num_kt = (k + k_bk - 1) >> 6;
@@ -583,27 +647,42 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
     for (int s = 0; s < k_stages - 1; ++s) {
         if (s < num_kt) {
             issue_a(s, s);
-            load_b_raw(init_raw, s);
+            load_b_raw(w_tiles, init_raw, s);
             uint8_t* dst = smem_buf + static_cast<std::size_t>(s) * k_stage_bytes + k_a_stage_bytes;
 #pragma unroll
             for (int chunk = 0; chunk < k_chunks_total; ++chunk) {
                 const int j = (k_word_tasks_per_warp >= 4) ? (chunk >> 2) : 0;
                 const int q = (k_word_tasks_per_warp >= 4) ? (chunk & 3) : (warp_id & 3);
-                decode_chunk_into(init_raw[j], j, q, chunk_off[chunk], dst);
+                decode_chunk_into(init_raw[j], j, q, chunk_off[chunk], dst, tile_inv0, tile_inv1);
+            }
+            if constexpr (k_pair) {
+                S8tcRawTile<k_fmt> init_raw_u[k_raw_tiles_per_warp];
+                load_b_raw(w_tiles2, init_raw_u, s);
+#pragma unroll
+                for (int chunk = 0; chunk < k_chunks_total; ++chunk) {
+                    const int j = (k_word_tasks_per_warp >= 4) ? (chunk >> 2) : 0;
+                    const int q = (k_word_tasks_per_warp >= 4) ? (chunk & 3) : (warp_id & 3);
+                    decode_chunk_into(init_raw_u[j], j, q, chunk_off[chunk],
+                                      dst + k_b_one_bytes, tile_inv0_u, tile_inv1_u);
+                }
             }
         }
         cp_async_commit();
     }
 
-    int32_t acc[k_m_tiles][k_n_tiles][4];
+    constexpr int k_acc_ops = k_pair ? 2 : 1;
+    int32_t acc[k_acc_ops][k_m_tiles][k_n_tiles][4];
 #pragma unroll
-    for (int mt = 0; mt < k_m_tiles; ++mt) {
+    for (int op = 0; op < k_acc_ops; ++op) {
 #pragma unroll
-        for (int nt = 0; nt < k_n_tiles; ++nt) {
-            acc[mt][nt][0] = 0;
-            acc[mt][nt][1] = 0;
-            acc[mt][nt][2] = 0;
-            acc[mt][nt][3] = 0;
+        for (int mt = 0; mt < k_m_tiles; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < k_n_tiles; ++nt) {
+                acc[op][mt][nt][0] = 0;
+                acc[op][mt][nt][1] = 0;
+                acc[op][mt][nt][2] = 0;
+                acc[op][mt][nt][3] = 0;
+            }
         }
     }
 
@@ -614,14 +693,18 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
 
     uint32_t a_ld_off[k_m_tiles];
     uint32_t b_ld_off[k_n_tiles / 2];
+    uint32_t b_ld_off_u[k_pair ? (k_n_tiles / 2) : 1];
 #pragma unroll
     for (int mt = 0; mt < k_m_tiles; ++mt) {
         a_ld_off[mt] = swizzle_u4_byte_off(warp_m + mt * 16 + a_lane_row, a_lane_hi);
     }
 #pragma unroll
     for (int np = 0; np < k_n_tiles / 2; ++np) {
-        b_ld_off[np] = static_cast<uint32_t>(k_a_stage_bytes) +
-                       swizzle_u4_byte_off(warp_n + np * 16 + b_lane_row, b_lane_hi);
+        const uint32_t off = swizzle_u4_byte_off(warp_n + np * 16 + b_lane_row, b_lane_hi);
+        b_ld_off[np] = static_cast<uint32_t>(k_a_stage_bytes) + off;
+        if constexpr (k_pair) {
+            b_ld_off_u[np] = static_cast<uint32_t>(k_a_stage_bytes + k_b_one_bytes) + off;
+        }
     }
 
     int smem_read = 0;
@@ -637,7 +720,9 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
         cp_async_commit();
 
         S8tcRawTile<k_fmt> raw_b[k_raw_tiles_per_warp];
-        load_b_raw(raw_b, produce_kt);
+        S8tcRawTile<k_fmt> raw_bu[k_pair ? k_raw_tiles_per_warp : 1];
+        load_b_raw(w_tiles, raw_b, produce_kt);
+        if constexpr (k_pair) load_b_raw(w_tiles2, raw_bu, produce_kt);
         uint8_t* decode_dst =
             smem_buf + static_cast<std::size_t>(smem_write) * k_stage_bytes + k_a_stage_bytes;
 
@@ -645,7 +730,9 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
 
         uint32_t ra[2][4];
         uint32_t rb[2][k_n_tiles][2];
+        uint32_t rbu[2][k_n_tiles][2];
         ld_b_tile_raw<k_n_tiles>(read_base, 0u, b_ld_off, rb[0]);
+        if constexpr (k_pair) ld_b_tile_raw<k_n_tiles>(read_base, 0u, b_ld_off_u, rbu[0]);
         ldmatrix_x4(ra[0], read_base + a_ld_off[0]);
         ldmatrix_x4(ra[1], read_base + a_ld_off[1]);
 
@@ -658,16 +745,25 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
                 const int cur_slot = mt & 1;
                 if (ks == 0 && mt == k_m_tiles - 2) {
                     ld_b_tile_raw<k_n_tiles>(read_base, nxt_xor, b_ld_off, rb[1]);
+                    if constexpr (k_pair) {
+                        ld_b_tile_raw<k_n_tiles>(read_base, nxt_xor, b_ld_off_u, rbu[1]);
+                    }
                 }
                 if ((mt & 1) == 0) {
 #pragma unroll
                     for (int nt = 0; nt < k_n_tiles; ++nt) {
-                        mma_m16n8k32_s8(acc[mt][nt], ra[cur_slot], rb[ks][nt]);
+                        mma_m16n8k32_s8(acc[0][mt][nt], ra[cur_slot], rb[ks][nt]);
+                        if constexpr (k_pair) {
+                            mma_m16n8k32_s8(acc[1][mt][nt], ra[cur_slot], rbu[ks][nt]);
+                        }
                     }
                 } else {
 #pragma unroll
                     for (int nt = k_n_tiles - 1; nt >= 0; --nt) {
-                        mma_m16n8k32_s8(acc[mt][nt], ra[cur_slot], rb[ks][nt]);
+                        mma_m16n8k32_s8(acc[0][mt][nt], ra[cur_slot], rb[ks][nt]);
+                        if constexpr (k_pair) {
+                            mma_m16n8k32_s8(acc[1][mt][nt], ra[cur_slot], rbu[ks][nt]);
+                        }
                     }
                 }
                 if (mt + 2 < k_m_tiles) {
@@ -686,13 +782,25 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
                             const int j = (k_word_tasks_per_warp >= 4) ? (chunk >> 2) : 0;
                             const int q = (k_word_tasks_per_warp >= 4) ? (chunk & 3)
                                                                        : (warp_id & 3);
-                            decode_chunk_into(raw_b[j], j, q, chunk_off[chunk], decode_dst);
+                            decode_chunk_into(raw_b[j], j, q, chunk_off[chunk], decode_dst,
+                                              tile_inv0, tile_inv1);
+                            if constexpr (k_pair) {
+                                decode_chunk_into(raw_bu[j], j, q, chunk_off[chunk],
+                                                  decode_dst + k_b_one_bytes, tile_inv0_u,
+                                                  tile_inv1_u);
+                            }
                         }
                     } else if ((step % k_steps_per_chunk) == k_steps_per_chunk - 1) {
                         const int chunk = step / k_steps_per_chunk;
                         const int j = (k_word_tasks_per_warp >= 4) ? (chunk >> 2) : 0;
                         const int q = (k_word_tasks_per_warp >= 4) ? (chunk & 3) : (warp_id & 3);
-                        decode_chunk_into(raw_b[j], j, q, chunk_off[chunk], decode_dst);
+                        decode_chunk_into(raw_b[j], j, q, chunk_off[chunk], decode_dst,
+                                          tile_inv0, tile_inv1);
+                        if constexpr (k_pair) {
+                            decode_chunk_into(raw_bu[j], j, q, chunk_off[chunk],
+                                              decode_dst + k_b_one_bytes, tile_inv0_u,
+                                              tile_inv1_u);
+                        }
                     }
                 }
             }
@@ -711,11 +819,17 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
 
     float sw_lo[k_n_tiles];
     float sw_hi[k_n_tiles];
+    float sw_lo_u[k_pair ? k_n_tiles : 1];
+    float sw_hi_u[k_pair ? k_n_tiles : 1];
 #pragma unroll
     for (int nt = 0; nt < k_n_tiles; ++nt) {
         const int c0 = bn * k_bn + warp_n + nt * 8 + gth_e * 2;
         sw_lo[nt] = (c0 < n) ? __ldg(w_scales + c0) : 0.0f;
         sw_hi[nt] = (c0 + 1 < n) ? __ldg(w_scales + c0 + 1) : 0.0f;
+        if constexpr (k_pair) {
+            sw_lo_u[nt] = (c0 < n) ? __ldg(w_scales2 + c0) : 0.0f;
+            sw_hi_u[nt] = (c0 + 1 < n) ? __ldg(w_scales2 + c0 + 1) : 0.0f;
+        }
     }
 
 #pragma unroll
@@ -729,12 +843,22 @@ w8a8_gemm_bf16_s8tc_kernel(const uint8_t* __restrict__ x_i8, int ldx,
 #pragma unroll
         for (int nt = 0; nt < k_n_tiles; ++nt) {
             const int lc0 = warp_n + nt * 8 + gth_e * 2;
-            const uint32_t p0 =
-                pack_bf16x2(static_cast<float>(acc[mt][nt][0]) * (sx0 * sw_lo[nt]),
-                            static_cast<float>(acc[mt][nt][1]) * (sx0 * sw_hi[nt]));
-            const uint32_t p1 =
-                pack_bf16x2(static_cast<float>(acc[mt][nt][2]) * (sx1 * sw_lo[nt]),
-                            static_cast<float>(acc[mt][nt][3]) * (sx1 * sw_hi[nt]));
+            float y00 = static_cast<float>(acc[0][mt][nt][0]) * (sx0 * sw_lo[nt]);
+            float y01 = static_cast<float>(acc[0][mt][nt][1]) * (sx0 * sw_hi[nt]);
+            float y10 = static_cast<float>(acc[0][mt][nt][2]) * (sx1 * sw_lo[nt]);
+            float y11 = static_cast<float>(acc[0][mt][nt][3]) * (sx1 * sw_hi[nt]);
+            if constexpr (k_pair) {
+                const float u00 = static_cast<float>(acc[1][mt][nt][0]) * (sx0 * sw_lo_u[nt]);
+                const float u01 = static_cast<float>(acc[1][mt][nt][1]) * (sx0 * sw_hi_u[nt]);
+                const float u10 = static_cast<float>(acc[1][mt][nt][2]) * (sx1 * sw_lo_u[nt]);
+                const float u11 = static_cast<float>(acc[1][mt][nt][3]) * (sx1 * sw_hi_u[nt]);
+                y00 = (y00 / (1.0f + __expf(-y00))) * u00;
+                y01 = (y01 / (1.0f + __expf(-y01))) * u01;
+                y10 = (y10 / (1.0f + __expf(-y10))) * u10;
+                y11 = (y11 / (1.0f + __expf(-y11))) * u11;
+            }
+            const uint32_t p0 = pack_bf16x2(y00, y01);
+            const uint32_t p1 = pack_bf16x2(y10, y11);
             *reinterpret_cast<uint32_t*>(smem_y + lr0 * k_epi_stride + lc0) = p0;
             *reinterpret_cast<uint32_t*>(smem_y + lr1 * k_epi_stride + lc0) = p1;
         }
@@ -817,7 +941,7 @@ void launch_w8a8_s8tc_cfg(int ctas, const uint8_t* x, const uint8_t* w_tiles, ui
     }
     fn<<<static_cast<unsigned>(ctas), k_threads, k_smem_bytes, stream>>>(
         x, args.ldx, w_tiles, args.x_scales, args.w->int8_row_scales, y, args.ldy, args.m,
-        args.w->rows, args.w->cols);
+        args.w->rows, args.w->cols, nullptr, nullptr);
 }
 
 template <weights::DenseFormat k_fmt>
@@ -874,6 +998,23 @@ void launch_w8a8_gemm_s8tc_fmt(const W8A8GemmS8tc& args, const gpu::Facts& facts
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int k_bm, int k_bn, int k_bk, int k_wm, int k_wn, int k_stages, int k_min_ctas,
+          weights::DenseFormat k_fmt>
+void launch_w8a8_pair_cfg(int ctas, const uint8_t* x, const uint8_t* w_gate,
+                          const uint8_t* w_up, uint16_t* y, const W8A8GemmGateUp& args,
+                          Stream stream) {
+    constexpr int k_smem_bytes = k_stages * (k_bm + 2 * k_bn) * k_bk;
+    constexpr int k_threads = k_wm * k_wn * 32;
+    auto fn = w8a8_gemm_bf16_s8tc_kernel<k_bm, k_bn, k_bk, k_wm, k_wn, k_stages, k_min_ctas,
+                                         k_fmt, true>;
+    if constexpr (k_smem_bytes > 32768) {
+        set_dynamic_smem_once(fn, k_smem_bytes);
+    }
+    fn<<<static_cast<unsigned>(ctas), k_threads, k_smem_bytes, stream>>>(
+        x, args.ldx, w_gate, args.x_scales, args.gate->int8_row_scales, y, args.ldy, args.m,
+        args.gate->rows, args.gate->cols, w_up, args.up->int8_row_scales);
+}
+
 bool s8tc_w8a8_format_supported(weights::DenseFormat fmt) noexcept {
     switch (fmt) {
         case weights::DenseFormat::q4_k:
@@ -912,10 +1053,17 @@ void w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stream) {
 
 bool supports_w8a8_gemm_s8tc(const weights::Dense& w, int m, int ldy,
                              const gpu::Facts& facts) noexcept {
-    if (facts.cc_major < 8 || m <= 0 || w.layout != weights::DenseLayout::s8tc_16x32 ||
-        w.row_map != nullptr || w.int8_row_scales == nullptr || w.data == nullptr ||
-        w.rows <= 0 || w.cols < 64 || (w.cols % 64) != 0 || ldy < w.rows ||
+    if (facts.cc_major < 8 || m <= 0 || w.data == nullptr || w.rows <= 0 || w.cols < 64 ||
+        (w.cols % 64) != 0 || ldy < w.rows ||
         (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) {
+        return false;
+    }
+    if (w.format == weights::DenseFormat::iq4_xs) {
+        return w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+               w.int8_row_scales != nullptr && (w.cols % 256) == 0;
+    }
+    if (w.layout != weights::DenseLayout::s8tc_16x32 || w.row_map != nullptr ||
+        w.int8_row_scales == nullptr) {
         return false;
     }
     return s8tc_w8a8_format_supported(w.format);
@@ -939,9 +1087,78 @@ void w8a8_gemm_s8tc(const W8A8GemmS8tc& args, const gpu::Facts& facts, Stream st
         case weights::DenseFormat::q6_k:
             launch_w8a8_gemm_s8tc_fmt<weights::DenseFormat::q6_k>(args, facts, stream);
             break;
+        case weights::DenseFormat::iq4_xs:
+            launch_w8a8_gemm_s8tc_fmt<weights::DenseFormat::iq4_xs>(args, facts, stream);
+            break;
         default:
             SEPPIA_CHECK(false, "dense::w8a8_gemm_s8tc: unsupported format");
     }
+}
+
+bool supports_w8a8_gemm_gate_up(const weights::Dense& gate, const weights::Dense& up, int m,
+                                int ldy, const gpu::Facts& facts) noexcept {
+    if (facts.cc_major < 8 || m <= 0 || gate.format != weights::DenseFormat::iq4_xs ||
+        up.format != weights::DenseFormat::iq4_xs ||
+        gate.layout != weights::DenseLayout::row_major ||
+        up.layout != weights::DenseLayout::row_major || gate.row_map != nullptr ||
+        up.row_map != nullptr || gate.data == nullptr || up.data == nullptr ||
+        gate.int8_row_scales == nullptr || up.int8_row_scales == nullptr ||
+        gate.rows != up.rows || gate.cols != up.cols || gate.rows <= 0 || gate.cols < 256 ||
+        (gate.cols % 256) != 0 || ldy < gate.rows) {
+        return false;
+    }
+    return (reinterpret_cast<std::uintptr_t>(gate.data) & 15u) == 0u &&
+           (reinterpret_cast<std::uintptr_t>(up.data) & 15u) == 0u;
+}
+
+void w8a8_gemm_gate_up(const W8A8GemmGateUp& args, const gpu::Facts& facts, Stream stream) {
+    SEPPIA_CHECK(args.m > 0 && args.gate != nullptr && args.up != nullptr,
+                 "dense::w8a8_gemm_gate_up: invalid arguments");
+    SEPPIA_CHECK(supports_w8a8_gemm_gate_up(*args.gate, *args.up, args.m, args.ldy, facts),
+                 "dense::w8a8_gemm_gate_up: unsupported descriptor or shape");
+    SEPPIA_CHECK(args.x_i8 != nullptr && args.x_scales != nullptr && args.y_bf16 != nullptr,
+                 "dense::w8a8_gemm_gate_up: null pointer");
+    SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(args.x_i8) & 15u) == 0u,
+                 "dense::w8a8_gemm_gate_up: x_i8 must be 16-byte aligned");
+    const auto* x = static_cast<const uint8_t*>(args.x_i8);
+    const auto* wg = static_cast<const uint8_t*>(args.gate->data);
+    const auto* wu = static_cast<const uint8_t*>(args.up->data);
+    auto* y = static_cast<uint16_t*>(args.y_bf16);
+    const int m = args.m;
+    const int n = args.gate->rows;
+    const int sms = facts.sms > 0 ? facts.sms : 80;
+    auto wave_cost = [&](int bm, int bn, int ctas_per_sm, double eff) {
+        const int gm = (m + bm - 1) / bm;
+        const int gn = (n + bn - 1) / bn;
+        const int ctas = gm * gn;
+        const int cap = sms * ctas_per_sm;
+        const int full = ctas / cap;
+        const int rem = ctas - full * cap;
+        const double area = static_cast<double>(bm) * bn / (128.0 * 128.0);
+        double t = static_cast<double>(full) * (area * ctas_per_sm);
+        if (rem > 0) {
+            const int per_sm = (rem + sms - 1) / sms;
+            t += area * per_sm;
+        }
+        return t * eff;
+    };
+    const double c128x128 = wave_cost(128, 128, 1, 1.00);
+    const double c128x64 = wave_cost(128, 64, 2, 1.10);
+    const double c64x64 = wave_cost(64, 64, 2, 1.20);
+    const int ctas_128x128 = ((m + 127) / 128) * ((n + 127) / 128);
+    const int ctas_128x64 = ((m + 127) / 128) * ((n + 63) / 64);
+    const int ctas_64x64 = ((m + 63) / 64) * ((n + 63) / 64);
+    if (c128x128 <= c128x64 && c128x128 <= c64x64) {
+        launch_w8a8_pair_cfg<128, 128, 64, 2, 4, 3, 1, weights::DenseFormat::iq4_xs>(
+            ctas_128x128, x, wg, wu, y, args, stream);
+    } else if (c128x64 <= c64x64) {
+        launch_w8a8_pair_cfg<128, 64, 64, 4, 2, 4, 1, weights::DenseFormat::iq4_xs>(
+            ctas_128x64, x, wg, wu, y, args, stream);
+    } else {
+        launch_w8a8_pair_cfg<64, 64, 64, 2, 2, 4, 2, weights::DenseFormat::iq4_xs>(
+            ctas_64x64, x, wg, wu, y, args, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::kernels::dense

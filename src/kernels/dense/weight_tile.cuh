@@ -633,6 +633,50 @@ struct WeightTile<weights::DenseFormat::iq4_xs>
 };
 
 template <>
+struct WeightTile<weights::DenseFormat::iq3_s>
+    : BlockTileBase<WeightTile<weights::DenseFormat::iq3_s>, k_qk_iq3_s> {
+
+    struct BlockState {
+        const uint8_t* qs;
+        const uint8_t* qh;
+        const uint8_t* signs;
+        const uint8_t* scales;
+        float d;
+    };
+
+    __device__ __forceinline__ static BlockState load_block(const weights::Dense& w, int phys_row,
+                                                            int block_idx) {
+        const uint8_t* ptr = block_ptr<BlockIQ3_S>(w, phys_row, block_idx, k_block_k);
+        return BlockState{ptr + 2, ptr + 66, ptr + 74, ptr + 106,
+                          quant_f16_to_f32(load_u16_unaligned(ptr))};
+    }
+
+    __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,
+                                                       float (&out)[8]) {
+        const int ib = sub_k >> 5;
+        const int l = (sub_k & 31) >> 3;
+        const int scb = __ldg(st.scales + (ib >> 1));
+        const int s = (ib & 1) ? (scb >> 4) : (scb & 0x0F);
+        const float dl = st.d * static_cast<float>(1 + 2 * s);
+        const uint8_t qh = __ldg(st.qh + ib);
+        const int idx0 = static_cast<int>(__ldg(st.qs + ib * 8 + 2 * l)) |
+                         (((qh >> (2 * l)) & 1) << 8);
+        const int idx1 = static_cast<int>(__ldg(st.qs + ib * 8 + 2 * l + 1)) |
+                         (((qh >> (2 * l + 1)) & 1) << 8);
+        const uint32_t g0 = __ldg(&k_iq3s_grid[idx0]);
+        const uint32_t g1 = __ldg(&k_iq3s_grid[idx1]);
+        const uint8_t sg = __ldg(st.signs + ib * 4 + l);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int v0 = static_cast<int>((g0 >> (8 * j)) & 0xFFu);
+            const int v1 = static_cast<int>((g1 >> (8 * j)) & 0xFFu);
+            out[j] = dl * static_cast<float>((sg & (1u << j)) ? -v0 : v0);
+            out[4 + j] = dl * static_cast<float>((sg & (1u << (j + 4))) ? -v1 : v1);
+        }
+    }
+};
+
+template <>
 struct WeightTile<weights::DenseFormat::mxfp4>
     : BlockTileBase<WeightTile<weights::DenseFormat::mxfp4>, k_qk_mxfp4> {
 
@@ -768,6 +812,7 @@ void dispatch_quant_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
         case F::q6_k:   fn(std::integral_constant<F, F::q6_k>{}); break;
         case F::iq4_nl: fn(std::integral_constant<F, F::iq4_nl>{}); break;
         case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::iq3_s:  fn(std::integral_constant<F, F::iq3_s>{}); break;
         case F::mxfp4:  fn(std::integral_constant<F, F::mxfp4>{}); break;
         default: SEPPIA_CHECK(false, err);
     }

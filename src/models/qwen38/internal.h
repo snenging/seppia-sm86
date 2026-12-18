@@ -23,6 +23,7 @@
 
 #include <cuda_bf16.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -70,13 +71,32 @@ struct LayerWeights {
     MlpWeights mlp{};
 };
 
+struct MtpWeights {
+    bool present = false;
+    const float* enorm = nullptr;
+    const float* hnorm = nullptr;
+    const float* shared_head_norm = nullptr;
+    const float* attn_norm = nullptr;
+    const float* post_norm = nullptr;
+    weights::Dense eh_proj{};
+    AttnWeights attn{};
+    MlpWeights mlp{};
+};
+
 struct Weights {
     std::vector<cuda::DeviceBuffer> bufs;
     weights::Dense embed{};
     weights::Dense lm_head{};
     const float* final_norm = nullptr;
     std::vector<LayerWeights> layers;
+    MtpWeights mtp{};
     std::size_t total_bytes = 0;
+    bool hadamard = false;
+    bool had_gdn_perm = false;
+    bool had_inv_embed = false;
+    const float* had_signs5120 = nullptr;
+    const float* had_signs6144 = nullptr;
+    const float* had_signs17408 = nullptr;
 };
 
 std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, const ModelConfig& cfg,
@@ -107,14 +127,38 @@ class Qwen38Engine final : public Engine {
 
   private:
     void forward(const int32_t* token_ids_dev, int tokens, int pos0, bool want_logits,
-                 int logits_row, bool pos_dev_mode = false);
+                 int logits_row, bool pos_dev_mode = false, uint16_t* taps = nullptr,
+                 float* all_logits = nullptr, bool spec_verify = false);
+    void forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tokens, int pos0,
+                     bool want_logits, int logits_row, bool pos_dev_mode, uint16_t* taps,
+                     float* all_logits, bool spec_verify);
+    std::size_t measure_prefill_arena_bytes(int chunk_tokens, int kv_limit);
     void gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int tokens,
-                   nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> out);
+                   nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> out,
+                   bool verify = false, int x_q8_slot = -1);
     void full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_i, int tokens, int pos0,
                          bool pos_dev_mode, nn::Tensor<const __nv_bfloat16> x,
-                         nn::Tensor<__nv_bfloat16> out);
+                         nn::Tensor<__nv_bfloat16> out, bool spec_verify = false,
+                         int x_q8_slot = -1);
+    void commit_gdn_state(int keep_rows);
+    void seal_step_all_layers(int m, cudaStream_t stream) const;
     void mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
-                   nn::Tensor<__nv_bfloat16> h);
+                   nn::Tensor<__nv_bfloat16> h, int x_q8_slot = -1);
+
+    // Native Qwen3.5/3.8 embedded MTP (blk.<layers>.nextn.*) draft path.
+    void mtp_forward_batch(const int32_t* token_ids_dev, int tokens, int pos0,
+                           const __nv_bfloat16* hidden_in_dev, bool pack_only,
+                           __nv_bfloat16* out_last_hidden);
+    void mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tokens, int pos0,
+                               const __nv_bfloat16* hidden_in_dev, bool pack_only,
+                               __nv_bfloat16* out_last_hidden);
+    int32_t mtp_argmax_row(const __nv_bfloat16* hidden_row);
+    void mtp_note_prompt(const int32_t* tokens, int n, const uint16_t* taps, int start_pos);
+    void mtp_propose(int32_t anchor_token, int token_pos);
+    void mtp_advance(const int32_t* committed_tokens, int keep_rows,
+                     const uint16_t* verified_taps);
+    void mtp_draft_recursive(int32_t first_draft, int start_hidden_slot);
+    void mtp_reset();
     int device_index_ = 0;
     gpu::Facts facts_{};
     gpu::Profile profile_{};
@@ -130,6 +174,11 @@ class Qwen38Engine final : public Engine {
 
     std::vector<void*> kv_k_;
     std::vector<void*> kv_v_;
+    std::vector<void*> kv_aux_;
+    std::vector<void*> kv_k_sink_;
+    std::vector<void*> kv_v_sink_;
+    std::vector<void*> kv_k_win_;
+    std::vector<void*> kv_v_win_;
     std::vector<cuda::DeviceBuffer> kv_bufs_;
     std::size_t kv_bytes_total_ = 0;
 
@@ -139,6 +188,8 @@ class Qwen38Engine final : public Engine {
 
     cuda::DeviceBuffer decode_arena_;
     cuda::DeviceBuffer prefill_arena_;
+    cuda::DeviceBuffer prefill_unpack_cache_;
+    int prefill_unpack_tokens_ = 0;
     cuda::DeviceBuffer dev_tokens_;
     cuda::DeviceBuffer dev_logits_;
     cuda::DeviceBuffer dev_out_token_;
@@ -155,6 +206,38 @@ class Qwen38Engine final : public Engine {
     models::PenaltyBuf penalty_buf_{};
     int32_t* host_token_ = nullptr;
     double ready_s_ = 0.0;
+
+    // Optional DFlash2 speculative decoding state (draft block verification).
+    std::unique_ptr<draft::Drafter> drafter_;
+    int num_taps_ = 0;
+    std::array<int, k_layers> tap_slot_{};
+    cuda::DeviceBuffer taps_prompt_dev_;
+    cuda::DeviceBuffer taps_verify_dev_;
+    cuda::DeviceBuffer verify_logits_;
+    cuda::DeviceBuffer gdn_stash_qkv_;
+    cuda::DeviceBuffer gdn_stash_a_;
+    cuda::DeviceBuffer gdn_stash_b_;
+    cuda::DeviceBuffer gdn_commit_tmp_;
+    cuda::PinnedHost spec_count_host_;
+    cuda::PinnedHost spec_tokens_host_;
+    cuda::PinnedHost spec_argmax_host_;
+    cuda::PinnedHost spec_batch_host_;
+
+    // Optional native embedded MTP speculative decoding state.
+    bool native_mtp_ = false;
+    int mtp_draft_max_ = 7;
+    int mtp_committed_pos_ = 0;
+    int mtp_draft_count_ = 0;
+    std::array<int32_t, 8> mtp_draft_host_{};
+    cuda::DeviceBuffer mtp_k_buf_;
+    cuda::DeviceBuffer mtp_v_buf_;
+    cuda::DeviceBuffer mtp_hidden_stage_;
+    cuda::DeviceBuffer mtp_pending_h_;
+    cuda::DeviceBuffer mtp_h_buf_a_;
+    cuda::DeviceBuffer mtp_h_buf_b_;
+    cuda::DeviceBuffer mtp_tokens_stage_;
+    cuda::DeviceBuffer mtp_argmax_dev_;
+    cuda::PinnedHost mtp_argmax_host_;
 };
 
 std::unique_ptr<Engine> open_engine(const Options& options);

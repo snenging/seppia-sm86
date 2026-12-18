@@ -246,4 +246,8 @@ void rms_norm_gated_silu(const __nv_bfloat16* x, const __nv_bfloat16* z, const f
                          int rows, int head_dim, float eps, __nv_bfloat16* out,
                          cudaStream_t stream);
 
+void rms_norm_gated_silu_q8(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
+                            int rows, int head_dim, float eps, __nv_bfloat16* out,
+                            int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
+
 }  // namespace seppia::kernels::gdn

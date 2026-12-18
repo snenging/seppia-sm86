@@ -76,9 +76,26 @@ constexpr ModelConfig default_config() noexcept {
     };
 }
 
-// All-VRAM KV formats supported by the generic GQA attention kernels (no SealKV yet).
+// All-VRAM KV formats supported by the generic GQA attention kernels (incl. SealKV).
 constexpr kv::Format resolve_kv_format(kv::Format requested) noexcept {
-    if (requested == kv::Format::bf16) return kv::Format::bf16;
+    switch (requested) {
+        case kv::Format::bf16:
+        case kv::Format::fp8:
+        case kv::Format::seal4:
+        case kv::Format::seal42:
+        case kv::Format::seal3:
+        case kv::Format::seal2:
+            return requested;
+        case kv::Format::int8:
+        case kv::Format::k8v4:
+            return kv::Format::fp8;
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+            return kv::Format::seal4;
+        case kv::Format::tq3:
+            return kv::Format::seal3;
+    }
     return kv::Format::fp8;
 }
 

@@ -381,6 +381,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/gemv_silu.cu
     src/kernels/dense/gemv_swiglu.cu
     src/kernels/dense/gemv_topk.cu
+    src/kernels/dense/iq_ext.cu
+    src/kernels/dense/hadamard.cu
     src/kernels/dense/mix.cu
     src/kernels/dense/mix_fused_l2.cu
     src/kernels/dense/mx_decode.cu

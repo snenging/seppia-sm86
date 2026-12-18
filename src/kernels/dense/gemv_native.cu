@@ -916,6 +916,10 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
           const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && out, "dense::head: null argument");
     validate_weight(w, k_h, true);
+    if (is_iq_ext_format(w.format)) {
+        head_iq_ext(w, m, x_bf16, out, stream);
+        return;
+    }
     if (!is_native_format(w.format)) {
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =

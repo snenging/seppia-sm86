@@ -35,6 +35,8 @@ void layer_norm(const float* x, const float* weight, const float* bias, int rows
                 cudaStream_t stream);
 
 void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count, cudaStream_t stream);
+void add_rms_norm(__nv_bfloat16* dst, const __nv_bfloat16* mix, const float* weight, int rows,
+                  int cols, float eps, __nv_bfloat16* out, cudaStream_t stream);
 void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cudaStream_t stream);
 void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream);
 void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream);

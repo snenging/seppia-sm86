@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -67,6 +68,9 @@ struct DraftView {
     const void* compact_q4_dev = nullptr;
     int compact_q4_prefix_vocab = 0;
     bool tree_mode = false;
+    int32_t* dbg_cand = nullptr;
+    float* dbg_unary = nullptr;
+    uint16_t* dbg_stages = nullptr;
 };
 
 struct CommitView {
@@ -94,6 +98,21 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
     if (kernels::supports_int4_gemv(lin.w, x.rows) && !lin.has_bias()) {
         if (!c.is_measuring()) {
             kernels::int4_gemv_bf16(x.data, x.rows, lin.w, y.data, false, c.stream);
+        }
+        return;
+    }
+    // Rows 9..127 would otherwise fall into nn::Linear's bf16 dequant fallback (staging the
+    // whole int4 matrix as bf16). Run them as ceil(rows/8) int4 GEMV passes instead.
+    if (!lin.has_bias() && x.rows > 8 && x.rows < 128 &&
+        kernels::supports_int4_gemv(lin.w, 8)) {
+        if (!c.is_measuring()) {
+            const int k = lin.in_features();
+            for (int r0 = 0; r0 < x.rows; r0 += 8) {
+                const int n = std::min(8, x.rows - r0);
+                kernels::int4_gemv_bf16(x.data + static_cast<std::size_t>(r0) * k, n, lin.w,
+                                        y.data + static_cast<std::size_t>(r0) * lin.out_features(),
+                                        false, c.stream);
+            }
         }
         return;
     }
@@ -196,6 +215,15 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
 
     auto residual = c.alloc<__nv_bfloat16>(blk, hidden);
     auto h = c.alloc<__nv_bfloat16>(blk, hidden);
+    const std::size_t dbg_slot_elems = static_cast<std::size_t>(blk) * static_cast<std::size_t>(hidden);
+    const int dbg_extra_base = cfg.num_layers + 1;
+    auto dbg_snap = [&](int slot, const void* src, std::size_t nbytes) {
+        if (!c.is_measuring() && v.dbg_stages != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                v.dbg_stages + static_cast<std::size_t>(slot) * dbg_slot_elems, src, nbytes,
+                cudaMemcpyDeviceToDevice, c.stream));
+        }
+    };
 
     if (v.embed_stage_dev != nullptr) {
         if (!c.is_measuring()) {
@@ -212,7 +240,9 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     } else {
         v.embed.forward(c, v.params ? v.params->block_ids : nullptr, blk, residual);
     }
+    dbg_snap(0, residual.data, dbg_slot_elems * sizeof(uint16_t));
     v.layers[0].input_norm.forward(c, residual, h);
+    dbg_snap(dbg_extra_base + 0, h.data, dbg_slot_elems * sizeof(uint16_t));
 
     for (int l = 0; l < cfg.num_layers; ++l) {
         const LayerWeights& ly = v.layers[static_cast<std::size_t>(l)];
@@ -224,11 +254,16 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             auto h_in = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(blk, hidden) : h;
             if (conv_taps > 0) {
                 linear_forward(ly.attn_conv_proj, c, h, conv_coeffs);
+                if (l == 0)
+                    dbg_snap(dbg_extra_base + 1, conv_coeffs.data,
+                             static_cast<std::size_t>(blk) * static_cast<std::size_t>(conv_proj_out) *
+                                 sizeof(uint16_t));
                 if (!c.is_measuring()) {
                     kernels::grouped_conv(h.data, conv_coeffs.data, ly.attn_conv_base, h_in.data,
                                           blk, hidden, blk, conv_taps, conv_group, conv_proj_out, 0,
                                           false, c.stream);
                 }
+                if (l == 0) dbg_snap(dbg_extra_base + 2, h_in.data, dbg_slot_elems * sizeof(uint16_t));
             }
 
             auto attn_out = c.alloc<__nv_bfloat16>(blk, q_dim);
@@ -250,6 +285,17 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                                      cfg.num_attention_heads, cfg.num_kv_heads,
                                                      cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta,
                                                      &v.params->prefix_len, 0, c.stream);
+                        if (l == 0) {
+                            dbg_snap(dbg_extra_base + 3, q.data,
+                                     static_cast<std::size_t>(blk) * static_cast<std::size_t>(q_dim) *
+                                         sizeof(uint16_t));
+                            dbg_snap(dbg_extra_base + 4, k.data,
+                                     static_cast<std::size_t>(blk) * static_cast<std::size_t>(kv_dim) *
+                                         sizeof(uint16_t));
+                            dbg_snap(dbg_extra_base + 5, v_blk.data,
+                                     static_cast<std::size_t>(blk) * static_cast<std::size_t>(kv_dim) *
+                                         sizeof(uint16_t));
+                        }
                     }
                 }
                 if (!c.is_measuring()) {
@@ -259,12 +305,17 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                              &v.params->prefix_len, 0, v.ring_slots, sliding,
                                              cfg.is_causal, c.stream,
                                              static_cast<float*>(attn_ws.data), attn_ws.bytes);
+                    if (l == 0)
+                        dbg_snap(dbg_extra_base + 6, attn_out.data,
+                                 static_cast<std::size_t>(blk) * static_cast<std::size_t>(q_dim) *
+                                     sizeof(uint16_t));
                 }
             }
 
             if (conv_taps > 0) {
                 auto o_out = c.alloc<__nv_bfloat16>(blk, hidden);
                 linear_forward(ly.o_proj, c, attn_out, o_out);
+                if (l == 0) dbg_snap(dbg_extra_base + 7, o_out.data, dbg_slot_elems * sizeof(uint16_t));
                 if (!c.is_measuring()) {
                     kernels::grouped_conv_add_norm(
                         o_out.data, conv_coeffs.data,
@@ -277,6 +328,10 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 linear_add_to(ly.o_proj, c, attn_out, residual);
                 ly.post_attn_norm.forward(c, residual, h);
             }
+        }
+        if (l == 0) {
+            dbg_snap(dbg_extra_base + 8, residual.data, dbg_slot_elems * sizeof(uint16_t));
+            dbg_snap(dbg_extra_base + 9, h.data, dbg_slot_elems * sizeof(uint16_t));
         }
 
         const __nv_bfloat16* next_norm_w =
@@ -315,6 +370,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 }
             }
         }
+        dbg_snap(l + 1, residual.data, dbg_slot_elems * sizeof(uint16_t));
     }
     auto pred_hidden = cfg.shift_label ? h.slice(0, num_pred) : h.slice(1, num_pred);
 
@@ -418,7 +474,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream, hw.row_map);
             }
-        } else if (kernels::supports_q6k_lm_head_topk(hw, num_pred, top_k)) {
+        } else if (std::getenv("SEPPIA_DFLASH2_GENERIC_HEAD") == nullptr &&
+                   kernels::supports_q6k_lm_head_topk(hw, num_pred, top_k)) {
             const int n_blocks = q6k_topk_blocks(v.valid_vocab);
             const int n_q8_blocks = hidden >> 5;
             auto q8_qs = c.alloc<int32_t>(num_pred, n_q8_blocks * 8);
@@ -475,6 +532,14 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     }
 
     auto h_sel = c.alloc<__nv_bfloat16>(num_pred, rank);
+    if (!c.is_measuring() && v.dbg_cand != nullptr) {
+        const std::size_t dbg_bytes = static_cast<std::size_t>(num_pred) *
+                                      static_cast<std::size_t>(top_k) * sizeof(int32_t);
+        CUDA_CHECK(cudaMemcpyAsync(v.dbg_cand, cand_ids.data, dbg_bytes,
+                                   cudaMemcpyDeviceToDevice, c.stream));
+        CUDA_CHECK(cudaMemcpyAsync(v.dbg_unary, unary_logits.data, dbg_bytes,
+                                   cudaMemcpyDeviceToDevice, c.stream));
+    }
     linear_forward(v.selector_proj, c, pred_hidden, h_sel);
     if (!c.is_measuring()) {
         const float post_cap = (cfg.softcap_mode == SoftcapMode::after_correction)
@@ -1202,11 +1267,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                      "dflash2: unexpected EXL3 draft scratch inflation");
     }
     std::size_t commit_ws = 0;
-    for (int cw : {1, 8, 9, 255, k_ctx_chunk_rows}) {
-        if (cw <= k_ctx_chunk_rows) {
-            commit_ws =
-                std::max(commit_ws, measure_commit_scratch_bytes(cfg_, weight_format_, cw));
-        }
+    // commit_taps_only replays <=64-row chunks, so scratch never needs 128+ row staging.
+    for (int cw : {1, 8, 9, 64}) {
+        commit_ws = std::max(commit_ws, measure_commit_scratch_bytes(cfg_, weight_format_, cw));
     }
     scratch_bytes_ = std::max(draft_ws, commit_ws);
 
@@ -1480,6 +1543,19 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     fingerprint_hash_ = fp;
 
+    if (std::getenv("QWEN38_SPEC_DEBUG") != nullptr) {
+        dbg_rows_ = max_tokens_;
+        dbg_k_ = cfg_.selector_top_k;
+        const std::size_t n = static_cast<std::size_t>(dbg_rows_) *
+                              static_cast<std::size_t>(dbg_k_);
+        dbg_cand_buf_ = cuda::DeviceBuffer(n * sizeof(int32_t));
+        dbg_unary_buf_ = cuda::DeviceBuffer(n * sizeof(float));
+        dbg_stage_buf_ = cuda::DeviceBuffer(
+            static_cast<std::size_t>(cfg_.num_layers + 11) *
+            static_cast<std::size_t>(cfg_.block_size) *
+            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(uint16_t));
+    }
+
     if (use_cuda_graphs_) ensure_graph(stream);
     drain_guard.armed = false;
 
@@ -1516,6 +1592,31 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 }
 
 DFlash2::~DFlash2() noexcept { cuda::drain_teardown(last_stream_); }
+
+bool DFlash2::debug_dump_last(DebugProposal& out, Stream stream) const {
+    if (dbg_rows_ <= 0 || dbg_cand_buf_.data() == nullptr) return false;
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::size_t n = static_cast<std::size_t>(dbg_rows_) * static_cast<std::size_t>(dbg_k_);
+    out.rows = dbg_rows_;
+    out.k = dbg_k_;
+    out.ids.resize(n);
+    out.unary.resize(n);
+    CUDA_CHECK(cudaMemcpy(out.ids.data(), dbg_cand_buf_.data(), n * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(out.unary.data(), dbg_unary_buf_.data(), n * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    out.tokens.resize(static_cast<std::size_t>(dbg_rows_), -1);
+    CUDA_CHECK(cudaMemcpy(out.tokens.data(), params_dev_->draft_tokens,
+                          static_cast<std::size_t>(dbg_rows_) * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    const std::size_t stage_n = static_cast<std::size_t>(cfg_.num_layers + 11) *
+                                static_cast<std::size_t>(cfg_.block_size) *
+                                static_cast<std::size_t>(cfg_.hidden_size);
+    out.stages.resize(stage_n);
+    CUDA_CHECK(cudaMemcpy(out.stages.data(), dbg_stage_buf_.data(), stage_n * sizeof(uint16_t),
+                          cudaMemcpyDeviceToHost));
+    return true;
+}
 
 draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     draft::Proposal p{};
@@ -1842,6 +1943,11 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode) const {
         dv.compact_q4_prefix_vocab = st.hot_offset;
     }
     dv.tree_mode = tree_mode;
+    if (dbg_rows_ > 0 && dbg_k_ > 0) {
+        dv.dbg_cand = static_cast<int32_t*>(dbg_cand_buf_.data());
+        dv.dbg_unary = static_cast<float*>(dbg_unary_buf_.data());
+        dv.dbg_stages = static_cast<uint16_t*>(dbg_stage_buf_.data());
+    }
     run_draft_graph(dv, c);
     if (!c.is_measuring()) {
         SEPPIA_CHECK(c.total_bytes() <= scratch_bytes_,
@@ -1951,8 +2057,8 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
     };
 
     constexpr int k_small_graph_commit_max_rows = 64;
-    for (int off = skip; off < rows; off += k_ctx_chunk_rows) {
-        const int n = std::min(k_ctx_chunk_rows, rows - off);
+    for (int off = skip; off < rows; off += k_small_graph_commit_max_rows) {
+        const int n = std::min(k_small_graph_commit_max_rows, rows - off);
         if (use_cuda_graphs_ && graph_ready_ && n <= k_small_graph_commit_max_rows) {
             replay_small_graphed(off, n);
             continue;
@@ -2307,6 +2413,32 @@ bool DFlash2::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream strea
     ckpt_ctx_meta_.assign(ctx_tokens.begin(), ctx_tokens.end());
     has_checkpoint_ = true;
     return true;
+}
+
+std::string DFlash2::debug_ring_stats(Stream stream) const {
+    (void)stream;
+    const int kv_dim = cfg_.kv_dim();
+    const std::size_t layer_kv_elems =
+        static_cast<std::size_t>(ring_slots_) * static_cast<std::size_t>(kv_dim);
+    std::string out = "kv_dim=" + std::to_string(kv_dim) + " slots=" +
+                      std::to_string(ring_slots_) + " len=" + std::to_string(length_);
+    for (int slot : {0, 1, 5}) {
+        if (slot >= length_ || slot >= ring_slots_) continue;
+        uint16_t buf[8];
+        const auto* k_base = reinterpret_cast<const uint16_t*>(kv_ring_base_) +
+                             static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim);
+        CUDA_CHECK(cudaMemcpy(buf, k_base, sizeof(buf), cudaMemcpyDeviceToHost));
+        std::string s = " k[" + std::to_string(slot) + "]=";
+        for (int i = 0; i < 4; ++i) {
+            float f = 0.0f;
+            const uint32_t bits = static_cast<uint32_t>(buf[i]) << 16;
+            std::memcpy(&f, &bits, 4);
+            s += std::to_string(f) + ",";
+        }
+        out += s;
+    }
+    (void)layer_kv_elems;
+    return out;
 }
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

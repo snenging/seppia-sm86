@@ -672,14 +672,14 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
 }
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
+    bool is_qwen38 = false;
     try {
         const models::DetectedModel detected = models::detect_model(options.model_path);
-        if (detected.family == models::ArchFamily::qwen38) {
-            return models::qwen38::open_engine(options);
-        }
+        is_qwen38 = (detected.family == models::ArchFamily::qwen38);
     } catch (...) {
         // Fall through to the existing LiveEngine path.
     }
+    if (is_qwen38) return models::qwen38::open_engine(options);
     return std::make_unique<LiveEngine>(options);
 }
 

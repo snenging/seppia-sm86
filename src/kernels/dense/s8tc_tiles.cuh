@@ -76,6 +76,35 @@ struct alignas(16) S8tcTileIQ4_XS {
 };
 static_assert(sizeof(S8tcTileIQ4_XS) == 320);
 
+// Compact IQ3_S tile: 16 rows x 32 cols. Per row per 32-block: 8 qs bytes, 1 qh byte,
+// 4 sign bytes, 1 float scale -> 272 bytes (= 4.25 bits/weight).
+struct alignas(16) S8tcTileIQ3_S {
+    uint2 qs[16];
+    uint8_t qh[16];
+    uint8_t signs[16][4];
+    float d[16];
+};
+static_assert(sizeof(S8tcTileIQ3_S) == 272);
+
+__device__ __forceinline__ uint32_t iq3s_tile_word(const S8tcTileIQ3_S* t, int row, int gq) {
+    const uint2 q = __ldg(&t->qs[row]);
+    const uint32_t qbyte =
+        (gq < 4) ? ((q.x >> (8 * gq)) & 0xFFu) : ((q.y >> (8 * (gq - 4))) & 0xFFu);
+    const uint32_t qh = static_cast<uint32_t>(__ldg(&t->qh[row]));
+    const int idx = static_cast<int>(qbyte | (((qh >> gq) & 1u) << 8));
+    const uint32_t signbyte = static_cast<uint32_t>(__ldg(&t->signs[row][gq >> 1]));
+    const uint32_t sg = (signbyte >> (4 * (gq & 1))) & 0x0Fu;
+    const uint32_t gv = __ldg(&k_iq3s_grid[idx]);
+    uint32_t word = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int v = static_cast<int>((gv >> (8 * j)) & 0xFFu);
+        if ((sg >> j) & 1u) v = -v;
+        word |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v))) << (8 * j);
+    }
+    return word;
+}
+
 template <weights::DenseFormat Fmt>
 __host__ __device__ constexpr std::size_t s8tc_tile_bytes_ct() noexcept {
     if constexpr (Fmt == weights::DenseFormat::q4_0) return sizeof(S8tcTileQ4_0);
@@ -87,6 +116,7 @@ __host__ __device__ constexpr std::size_t s8tc_tile_bytes_ct() noexcept {
     else if constexpr (Fmt == weights::DenseFormat::q6_k) return sizeof(S8tcTileQ6_K);
     else if constexpr (Fmt == weights::DenseFormat::iq4_nl) return sizeof(S8tcTileIQ4_NL);
     else if constexpr (Fmt == weights::DenseFormat::iq4_xs) return sizeof(S8tcTileIQ4_XS);
+    else if constexpr (Fmt == weights::DenseFormat::iq3_s) return sizeof(S8tcTileIQ3_S);
     else return 0;
 }
 
@@ -237,6 +267,17 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         a2 = static_cast<uint32_t>(iq4nl_decode4_nibbles((ql.x >> 4) & 0x0F0F0F0Fu));
         a1 = static_cast<uint32_t>(iq4nl_decode4_nibbles((ql.y >> 0) & 0x0F0F0F0Fu));
         a3 = static_cast<uint32_t>(iq4nl_decode4_nibbles((ql.y >> 4) & 0x0F0F0F0Fu));
+        dw0 = __ldg(&t->d[gid]);
+        dw1 = __ldg(&t->d[gid + 8]);
+        dm0 = 0.0f;
+        dm1 = 0.0f;
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+        const auto* t = static_cast<const S8tcTileIQ3_S*>(tile_ptr);
+        const int gth = lane & 3;
+        a0 = iq3s_tile_word(t, gid, gth);
+        a1 = iq3s_tile_word(t, gid + 8, gth);
+        a2 = iq3s_tile_word(t, gid, 4 + gth);
+        a3 = iq3s_tile_word(t, gid + 8, 4 + gth);
         dw0 = __ldg(&t->d[gid]);
         dw1 = __ldg(&t->d[gid + 8]);
         dm0 = 0.0f;

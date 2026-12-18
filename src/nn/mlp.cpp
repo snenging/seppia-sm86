@@ -2,9 +2,11 @@
 
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
+#include "models/qwen38/prof.h"
 #include "nn/nn_internal.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -17,7 +19,7 @@ void run_activation_inplace(Activation act, Tensor<__nv_bfloat16> buf, cudaStrea
 }
 
 void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
-             detail::OutKind out_kind, Tensor<__nv_bfloat16> dst_buf) {
+             detail::OutKind out_kind, Tensor<__nv_bfloat16> dst_buf, int q8_in_slot = -1) {
     const int rows = x.rows;
     const int in_cols = mlp.in_features();
     const int hidden = mlp.hidden_features();
@@ -56,19 +58,26 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
         auto sc = c.scope();
         auto act_buf = c.alloc<__nv_bfloat16>(rows, hidden);
         if (!c.is_measuring()) {
-            kernels::dense::prepare_q8_1(x.data, rows, in_cols,
-                                         kernels::dense::q8_1_needs_sum(mlp.fc1.w.format), c.stream,
-                                         0);
+            const int slot = (q8_in_slot >= 0) ? q8_in_slot : 0;
+            if (q8_in_slot < 0) {
+                kernels::dense::prepare_q8_1(
+                    x.data, rows, in_cols, kernels::dense::q8_1_needs_sum(mlp.fc1.w.format),
+                    c.stream, slot);
+            }
+            models::qwen38::prof_begin(c.stream);
             (void)kernels::dense::gemv_swiglu_bf16_prepared(
                 x.data, rows, in_cols, mlp.fc1.w, mlp.up.w, act_buf.data,
                 detail::resolve_facts(mlp.fc1.facts), detail::resolve_paths(mlp.fc1.paths), c.stream,
-                0, -1);
+                slot, -1);
+            models::qwen38::prof_end(models::qwen38::kProfMlpGateUp, c.stream);
         }
+        models::qwen38::prof_begin(c.stream);
         if (out_kind == detail::OutKind::write_y) {
             mlp.fc2.forward(c, act_buf, dst_buf);
         } else {
             mlp.fc2.add_to(c, act_buf, dst_buf);
         }
+        models::qwen38::prof_end(models::qwen38::kProfMlpDown, c.stream);
         return;
     }
 
@@ -97,11 +106,43 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
                 act_in = act_buf;
             } else {
                 auto gate_buf = c.alloc<__nv_bfloat16>(n, hidden);
-                {
+                int pair_max_m = 0;
+                if (const char* env = std::getenv("QWEN38_FUSED_GATE_UP_MAX_M")) {
+                    pair_max_m = std::atoi(env);
+                }
+                const bool use_pair =
+                    !mlp.fc1.has_bias() && !mlp.up.has_bias() && n <= pair_max_m &&
+                    std::getenv("QWEN38_NO_W8A8_PAIR") == nullptr &&
+                    mlp.fc1.can_share_act8(n) && mlp.up.can_share_act8(n) &&
+                    kernels::dense::supports_w8a8_gemm_gate_up(mlp.fc1.w, mlp.up.w, n, hidden,
+                                                               facts);
+                if (use_pair) {
+                    auto shared = quantize_shared_act8(c, in);
+                    if (!c.is_measuring()) {
+                        kernels::dense::w8a8_gemm_gate_up(
+                            kernels::dense::W8A8GemmGateUp{
+                                .x_i8 = shared.view.x_i8,
+                                .ldx = in_cols,
+                                .gate = &mlp.fc1.w,
+                                .up = &mlp.up.w,
+                                .x_scales = shared.view.scales,
+                                .y_bf16 = gate_buf.data,
+                                .ldy = hidden,
+                                .m = n,
+                            },
+                            facts, c.stream);
+                    }
+                } else {
                     auto up_scope = c.scope();
                     auto up_buf = c.alloc<__nv_bfloat16>(n, hidden);
-                    mlp.fc1.forward(c, in, gate_buf);
-                    mlp.up.forward(c, in, up_buf);
+                    if (mlp.fc1.can_share_act8(n) && mlp.up.can_share_act8(n)) {
+                        auto shared = quantize_shared_act8(c, in);
+                        mlp.fc1.forward_preq(c, in, shared.view, gate_buf);
+                        mlp.up.forward_preq(c, in, shared.view, up_buf);
+                    } else {
+                        mlp.fc1.forward(c, in, gate_buf);
+                        mlp.up.forward(c, in, up_buf);
+                    }
                     if (!c.is_measuring()) {
                         kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
                                                     gate_buf.numel(), c.stream);
@@ -149,7 +190,12 @@ void Mlp::forward(Ctx& c, const RmsNorm<__nv_bfloat16, float>& norm, Tensor<cons
 }
 
 void Mlp::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h) const {
-    run_mlp(*this, c, {}, x, detail::OutKind::add_h, h);
+    run_mlp(*this, c, {}, x, detail::OutKind::add_h, h, -1);
+}
+
+void Mlp::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
+                 int q8_in_slot) const {
+    run_mlp(*this, c, {}, x, detail::OutKind::add_h, h, q8_in_slot);
 }
 
 void Mlp::add_to(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<__nv_bfloat16> h) const {

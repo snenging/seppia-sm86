@@ -46,6 +46,14 @@ enum class Storage : uint8_t {
     nvfp4_ggml,
     fp8_e5m2,
     fp8_e8m0,
+    iq3_s,
+    iq1_s,
+    iq1_m,
+    iq2_xxs,
+    iq2_xs,
+    iq2_s,
+    iq3_xxs,
+    q2_0,
 };
 
 static_assert(static_cast<uint8_t>(Storage::nvfp4_ggml) == 21);
@@ -79,6 +87,14 @@ enum class DenseFormat : uint8_t {
     mxfp8_block32,
     nvfp4,
     fp8_block,
+    iq3_s,
+    iq1_s,
+    iq1_m,
+    iq2_xxs,
+    iq2_xs,
+    iq2_s,
+    iq3_xxs,
+    q2_0,
 };
 
 static_assert(static_cast<uint8_t>(DenseFormat::exl3) == 15);
@@ -104,8 +120,16 @@ inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, 
     {"mxfp8_block32", DenseFormat::mxfp8_block32},
     {"nvfp4", DenseFormat::nvfp4},
     {"fp8_block", DenseFormat::fp8_block},
+    {"iq3_s", DenseFormat::iq3_s},
+    {"iq1_s", DenseFormat::iq1_s},
+    {"iq1_m", DenseFormat::iq1_m},
+    {"iq2_xxs", DenseFormat::iq2_xxs},
+    {"iq2_xs", DenseFormat::iq2_xs},
+    {"iq2_s", DenseFormat::iq2_s},
+    {"iq3_xxs", DenseFormat::iq3_xxs},
+    {"q2_0", DenseFormat::q2_0},
 });
-static_assert(k_dense_names.size() == 20);
+static_assert(k_dense_names.size() == 28);
 
 using kernels::ExpertFormat;
 static_assert(static_cast<uint8_t>(ExpertFormat::exl3) == 17);
@@ -216,6 +240,14 @@ constexpr FormatSpec dense_spec(DenseFormat fmt) noexcept {
         case DenseFormat::mxfp8_block32: return {32,  32,  32,  true,  false, true,  0};
         case DenseFormat::nvfp4:         return {16,  1,   8,   true,  false, false, 0};
         case DenseFormat::fp8_block:     return {128, 128, 128, true,  false, true,  0};
+        case DenseFormat::iq3_s:         return {256, 1,   110, false, false, false, 272};
+        case DenseFormat::iq1_s:         return {256, 1,   50,  false, false, false, 0};
+        case DenseFormat::iq1_m:         return {256, 1,   56,  false, false, false, 0};
+        case DenseFormat::iq2_xxs:       return {256, 1,   66,  false, false, false, 0};
+        case DenseFormat::iq2_xs:        return {256, 1,   74,  false, false, false, 0};
+        case DenseFormat::iq2_s:         return {256, 1,   82,  false, false, false, 0};
+        case DenseFormat::iq3_xxs:       return {256, 1,   98,  false, false, false, 0};
+        case DenseFormat::q2_0:          return {64,  1,   18,  false, false, false, 0};
     }
     return {};
 }
@@ -393,6 +425,14 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
         case Storage::nvfp4_ggml: qk = 64;  block_bytes = 36;  break;
         case Storage::fp8_e5m2:   qk = 1;   block_bytes = 1;   break;
         case Storage::fp8_e8m0:   qk = 1;   block_bytes = 1;   break;
+        case Storage::iq3_s:      qk = 256; block_bytes = 110; break;
+        case Storage::iq1_s:      qk = 256; block_bytes = 50;  break;
+        case Storage::iq1_m:      qk = 256; block_bytes = 56;  break;
+        case Storage::iq2_xxs:    qk = 256; block_bytes = 66;  break;
+        case Storage::iq2_xs:     qk = 256; block_bytes = 74;  break;
+        case Storage::iq2_s:      qk = 256; block_bytes = 82;  break;
+        case Storage::iq3_xxs:    qk = 256; block_bytes = 98;  break;
+        case Storage::q2_0:       qk = 64;  block_bytes = 18;  break;
     }
     if (block_bytes == 0 || (row_elems % qk) != 0) return std::nullopt;
     if (rows == 0) return std::size_t{0};

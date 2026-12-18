@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/convert.h"
+#include "kernels/common/iq3s_grid.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,7 @@ inline constexpr int k_qk_q5_k = 256;
 inline constexpr int k_qk_q6_k = 256;
 inline constexpr int k_qk_iq4_nl = 32;
 inline constexpr int k_qk_iq4_xs = 256;
+inline constexpr int k_qk_iq3_s = 256;
 inline constexpr int k_qk_mxfp4 = 32;
 
 struct BlockQ4_0 {
@@ -100,6 +102,15 @@ struct BlockIQ4_XS {
     uint8_t qs[128];
 };
 static_assert(sizeof(BlockIQ4_XS) == 136);
+
+struct BlockIQ3_S {
+    uint16_t d;
+    uint8_t qs[64];
+    uint8_t qh[8];
+    uint8_t signs[32];
+    uint8_t scales[4];
+};
+static_assert(sizeof(BlockIQ3_S) == 110);
 
 struct BlockMXFP4 {
     uint8_t e;

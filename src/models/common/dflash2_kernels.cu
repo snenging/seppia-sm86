@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <climits>
+#include <cstdlib>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -3355,7 +3356,7 @@ void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv
     const auto* sc = static_cast<const uint16_t*>(w.scales);
     const int num_groups = w.cols >> 7;
     if (w.group_elems == 32) {
-        if (w.rows <= 2560 && num_groups == 16) {
+        if (num_groups == 16) {
             if (add_to_out) {
                 int4_g32_gemv_bf16_kernel<16, true><<<grid, 512, 0, stream>>>(
                     x, m, qw, sc, w.rows, w.cols, out);
@@ -3363,7 +3364,7 @@ void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv
                 int4_g32_gemv_bf16_kernel<16, false><<<grid, 512, 0, stream>>>(
                     x, m, qw, sc, w.rows, w.cols, out);
             }
-        } else if (w.rows <= 2560 && num_groups >= 8) {
+        } else if (num_groups >= 8) {
             if (add_to_out) {
                 int4_g32_gemv_bf16_kernel<8, true><<<grid, 256, 0, stream>>>(
                     x, m, qw, sc, w.rows, w.cols, out);
@@ -3380,13 +3381,13 @@ void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv
                     x, m, qw, sc, w.rows, w.cols, out);
             }
         }
-    } else if (w.rows <= 2560 && num_groups == 16) {
+    } else if (num_groups == 16) {
         if (add_to_out) {
             int4_gemv_bf16_kernel<16, true><<<grid, 512, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
         } else {
             int4_gemv_bf16_kernel<16, false><<<grid, 512, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
         }
-    } else if (w.rows <= 2560 && num_groups >= 8) {
+    } else if (num_groups >= 8) {
         if (add_to_out) {
             int4_gemv_bf16_kernel<8, true><<<grid, 256, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
         } else {
@@ -3798,6 +3799,25 @@ void topk_candidates(const float* logits, int rows, int valid_vocab, int row_str
                cand_ids_out, unary_logits_out, stream, row_map);
 }
 
+__global__ void debug_unary_override_kernel(const int32_t* __restrict__ cand,
+                                            const float* __restrict__ unary, int slots, int top_k,
+                                            int32_t* __restrict__ out_tok,
+                                            int32_t* __restrict__ out_cnt) {
+    const int s = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (s >= slots) return;
+    int best = 0;
+    float bv = -INFINITY;
+    for (int c = 0; c < top_k; ++c) {
+        const float v = unary[static_cast<std::size_t>(s) * top_k + c];
+        if (v > bv) {
+            bv = v;
+            best = c;
+        }
+    }
+    out_tok[s] = cand[static_cast<std::size_t>(s) * top_k + best];
+    if (s == 0 && out_cnt != nullptr) *out_cnt = slots;
+}
+
 void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
                    const int32_t* anchor_dev, int32_t anchor_token, const float* temperature_dev,
@@ -3840,6 +3860,11 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
         launch(std::integral_constant<CodebookFmt, CodebookFmt::bf16>{});
     } else {
         throw std::invalid_argument("dflash2::selector_walk: unsupported codebook format");
+    }
+    if (std::getenv("SEPPIA_DFLASH2_UNARY_ONLY") != nullptr) {
+        const int blocks = (slots + 31) / 32;
+        debug_unary_override_kernel<<<blocks, 32, 0, stream>>>(
+            cand_ids, unary_logits, slots, top_k, draft_tokens_out, draft_count_out);
     }
     CUDA_CHECK(cudaGetLastError());
 }

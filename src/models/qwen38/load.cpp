@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -107,12 +108,28 @@ weights::Dense load_dense_impl(checkpoint::Bundle& bundle, Weights& w, std::stri
                  "qwen38: raw q8_0 tensor load not implemented yet for " + std::string(name));
     void* dst = alloc_bytes(w, ti.bytes);
     CUDA_CHECK(cudaMemcpyAsync(dst, ti.data, ti.bytes, cudaMemcpyHostToDevice, stream));
-    return weights::Dense{.data = dst, .rows = rows, .cols = cols, .format = *fmt};
+    weights::Dense dense{.data = dst, .rows = rows, .cols = cols, .format = *fmt};
+    if (*fmt == weights::DenseFormat::iq4_xs && (cols % 256) == 0 && rows >= 64) {
+        float* row_scales = static_cast<float*>(
+            alloc_bytes(w, static_cast<std::size_t>(rows) * sizeof(float)));
+        dense.int8_row_scales = row_scales;
+        kernels::dense::precompute_iq4_xs_row_scales(dense, row_scales, stream);
+    }
+    return dense;
 }
 
 weights::Dense load_dense(checkpoint::Bundle& bundle, Weights& w, std::string_view name, int rows,
                           int cols, Stream stream, bool to_bf16 = false, bool allow_s8tc = true) {
-    if (to_bf16 || !allow_s8tc) return load_dense_impl(bundle, w, name, rows, cols, to_bf16, stream);
+    static const bool row_major_env = std::getenv("QWEN38_ROW_MAJOR") != nullptr;
+    static const bool s8tc_env = std::getenv("QWEN38_S8TC") != nullptr;
+    // Default to raw row-major weights: on the IQ4_XS/IQ3_S target the s8tc tile expansion
+    // (+~4 GiB) leaves no room for context/drafter, while row-major keeps ~3.6 GiB free and
+    // still runs prefill at ~100 tok/s. Set QWEN38_S8TC=1 to opt back into s8tc tiles.
+    const bool keep_row_major = !s8tc_env || row_major_env ||
+                                name.find(".ffn_down.weight") != std::string_view::npos ||
+                                name == "output.weight";
+    if (to_bf16 || !allow_s8tc || row_major_env || keep_row_major)
+        return load_dense_impl(bundle, w, name, rows, cols, to_bf16, stream);
     const checkpoint::TensorInfo& ti = bundle.require(name);
     if (ti.storage == weights::Storage::bf16 || ti.storage == weights::Storage::f16 ||
         ti.storage == weights::Storage::f32) {
@@ -124,6 +141,12 @@ weights::Dense load_dense(checkpoint::Bundle& bundle, Weights& w, std::string_vi
                  "qwen38: raw q8_0 tensor load not implemented yet for " + std::string(name));
     const std::size_t s8_bytes =
         kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols);
+    static const bool load_trace = std::getenv("QWEN38_LOAD_TRACE") != nullptr;
+    if (load_trace) {
+        log::info("qwen38 load: " + std::string(name) + " fmt=" + std::string(weights::name_of(*fmt)) +
+                  " " + std::to_string(rows) + "x" + std::to_string(cols) + " raw=" +
+                  std::to_string(ti.bytes >> 10) + "KiB s8=" + std::to_string(s8_bytes >> 10) + "KiB");
+    }
     if (s8_bytes == 0) return load_dense_impl(bundle, w, name, rows, cols, false, stream);
     const std::optional<std::size_t> expect = weights::storage_bytes(ti.storage, cols, rows);
     SEPPIA_CHECK(expect.has_value() && *expect == ti.bytes,
@@ -176,6 +199,60 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, c
                  "qwen38: only GGUF checkpoints are supported in this milestone");
 
     auto w = std::make_unique<Weights>();
+    if (const gguf::File* gf = bundle.gguf(); gf != nullptr) {
+        if (const auto ver = gf->kv_u64("prism.hadamard.version"); ver.has_value()) {
+            SEPPIA_CHECK(*ver == 1 || *ver == 2, "qwen38: unsupported prism.hadamard.version");
+            SEPPIA_CHECK(gf->kv_u64("prism.hadamard.block_size").value_or(0) == 1024,
+                         "qwen38: unsupported prism.hadamard.block_size");
+            const auto transform = gf->kv_string("prism.hadamard.transform");
+            const auto axis = gf->kv_string("prism.hadamard.axis");
+            const auto sign_mode = gf->kv_string("prism.hadamard.sign_mode");
+            SEPPIA_CHECK(transform.has_value() &&
+                             *transform == "normalized-sylvester-walsh-hadamard" &&
+                             axis.has_value() && *axis == "input-last-dimension" &&
+                             sign_mode.has_value(),
+                         "qwen38: unsupported prism.hadamard metadata");
+            SEPPIA_CHECK(*sign_mode == "explicit" || *sign_mode == "identity",
+                         "qwen38: unsupported prism.hadamard.sign_mode");
+            w->hadamard = true;
+            w->had_gdn_perm = gf->kv_bool("prism.hadamard.gdn_v_grouped").value_or(false);
+            if (const auto* inv = gf->kv_string_array("prism.hadamard.inverse_weight_names")) {
+                for (const auto& n : *inv) {
+                    if (n == "token_embd.weight") w->had_inv_embed = true;
+                }
+            }
+            if (*sign_mode == "explicit") {
+                const auto* widths = gf->kv_i32_array("prism.hadamard.sign_widths");
+                const auto* values = gf->kv_i32_array("prism.hadamard.sign_values");
+                SEPPIA_CHECK(widths != nullptr && values != nullptr,
+                             "qwen38: missing prism.hadamard sign data");
+                std::size_t off = 0;
+                for (int width : *widths) {
+                    SEPPIA_CHECK(width > 0 && (width % 1024) == 0 &&
+                                     off + static_cast<std::size_t>(width) <= values->size(),
+                                 "qwen38: invalid prism.hadamard sign width");
+                    std::vector<float> host(static_cast<std::size_t>(width));
+                    for (int i = 0; i < width; ++i) {
+                        const int32_t v = (*values)[off + static_cast<std::size_t>(i)];
+                        SEPPIA_CHECK(v == 1 || v == -1,
+                                     "qwen38: prism.hadamard signs must be +/-1");
+                        host[static_cast<std::size_t>(i)] = static_cast<float>(v);
+                    }
+                    void* dst = alloc_bytes(*w, host.size() * sizeof(float));
+                    CUDA_CHECK(cudaMemcpyAsync(dst, host.data(), host.size() * sizeof(float),
+                                               cudaMemcpyHostToDevice, stream));
+                    if (width == 5120) w->had_signs5120 = static_cast<const float*>(dst);
+                    else if (width == 6144) w->had_signs6144 = static_cast<const float*>(dst);
+                    else if (width == 17408) w->had_signs17408 = static_cast<const float*>(dst);
+                    off += static_cast<std::size_t>(width);
+                }
+                SEPPIA_CHECK(off == values->size(), "qwen38: prism.hadamard sign length mismatch");
+                SEPPIA_CHECK(w->had_signs5120 && w->had_signs6144 && w->had_signs17408,
+                             "qwen38: prism.hadamard missing required sign widths");
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
     const int hidden = cfg.hidden;
     const int layers = cfg.num_layers;
     const int q_heads = cfg.q_heads;
@@ -247,6 +324,46 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, c
         lw.mlp.gate = load_dense(bundle, *w, p + "ffn_gate.weight", inter, hidden, stream);
         lw.mlp.up = load_dense(bundle, *w, p + "ffn_up.weight", inter, hidden, stream);
         lw.mlp.down = load_dense(bundle, *w, p + "ffn_down.weight", hidden, inter, stream);
+    }
+
+    // Optional embedded MTP block appended after the 64 decoder layers.
+    {
+        const std::string mp = "blk." + std::to_string(layers) + ".";
+        if (bundle.contains(mp + "nextn.eh_proj.weight")) {
+            MtpWeights& m = w->mtp;
+            m.present = true;
+            m.enorm = load_f32(bundle, *w, mp + "nextn.enorm.weight",
+                               static_cast<std::size_t>(hidden), false, stream);
+            m.hnorm = load_f32(bundle, *w, mp + "nextn.hnorm.weight",
+                               static_cast<std::size_t>(hidden), false, stream);
+            m.shared_head_norm = load_f32(bundle, *w, mp + "nextn.shared_head_norm.weight",
+                                          static_cast<std::size_t>(hidden), false, stream);
+            m.eh_proj = load_dense(bundle, *w, mp + "nextn.eh_proj.weight", hidden, 2 * hidden,
+                                   stream, false, false);
+            m.attn_norm = load_f32(bundle, *w, mp + "attn_norm.weight",
+                                   static_cast<std::size_t>(hidden), false, stream);
+            m.post_norm = load_f32(bundle, *w, mp + "post_attention_norm.weight",
+                                   static_cast<std::size_t>(hidden), false, stream);
+            m.attn.q = load_dense(bundle, *w, mp + "attn_q.weight", qg_dim, hidden, stream,
+                                  false, false);
+            m.attn.k = load_dense(bundle, *w, mp + "attn_k.weight", kv_dim, hidden, stream,
+                                  false, false);
+            m.attn.v = load_dense(bundle, *w, mp + "attn_v.weight", kv_dim, hidden, stream,
+                                  false, false);
+            m.attn.o = load_dense(bundle, *w, mp + "attn_output.weight", hidden, q_dim, stream,
+                                  false, false);
+            m.attn.q_norm = load_f32(bundle, *w, mp + "attn_q_norm.weight",
+                                     static_cast<std::size_t>(head_dim), false, stream);
+            m.attn.k_norm = load_f32(bundle, *w, mp + "attn_k_norm.weight",
+                                     static_cast<std::size_t>(head_dim), false, stream);
+            m.mlp.gate = load_dense(bundle, *w, mp + "ffn_gate.weight", inter, hidden, stream,
+                                    false, false);
+            m.mlp.up = load_dense(bundle, *w, mp + "ffn_up.weight", inter, hidden, stream,
+                                  false, false);
+            m.mlp.down = load_dense(bundle, *w, mp + "ffn_down.weight", hidden, inter, stream,
+                                    false, false);
+            log::info("qwen38: native MTP weights loaded (blk." + std::to_string(layers) + ")");
+        }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     log::info("qwen38: loaded " + std::to_string(layers) + " layers, " +

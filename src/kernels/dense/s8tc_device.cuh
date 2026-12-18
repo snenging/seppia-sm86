@@ -161,6 +161,17 @@ struct RawTile<weights::DenseFormat::iq4_xs> {
     float d1;
 };
 
+template <>
+struct RawTile<weights::DenseFormat::iq3_s> {
+    uint2 qs0;
+    uint2 qs1;
+    uint32_t signs0;
+    uint32_t signs1;
+    uint32_t qh01;  // qh[row gid] | (qh[row gid+8] << 8)
+    float d0;
+    float d1;
+};
+
 template <weights::DenseFormat Fmt, l2::Evict Evict>
 __device__ __forceinline__ RawTile<Fmt> fetch_raw_tile(const void* __restrict__ tile_ptr, int lane,
                                                        int gid, uint64_t wpol) {
@@ -212,6 +223,22 @@ __device__ __forceinline__ RawTile<Fmt> fetch_raw_tile(const void* __restrict__ 
     } else if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
         const auto* t = static_cast<const S8tcTileIQ4_XS*>(tile_ptr);
         rt.ql = ld_s8tc_u2<Evict>(&t->ql[lane], wpol);
+        rt.d0 = __ldg(&t->d[gid]);
+        rt.d1 = __ldg(&t->d[gid + 8]);
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+        const auto* t = static_cast<const S8tcTileIQ3_S*>(tile_ptr);
+        rt.qs0 = l2::ld_stream_u2<Evict>(&t->qs[gid], wpol);
+        rt.qs1 = l2::ld_stream_u2<Evict>(&t->qs[gid + 8], wpol);
+        rt.qh01 = static_cast<uint32_t>(__ldg(&t->qh[gid])) |
+                  (static_cast<uint32_t>(__ldg(&t->qh[gid + 8])) << 8);
+        rt.signs0 = static_cast<uint32_t>(t->signs[gid][0]) |
+                    (static_cast<uint32_t>(t->signs[gid][1]) << 8) |
+                    (static_cast<uint32_t>(t->signs[gid][2]) << 16) |
+                    (static_cast<uint32_t>(t->signs[gid][3]) << 24);
+        rt.signs1 = static_cast<uint32_t>(t->signs[gid + 8][0]) |
+                    (static_cast<uint32_t>(t->signs[gid + 8][1]) << 8) |
+                    (static_cast<uint32_t>(t->signs[gid + 8][2]) << 16) |
+                    (static_cast<uint32_t>(t->signs[gid + 8][3]) << 24);
         rt.d0 = __ldg(&t->d[gid]);
         rt.d1 = __ldg(&t->d[gid + 8]);
     }
@@ -372,6 +399,37 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
         a3 = static_cast<uint32_t>(iq4nl_decode4_nibbles((rt.ql.y >> 4) & 0x0F0F0F0Fu));
         dw0 = rt.d0;
         dw1 = rt.d1;
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+        auto qb = [](uint2 q, int i) -> uint32_t {
+            const uint32_t w = (i < 4) ? q.x : q.y;
+            return (w >> (8 * (i & 3))) & 0xFFu;
+        };
+        auto pack4 = [](uint32_t idx, uint32_t sg) -> uint32_t {
+            const uint32_t gv = __ldg(&k_iq3s_grid[idx]);
+            uint32_t word = 0u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int v = static_cast<int>((gv >> (8 * j)) & 0xFFu);
+                if ((sg >> j) & 1u) v = -v;
+                word |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v)))
+                        << (8 * j);
+            }
+            return word;
+        };
+        const uint32_t qh0 = rt.qh01 & 0xFFu;
+        const uint32_t qh1 = (rt.qh01 >> 8) & 0xFFu;
+        const uint32_t sg_a0 = (rt.signs0 >> (8 * (gth >> 1) + 4 * (gth & 1))) & 0x0Fu;
+        const uint32_t sg_a2 = (rt.signs0 >> (8 * (2 + (gth >> 1)) + 4 * (gth & 1))) & 0x0Fu;
+        const uint32_t sg_a1 = (rt.signs1 >> (8 * (gth >> 1) + 4 * (gth & 1))) & 0x0Fu;
+        const uint32_t sg_a3 = (rt.signs1 >> (8 * (2 + (gth >> 1)) + 4 * (gth & 1))) & 0x0Fu;
+        a0 = pack4(qb(rt.qs0, gth) | (((qh0 >> gth) & 1u) << 8), sg_a0);
+        a1 = pack4(qb(rt.qs1, gth) | (((qh1 >> gth) & 1u) << 8), sg_a1);
+        a2 = pack4(qb(rt.qs0, 4 + gth) | (((qh0 >> (4 + gth)) & 1u) << 8), sg_a2);
+        a3 = pack4(qb(rt.qs1, 4 + gth) | (((qh1 >> (4 + gth)) & 1u) << 8), sg_a3);
+        dw0 = rt.d0;
+        dw1 = rt.d1;
+        dm0 = 0.0f;
+        dm1 = 0.0f;
     }
 
 #pragma unroll
@@ -602,6 +660,7 @@ inline void dispatch_s8tc_fmt(weights::DenseFormat fmt, const char* msg, Fn&& fn
         case F::q6_k: fn(std::integral_constant<F, F::q6_k>{}); break;
         case F::iq4_nl: fn(std::integral_constant<F, F::iq4_nl>{}); break;
         case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::iq3_s: fn(std::integral_constant<F, F::iq3_s>{}); break;
         default: SEPPIA_CHECK(false, msg);
     }
 }

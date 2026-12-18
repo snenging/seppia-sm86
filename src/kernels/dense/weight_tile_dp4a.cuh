@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/iq_grids.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -21,7 +22,8 @@ namespace seppia::kernels::dense {
 constexpr bool supports_dp4a_format(weights::DenseFormat fmt) noexcept {
     using F = weights::DenseFormat;
     return fmt == F::q8_0 || fmt == F::q2_k || fmt == F::q3_k || fmt == F::q4_k ||
-           fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs;
+           fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs || fmt == F::iq3_s ||
+           fmt == F::iq3_xxs || fmt == F::iq2_xs || fmt == F::iq2_s || fmt == F::iq2_xxs;
 }
 
 template <weights::DenseFormat Fmt>
@@ -96,6 +98,73 @@ __device__ __forceinline__ void decode_k4_sc_m_u32(int j, uint32_t s0, uint32_t 
     }
 }
 
+template <l2::Evict E>
+__device__ __forceinline__ uint32_t ld_u8_stream(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    unsigned short v;
+    if constexpr (l2::k_hinted<E>) {
+        asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u8 %0, [%1], %2;"
+            : "=h"(v)
+            : "l"(ptr), "l"(pol));
+    } else {
+        asm("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=h"(v) : "l"(ptr));
+    }
+    return static_cast<uint32_t>(static_cast<uint8_t>(v));
+#else
+    (void)pol;
+    return static_cast<uint32_t>(__ldg(static_cast<const uint8_t*>(ptr)));
+#endif
+}
+
+struct Iq3sLaneRaw {
+    uint32_t d_bits;
+    uint32_t sc_byte;
+    uint32_t qh2;
+    uint32_t qs_lo;
+    uint32_t qs_hi;
+    uint32_t sg_lo;
+    uint32_t sg_hi;
+};
+
+template <l2::Evict E>
+__device__ __forceinline__ void load_iq3s_lane(const uint8_t* blk, uint64_t wpol, int lane,
+                                               Iq3sLaneRaw& out) {
+    const int chunk64 = lane >> 3;
+    const int g = lane & 7;
+    const int sb_lo = 2 * chunk64;
+    out.d_bits = static_cast<uint32_t>(l2::ld_stream_u16<E>(blk, wpol));
+    out.sc_byte = ld_u8_stream<E>(blk + 106 + chunk64, wpol);
+    out.qh2 = static_cast<uint32_t>(l2::ld_stream_u16<E>(blk + 66 + sb_lo, wpol));
+    out.qs_lo = ld_u8_stream<E>(blk + 2 + sb_lo * 8 + g, wpol);
+    out.qs_hi = ld_u8_stream<E>(blk + 2 + (sb_lo + 1) * 8 + g, wpol);
+    out.sg_lo = ld_u8_stream<E>(blk + 74 + sb_lo * 4 + (g >> 1), wpol);
+    out.sg_hi = ld_u8_stream<E>(blk + 74 + (sb_lo + 1) * 4 + (g >> 1), wpol);
+}
+
+// Expands four sign bits into one signed int8 per byte for an IQ3_S grid magnitude word.
+__device__ __forceinline__ uint32_t iq3s_s8x4(uint32_t qs_b, uint32_t qh_b, uint32_t sg_b, int g) {
+    const int idx = static_cast<int>(qs_b | (((qh_b >> g) & 1u) << 8));
+    const uint32_t mag = __ldg(&k_iq3s_grid[idx]);
+    const uint32_t s4 = (sg_b >> (4 * (g & 1))) & 0x0Fu;
+    const uint32_t t = (s4 * 0x00204081u) & 0x01010101u;
+    const uint32_t mask = (t << 8) - t;
+    return (mag ^ mask) + t;
+}
+
+__device__ __forceinline__ void decode_iq3s_lane(const Iq3sLaneRaw& raw, int lane,
+                                                 uint32_t& q_lo, uint32_t& q_hi, float& ds_lo,
+                                                 float& ds_hi) {
+    const int chunk64 = lane >> 3;
+    const int g = lane & 7;
+    const float d = quant_f16_to_f32(static_cast<uint16_t>(raw.d_bits));
+    const int s = static_cast<int>(raw.sc_byte);
+    ds_lo = d * static_cast<float>(1 + 2 * (s & 0x0F));
+    ds_hi = d * static_cast<float>(1 + 2 * (s >> 4));
+    q_lo = iq3s_s8x4(raw.qs_lo, raw.qh2 & 0xFFu, raw.sg_lo, g);
+    q_hi = iq3s_s8x4(raw.qs_hi, raw.qh2 >> 8, raw.sg_hi, g);
+    (void)chunk64;
+}
+
 }  // namespace detail
 
 template <bool NeedsSum>
@@ -143,6 +212,102 @@ __device__ __forceinline__ void load_q6k_raw_warp(const uint8_t* w_data, std::si
     } else if (lane == 20) {
         u1 = odd ? detail::ld_u32_stream<Evict>(base_u32 + 52, wpol)
                  : static_cast<uint32_t>(l2::ld_u16_hinted<Evict>(ptr + 208, wpol));
+    }
+}
+
+__device__ __forceinline__ void decode_q6k_warp(uint32_t u0, uint32_t u1, bool odd, int lane,
+                                                int32_t& q_lo, int32_t& q_hi, float& ds_lo,
+                                                float& ds_hi, int& sb_lo, int& sb_hi, int& g) {
+    const uint32_t u0_next = __shfl_down_sync(0xFFFFFFFFu, u0, 1);
+    const uint32_t u1_lane0 = __shfl_sync(0xFFFFFFFFu, u1, 0);
+    const uint32_t u1_next = __shfl_down_sync(0xFFFFFFFFu, u1, 1);
+    const uint32_t u1_lane20 = __shfl_sync(0xFFFFFFFFu, u1, 20);
+    const uint32_t vl = odd ? __byte_perm(u0, (lane == 31) ? u1_lane0 : u0_next, 0x5432u) : u0;
+    const uint32_t u1a = odd ? __byte_perm(u1, u1_next, 0x5432u) : u1;
+    const int half128 = lane >> 4;
+    const int odd_quad = (lane >> 3) & 1;
+    g = lane & 7;
+    const uint32_t vh = __shfl_sync(0xFFFFFFFFu, u1a, half128 * 8 + g);
+    const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
+    const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
+    sb_lo = half128 * 4 + odd_quad;
+    sb_hi = half128 * 4 + odd_quad + 2;
+    q_lo = static_cast<int32_t>(q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
+    q_hi = static_cast<int32_t>(q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
+    const int sc_lo_idx = half128 * 8 + (g >> 2) + 2 * odd_quad;
+    const uint32_t sc_lo_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + (sc_lo_idx >> 2));
+    const uint32_t sc_hi_w = __shfl_sync(0xFFFFFFFFu, u1a, 17 + (sc_lo_idx >> 2));
+    const int shift = 8 * (sc_lo_idx & 3);
+    const float d = quant_f16_to_f32(
+        static_cast<uint16_t>(odd ? (u1_lane20 >> 16) : (u1_lane20 & 0xFFFFu)));
+    ds_lo = d * static_cast<float>(static_cast<int8_t>((sc_lo_w >> shift) & 0xFFu));
+    ds_hi = d * static_cast<float>(static_cast<int8_t>((sc_hi_w >> shift) & 0xFFu));
+}
+
+// Decodes eight IQ grid weights as signed int8 packed into two words. All IQ2/IQ3_XXS
+// grid magnitudes are <= 62, so the exact dequantized value is d * (signed byte), which
+// fits the int8 dp4a path without any approximation.
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ void iq_decode8_packed(const uint8_t* p, int sub, int32_t& lo,
+                                                  int32_t& hi, float& d,
+                                                  const uint64_t* grid64 = nullptr,
+                                                  const uint32_t* grid32 = nullptr) {
+    using F = weights::DenseFormat;
+    const int ib = sub >> 5;
+    const int l = (sub & 31) >> 3;
+    auto ld16 = [](const uint8_t* q) -> uint32_t {
+        return static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(q));
+    };
+    auto ld32 = [&](const uint8_t* q) -> uint32_t {
+        return ld16(q) | (ld16(q + 2) << 16);
+    };
+    auto negbytes = [](uint32_t g, uint32_t bits) -> int32_t {
+        const uint32_t ones = ((bits & 0xFu) * 0x00204081u) & 0x01010101u;
+        return static_cast<int32_t>((g ^ (ones * 0xFFu)) + ones);
+    };
+    const float d0 = quant_f16_to_f32(static_cast<uint16_t>(ld16(p)));
+    if constexpr (Fmt == F::iq2_xxs) {
+        const uint32_t a0 = ld32(p + 2 + 8 * ib);
+        const uint32_t a1 = ld32(p + 2 + 8 * ib + 4);
+        d = d0 * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+        const uint64_t* const g = grid64 ? grid64 : iq_ext::k_iq2xxs_grid;
+        const uint64_t grid = g[(a0 >> (8 * l)) & 0xFFu];
+        const uint8_t signs = iq_ext::k_ksigns_iq2xs[(a1 >> (7 * l)) & 127u];
+        lo = negbytes(static_cast<uint32_t>(grid), signs & 0x0Fu);
+        hi = negbytes(static_cast<uint32_t>(grid >> 32), (signs >> 4) & 0x0Fu);
+    } else if constexpr (Fmt == F::iq2_xs) {
+        const uint32_t q2 = ld16(p + 2 + 2 * (4 * ib + l));
+        const uint64_t* const g = grid64 ? grid64 : iq_ext::k_iq2xs_grid;
+        const uint64_t grid = g[q2 & 511u];
+        const uint8_t signs = iq_ext::k_ksigns_iq2xs[q2 >> 9];
+        const uint32_t sc = p[66 + ib];
+        const uint32_t nib = (l < 2) ? (sc & 15u) : (sc >> 4);
+        d = d0 * (0.5f + static_cast<float>(nib)) * 0.25f;
+        lo = negbytes(static_cast<uint32_t>(grid), signs & 0x0Fu);
+        hi = negbytes(static_cast<uint32_t>(grid >> 32), (signs >> 4) & 0x0Fu);
+    } else if constexpr (Fmt == F::iq2_s) {
+        const uint8_t* qs = p + 2;
+        const uint8_t qh = p[66 + ib];
+        const uint32_t idx = static_cast<uint32_t>(qs[4 * ib + l]) |
+                             ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 0x300u);
+        const uint64_t* const g = grid64 ? grid64 : iq_ext::k_iq2s_grid;
+        const uint64_t grid = g[idx];
+        const uint8_t signs = qs[32 + 4 * ib + l];
+        const uint32_t sc = p[74 + ib];
+        const uint32_t nib = (l < 2) ? (sc & 15u) : (sc >> 4);
+        d = d0 * (0.5f + static_cast<float>(nib)) * 0.25f;
+        lo = negbytes(static_cast<uint32_t>(grid), signs & 0x0Fu);
+        hi = negbytes(static_cast<uint32_t>(grid >> 32), (signs >> 4) & 0x0Fu);
+    } else {  // iq3_xxs
+        const uint8_t* qs = p + 2 + 8 * ib;
+        const uint32_t aux = ld32(p + 2 + 64 + 4 * ib);
+        d = d0 * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        const uint32_t* const g = grid32 ? grid32 : iq_ext::k_iq3xxs_grid;
+        const uint32_t g1 = g[qs[2 * l]];
+        const uint32_t g2 = g[qs[2 * l + 1]];
+        const uint8_t signs = iq_ext::k_ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+        lo = negbytes(g1, signs & 0x0Fu);
+        hi = negbytes(g2, (signs >> 4) & 0x0Fu);
     }
 }
 
@@ -358,33 +523,10 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         bool odd = false;
         load_q6k_raw_warp<Evict>(static_cast<const uint8_t*>(w.data), global_blk, wpol, lane, u0,
                                  u1, odd);
-        const uint32_t u0_next = __shfl_down_sync(0xFFFFFFFFu, u0, 1);
-        const uint32_t u1_lane0 = __shfl_sync(0xFFFFFFFFu, u1, 0);
-        const uint32_t u1_next = __shfl_down_sync(0xFFFFFFFFu, u1, 1);
-        const uint32_t u1_lane20 = __shfl_sync(0xFFFFFFFFu, u1, 20);
-        const uint32_t vl = odd ? __byte_perm(u0, (lane == 31) ? u1_lane0 : u0_next, 0x5432u) : u0;
-        const uint32_t u1a = odd ? __byte_perm(u1, u1_next, 0x5432u) : u1;
-        const float d = quant_f16_to_f32(
-            static_cast<uint16_t>(odd ? (u1_lane20 >> 16) : (u1_lane20 & 0xFFFFu)));
-        const int half128 = lane >> 4;
-        const int odd_quad = (lane >> 3) & 1;
-        const int g = lane & 7;
-        const int is = g >> 2;
-        const uint32_t vh = __shfl_sync(0xFFFFFFFFu, u1a, half128 * 8 + g);
-        const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
-        const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
-        const int32_t q_lo = static_cast<int32_t>(q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
-        const int32_t q_hi = static_cast<int32_t>(q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
-        const int sc_lo_idx = half128 * 8 + is + 2 * odd_quad;
-        const uint32_t sc_lo_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + (sc_lo_idx >> 2));
-        const uint32_t sc_hi_w = __shfl_sync(0xFFFFFFFFu, u1a, 17 + (sc_lo_idx >> 2));
-        const int shift = 8 * (sc_lo_idx & 3);
-        const float ds_lo =
-            d * static_cast<float>(static_cast<int8_t>((sc_lo_w >> shift) & 0xFFu));
-        const float ds_hi =
-            d * static_cast<float>(static_cast<int8_t>((sc_hi_w >> shift) & 0xFFu));
-        const int sb_lo = half128 * 4 + odd_quad;
-        const int sb_hi = half128 * 4 + odd_quad + 2;
+        int32_t q_lo = 0, q_hi = 0;
+        float ds_lo = 0.0f, ds_hi = 0.0f;
+        int sb_lo = 0, sb_hi = 0, g = 0;
+        decode_q6k_warp(u0, u1, odd, lane, q_lo, q_hi, ds_lo, ds_hi, sb_lo, sb_hi, g);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const std::size_t b_lo = static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
@@ -418,6 +560,47 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
                                       __dp4a(q_lo, __ldg(q8_qs + b * 8 + g), 0));
             acc[m] = fmaf(dl * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
         }
+    } else if constexpr (Fmt == F::iq3_s) {
+        const int chunk64 = lane >> 3;
+        const int g = lane & 7;
+        const int sb_lo = 2 * chunk64;
+        const int sb_hi = sb_lo + 1;
+        const auto* ptr = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ3_S);
+        detail::Iq3sLaneRaw raw{};
+        detail::load_iq3s_lane<Evict>(ptr, wpol, lane, raw);
+        uint32_t q_lo = 0, q_hi = 0;
+        float ds_lo = 0.0f, ds_hi = 0.0f;
+        detail::decode_iq3s_lane(raw, lane, q_lo, q_hi, ds_lo, ds_hi);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const std::size_t b_lo = static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
+            const std::size_t b_hi = static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
+            const int32_t dp_lo =
+                __dp4a(static_cast<int32_t>(q_lo), __ldg(q8_qs + b_lo * 8 + g), 0);
+            const int32_t dp_hi =
+                __dp4a(static_cast<int32_t>(q_hi), __ldg(q8_qs + b_hi * 8 + g), 0);
+            acc[m] = fmaf(ds_lo * __ldg(q8_ds + b_lo).x, static_cast<float>(dp_lo), acc[m]);
+            acc[m] = fmaf(ds_hi * __ldg(q8_ds + b_hi).x, static_cast<float>(dp_hi), acc[m]);
+        }
+    } else if constexpr (Fmt == F::iq3_xxs || Fmt == F::iq2_xs || Fmt == F::iq2_s ||
+                         Fmt == F::iq2_xxs) {
+        constexpr std::size_t k_iq_bytes =
+            (Fmt == F::iq3_xxs) ? 98u
+                                : ((Fmt == F::iq2_xs) ? 74u : ((Fmt == F::iq2_s) ? 82u : 66u));
+        const auto* const p = static_cast<const uint8_t*>(w.data) + global_blk * k_iq_bytes;
+        int32_t lo = 0, hi = 0;
+        float d = 0.0f;
+        iq_decode8_packed<Fmt>(p, lane * 8, lo, hi, d);
+        const int sb = lane >> 2;
+        const int woff = 2 * (lane & 3);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + sb;
+            const int2 xq =
+                __ldg(reinterpret_cast<const int2*>(q8_qs + b * 8 + woff));
+            const int32_t dp = __dp4a(hi, xq.y, __dp4a(lo, xq.x, 0));
+            acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
+        }
     }
 }
 
@@ -450,6 +633,47 @@ __device__ __forceinline__ void dot512_q8_0_split(const weights::Dense& w, int p
         dp = __dp4a(static_cast<int32_t>(qw.z), static_cast<int32_t>(xq.z), dp);
         dp = __dp4a(static_cast<int32_t>(qw.w), static_cast<int32_t>(xq.w), dp);
         acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
+    }
+}
+
+__device__ __forceinline__ void unpack_iq4xs_to_smem(uint32_t hdr, uint32_t vv, int lane,
+                                                     uint32_t* sm_w_row, float* sm_ds_row) {
+    const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hdr, 0);
+    const uint32_t scales_l = __shfl_sync(0xFFFFFFFFu, hdr, 1);
+    const float d = quant_f16_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+    const uint32_t scales_h = h0 >> 16;
+    const int ib = lane >> 2;
+    const int g = lane & 3;
+    const int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0x0Fu) |
+                                    (((scales_h >> (2 * ib)) & 3u) << 4));
+    sm_w_row[ib * 8 + g] = static_cast<uint32_t>(iq4nl_decode4_nibbles(vv & 0x0F0F0F0Fu));
+    sm_w_row[ib * 8 + g + 4] =
+        static_cast<uint32_t>(iq4nl_decode4_nibbles((vv >> 4) & 0x0F0F0F0Fu));
+    if (g == 0) sm_ds_row[ib] = d * static_cast<float>(ls - 32);
+}
+
+__device__ __forceinline__ void unpack_q4k_to_smem(uint32_t hdr, uint32_t vv, int lane,
+                                                   uint32_t* sm_w_row, float* sm_ds_row,
+                                                   float* sm_dm_row) {
+    const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hdr, 0);
+    const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, hdr, 1);
+    const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, hdr, 2);
+    const uint32_t s2 = __shfl_sync(0xFFFFFFFFu, hdr, 3);
+    const float d = quant_f16_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+    const float dmin = quant_f16_to_f32(static_cast<uint16_t>(h0 >> 16));
+    const int sb_lo = 2 * (lane >> 3);
+    const int sb_hi = sb_lo + 1;
+    const int g = lane & 7;
+    uint32_t sc_lo = 0, m_lo = 0, sc_hi = 0, m_hi = 0;
+    detail::decode_k4_sc_m_u32(sb_lo, s0, s1, s2, sc_lo, m_lo);
+    detail::decode_k4_sc_m_u32(sb_hi, s0, s1, s2, sc_hi, m_hi);
+    sm_w_row[sb_lo * 8 + g] = vv & 0x0F0F0F0Fu;
+    sm_w_row[sb_hi * 8 + g] = (vv >> 4) & 0x0F0F0F0Fu;
+    if (g == 0) {
+        sm_ds_row[sb_lo] = d * static_cast<float>(sc_lo);
+        sm_dm_row[sb_lo] = dmin * static_cast<float>(m_lo);
+        sm_ds_row[sb_hi] = d * static_cast<float>(sc_hi);
+        sm_dm_row[sb_hi] = dmin * static_cast<float>(m_hi);
     }
 }
 
@@ -502,6 +726,22 @@ __device__ __forceinline__ void unpack_q6k_to_smem(uint32_t u0, uint32_t u1, boo
             static_cast<uint16_t>(odd ? (u1_lane20 >> 16) : (u1_lane20 & 0xFFFFu)));
         const int8_t sc = static_cast<int8_t>((sc_w >> (8 * (lane & 3))) & 0xFFu);
         sm_ds_row[lane] = d * static_cast<float>(sc);
+    }
+}
+
+__device__ __forceinline__ void unpack_iq3s_to_smem(const detail::Iq3sLaneRaw& raw, int lane,
+                                                    uint32_t* sm_w_row, float* sm_ds_row) {
+    uint32_t q_lo = 0, q_hi = 0;
+    float ds_lo = 0.0f, ds_hi = 0.0f;
+    detail::decode_iq3s_lane(raw, lane, q_lo, q_hi, ds_lo, ds_hi);
+    const int chunk64 = lane >> 3;
+    const int g = lane & 7;
+    const int sb_lo = 2 * chunk64;
+    sm_w_row[sb_lo * 8 + g] = q_lo;
+    sm_w_row[(sb_lo + 1) * 8 + g] = q_hi;
+    if (g == 0) {
+        sm_ds_row[sb_lo] = ds_lo;
+        sm_ds_row[sb_lo + 1] = ds_hi;
     }
 }
 
@@ -832,6 +1072,11 @@ void dispatch_dp4a_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
         case F::q5_k:   fn(std::integral_constant<F, F::q5_k>{}); break;
         case F::q6_k:   fn(std::integral_constant<F, F::q6_k>{}); break;
         case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::iq3_s:  fn(std::integral_constant<F, F::iq3_s>{}); break;
+        case F::iq3_xxs: fn(std::integral_constant<F, F::iq3_xxs>{}); break;
+        case F::iq2_xs:  fn(std::integral_constant<F, F::iq2_xs>{}); break;
+        case F::iq2_s:   fn(std::integral_constant<F, F::iq2_s>{}); break;
+        case F::iq2_xxs: fn(std::integral_constant<F, F::iq2_xxs>{}); break;
         default: SEPPIA_CHECK(false, err);
     }
 }

@@ -181,6 +181,10 @@ void embed(const int64_t* tokens, int m, const weights::Dense& table, const floa
         embed(tokens, m, table.data, norm_w, out, paths, stream);
         return;
     }
+    if (is_iq_ext_format(table.format)) {
+        embed_iq_ext(tokens, m, table, norm_w, out, stream);
+        return;
+    }
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
     const dim3 grid(static_cast<unsigned>(m));
     dispatch_dense_format(table.format, "dense::embed(Dense): unsupported format", [&](auto fmt_tag) {
