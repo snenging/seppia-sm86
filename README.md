@@ -74,6 +74,8 @@
 | 8102 | 6175 tok/s | 7889 tok/s |
 | 32150 | 6110 tok/s | 7719 tok/s |
 
+一句话总结：IQ3_S 比 IQ4_XS 慢约 8–24%，换来 4.3 GiB 显存余量；差距来自 IQ 只能走 bf16 解码路径而 IQ4_XS 走 int8 MMA，属于结构性的。
+
 **Qwen3.8-27B**（greedy，`kv=seal4`）
 
 | 量化 | 权重显存 | 解码（无投机） | 预填充 | 投机解码 |
@@ -81,8 +83,6 @@
 | IQ4_XS | 13.5 GiB | 41.6 tok/s（bf16）/ 41.2（seal4） | 2,290 tok/s @2048；2,575 @8192 | — |
 | IQ3_XXS（GSQ-RCO） | 9.6 GiB | 53.9 / 53.3 tok/s | ~1,855 tok/s @8192 | DFlash2 约 131 tok/s |
 | Q2_0（Ternary） | 7.3 GiB | 67.4 / 67.0 tok/s | 1,724 tok/s @8192 | 原生 MTP 79.4 tok/s |
-
-一句话总结：IQ3_S 比 IQ4_XS 慢约 8–24%，换来 4.3 GiB 显存余量；差距来自 IQ 只能走 bf16 解码路径而 IQ4_XS 走 int8 MMA，属于结构性的。
 
 ### 构建
 
@@ -164,6 +164,8 @@ Setup: `kv=seal4`, `ctx=262144`, `prefill-chunk=4096`, `moe-host-mb=1536`, `ple-
 | 8102 | 6175 tok/s | 7889 tok/s |
 | 32150 | 6110 tok/s | 7719 tok/s |
 
+Summary: IQ3_S is ~8–24% slower than IQ4_XS but frees 4.3 GiB of VRAM. The gap is structural — IQ3_S runs the bf16 decode path while IQ4_XS uses the int8 MMA path.
+
 **Qwen3.8-27B** (greedy, `kv=seal4`)
 
 | Quant | Weight VRAM | Decode (no spec) | Prefill | Speculative |
@@ -171,8 +173,6 @@ Setup: `kv=seal4`, `ctx=262144`, `prefill-chunk=4096`, `moe-host-mb=1536`, `ple-
 | IQ4_XS | 13.5 GiB | 41.6 tok/s (bf16) / 41.2 (seal4) | 2,290 tok/s @2048; 2,575 @8192 | — |
 | IQ3_XXS (GSQ-RCO) | 9.6 GiB | 53.9 / 53.3 tok/s | ~1,855 tok/s @8192 | DFlash2 ~131 tok/s |
 | Q2_0 (Ternary) | 7.3 GiB | 67.4 / 67.0 tok/s | 1,724 tok/s @8192 | native MTP 79.4 tok/s |
-
-Summary: IQ3_S is ~8–24% slower than IQ4_XS but frees 4.3 GiB of VRAM. The gap is structural — IQ3_S runs the bf16 decode path while IQ4_XS uses the int8 MMA path.
 
 ### Build
 
