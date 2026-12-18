@@ -11,6 +11,25 @@ Base:
 - Original v0.7.0 model paths remain available, including Qwen4-35B-A3B MoE and Inkling-2-Mini
 - `src/models/qwen4/` keeps the v0.7.0 baseline behavior by default; sm86 topic changes are runtime-gated via `src/models/common/sm86_flags.h` (see the Qwen4 optimization log below)
 
+## Runtime switches at a glance
+
+Every sm86 experiment is runtime-gated. Defaults reproduce stock v0.7.0 behaviour except where noted.
+
+| Env | Values | Default | What it does | Measured verdict |
+| --- | --- | --- | --- | --- |
+| `SEPPIA_SM86_HEAD_S8TC` | `0`/`1`/`2` | `0` (auto) | controls how many head layers keep the s8tc layout | `2` saves ~0.25 GiB at neutral speed; auto is fine |
+| `SEPPIA_SM86_FUSED_M1` | `1` | off | lets `m == 1` take the fused s8tc up+down path | 8.9–10.3% faster decode (ms/round) on IQ3_S no-draft; trades activation precision, kept opt-in |
+| `SEPPIA_SM86_PREFILL_TR` | `32`/`128` | auto (`<=512 ? 32 : 128`) | forces the prefill row-tile height | `32` is 18% slower at 32K; diagnostic only, do not set |
+| `SEPPIA_SM86_PREFILL_GEMM` | `bf16`/`q8` | auto | forces the prefill GEMM family where both exist | forcing IQ4_XS to bf16 costs 24.5% at 32K; diagnostic only |
+| `SEPPIA_SM86_IQ_MULTI_DP4A` | `1` | off | m>1 IQ dp4a fast path | 3.5–8.6% slower per round than generic BF16 MMA; keep off |
+| `SEPPIA_SM86_BALANCED_PREFILL_CHUNKS` | `1` | off | even chunk splitting | neutral on 4K multiples, 5% slower at 4166 tokens |
+| `SEPPIA_SM86_DIRECT_PLE_TREE` | `1` | off | Direct-PLE tree verification | 10–15% slower than chain |
+| `SEPPIA_SM86_DFLASH2_WIDE_KEEP` | `1` | off | decouples wide-window keep from draft tokens | no measurable gain on the chain path |
+| `SEPPIA_SM86_PREFILL_UNPACK_CACHE` | `1` | off | SealKV prefill unpack cache | −3% to −13% at 8K/16K |
+| `SEPPIA_SM86_PREFILL_UNPACK_HEADROOM_MB` | `0`–`8192` | `256` | headroom reserved for the unpack cache | companion knob to the above |
+
+Reproduce a measurement before trusting a row: the same binary changes acceptance and therefore tok/s, so always compare `ms/round = decode_s / spec_graph replays`, not raw tok/s.
+
 ## Optimization rules
 
 1. Keep hardware optimizations runtime-gated by capability and memory budget (`sm_86`, VRAM size/available budget, explicit CLI/env override if needed).
