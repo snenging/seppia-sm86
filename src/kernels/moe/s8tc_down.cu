@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace seppia::kernels::moe {
@@ -370,7 +371,14 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
 }  // namespace
 
 bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape) noexcept {
-    if (m <= 1 || m > k_max_decode_m) return false;
+    // SM86 experiment: allow m == 1 to take the fused up+down path so it can be
+    // compared against the dedicated m=1 up/down split kernels.
+    static const bool fused_m1 = [] {
+        const char* e = std::getenv("SEPPIA_SM86_FUSED_M1");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (m <= 0 || m > k_max_decode_m) return false;
+    if (m == 1 && !fused_m1) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }

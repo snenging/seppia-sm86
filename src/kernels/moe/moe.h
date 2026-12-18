@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace seppia::kernels::moe {
@@ -136,16 +137,39 @@ constexpr int down_tiles(int hidden = 2304) noexcept {
 
 constexpr int tile_rows(int tokens) noexcept { return tokens <= 512 ? 32 : 128; }
 
+// SM86 experiment: allow forcing the prefill row-tile height (32 or 128) at
+// runtime. 0 means "keep the built-in token heuristic".
+inline int prefill_tile_rows_env() noexcept {
+    static const int v = [] {
+        const char* e = std::getenv("SEPPIA_SM86_PREFILL_TR");
+        if (e == nullptr) return 0;
+        const int n = std::atoi(e);
+        return (n == 32 || n == 128) ? n : 0;
+    }();
+    return v;
+}
+
+inline int tile_rows_runtime(int tokens) noexcept {
+    const int ov = prefill_tile_rows_env();
+    return ov != 0 ? ov : tile_rows(tokens);
+}
+
 constexpr int max_tiles(int tokens, const Shape& shape = {}) noexcept {
     if (tokens <= 0) return 0;
     return math::ceil_div(tokens * shape.top_k, tile_rows(tokens)) + shape.experts;
+}
+
+constexpr int max_tiles_tr32(int tokens, const Shape& shape = {}) noexcept {
+    if (tokens <= 0) return 0;
+    return math::ceil_div(tokens * shape.top_k, 32) + shape.experts;
 }
 
 constexpr int tiles_capacity(int max_prefill_tokens, const Shape& shape = {}) noexcept {
     if (max_prefill_tokens <= 0) return 0;
     const int small = max_tiles(max_prefill_tokens < 512 ? max_prefill_tokens : 512, shape);
     const int full = max_tiles(max_prefill_tokens, shape);
-    return small > full ? small : full;
+    const int worst = max_tiles_tr32(max_prefill_tokens, shape);
+    return small > full ? (small > worst ? small : worst) : (full > worst ? full : worst);
 }
 
 constexpr std::size_t decode_scratch_bytes(int max_m, const Shape& shape = {}) noexcept {
@@ -263,7 +287,7 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
     w.pair_token = static_cast<int32_t*>(take(pairs * sizeof(int32_t)));
     w.pair_dst = static_cast<int32_t*>(take(pairs * sizeof(int32_t)));
     w.max_tiles = cap_tiles;
-    w.tile_rows = tile_rows(max_prefill_tokens);
+    w.tile_rows = tile_rows_runtime(max_prefill_tokens);
     w.shape = shape;
     return w;
 }

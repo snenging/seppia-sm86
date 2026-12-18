@@ -6,6 +6,8 @@
 #include "nn/nn_internal.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -67,11 +69,26 @@ struct MissContext {
 
 enum class PrefillGemmKind : std::uint8_t { nvfp4, fp8, q8, int8, bf16 };
 
+// SM86 experiment: force one prefill GEMM family so the s8tc/bf16 vs q8 (int8
+// MMA) trade-off can be measured per format. "bf16" / "q8" / unset (=auto).
+int prefill_gemm_env() noexcept {
+    static const int v = [] {
+        const char* e = std::getenv("SEPPIA_SM86_PREFILL_GEMM");
+        if (e == nullptr) return 0;
+        if (std::strcmp(e, "bf16") == 0) return 1;
+        if (std::strcmp(e, "q8") == 0) return 2;
+        return 0;
+    }();
+    return v;
+}
+
 PrefillGemmKind pick_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayout layout,
                                   bool is_gate_up, int tokens,
                                   const kernels::moe::LaunchPolicy& policy,
                                   const kernels::moe::Shape& shape, bool force_bf16) noexcept {
     if (force_bf16) return PrefillGemmKind::bf16;
+    const int env = prefill_gemm_env();
+    if (env == 1) return PrefillGemmKind::bf16;
     if (kernels::moe::wgemm_nvfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
         return tokens > kernels::moe::k_max_decode_m ? PrefillGemmKind::nvfp4
                                                      : PrefillGemmKind::bf16;
@@ -82,6 +99,7 @@ PrefillGemmKind pick_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayo
     if (kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape)) {
         return PrefillGemmKind::q8;
     }
+    if (env == 2) return PrefillGemmKind::bf16;
     if (!policy.has_fp8 &&
         kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape)) {
         return PrefillGemmKind::int8;

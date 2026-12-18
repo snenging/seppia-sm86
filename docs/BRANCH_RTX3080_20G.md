@@ -167,6 +167,28 @@ Conclusions:
 
 - Verification: IQ3_S loads with mixed IQ+q4_k formats in s8tc layout, produces coherent Chinese writing and Python code with draft on (m>1) and no draft (m=1), and 4K/8K/32K prefill requests complete normally. Default build enables IQ s8tc for supported shapes; `SEPPIA_SM86_IQ_MULTI_DP4A` defaults off.
 
+### Phase 5: fused s8tc / wgemm threshold, row-scale, small-M (2026-12-18)
+
+Three diagnostic env switches were added (all default to the previous behaviour):
+
+| Env | Values | Effect |
+| --- | --- | --- |
+| `SEPPIA_SM86_PREFILL_TR` | `32` / `128` | forces the prefill row-tile height; `tiles_capacity` now always reserves the `tr=32` upper bound so the route tiles stay consistent |
+| `SEPPIA_SM86_PREFILL_GEMM` | `bf16` / `q8` | forces the prefill GEMM family for formats that support both |
+| `SEPPIA_SM86_FUSED_M1` | `1` | lets `m == 1` take the fused s8tc up+down path instead of the dedicated m=1 split kernels |
+
+Findings:
+
+1. **Prefill tile height: 128 is correct, 32 is not a viable threshold.** On IQ3_S with the same 4K/8K/32K sequence, `tr=32` gives 5160 tok/s at 8102 tokens and 5034 tok/s at 32150 tokens versus 6175 / 6110 for the default 128. The 32-row tile quadruples the tile count and loses L2 reuse on a 20 GiB card; the built-in `tokens <= 512 ? 32 : 128` heuristic should be kept as-is.
+
+2. **The IQ3_S vs IQ4_XS prefill gap is a path gap, not a codec gap.** `wgemm_q8_supported()` only admits `iq4_xs`, `q4_k`, `q5_k`, so every IQ3_S token goes through the bf16 wgemm path while UD-IQ4_XS uses the int8-MMA q8 path. Forcing IQ4_XS back to bf16 (`SEPPIA_SM86_PREFILL_GEMM=bf16`) costs 24.5% at 32K (5806 tok/s vs 7230), which is close to the whole IQ3_S deficit. Extending IQ to the q8 path is **not** a drop-in: the q8 kernel assumes 4-bit linear codes (`decode_q8_scale` + nibble unpack + `d`/`m` affine reconstruction) and IQ needs table lookup plus sign handling per sub-block. Re-quantising IQ to int8 at load time would need ~8 bits/weight, i.e. roughly the full 35 GB, which does not fit this card. The 15% IQ3_S prefill deficit is therefore structural and was not chased further.
+
+3. **Small-M path: `m = 1` fused s8tc is a real win, kept opt-in.** With `SEPPIA_SM86_FUSED_M1=1` and no drafter, IQ3_S decode drops from 9.879 to 8.997 ms/round on writing (−8.9%) and from 9.708 to 8.710 ms/round on code (−10.3%), i.e. 101.2 → 111.1 and 103.0 → 114.8 tok/s. The gain comes from skipping one full activation write-back+reload round trip between up and down. It is kept behind the env switch because the fused path quantises the up activation to q8-1 before down, which is the same numeric path the draft (m>1) mode already uses; greedy A/B shows the two paths diverge from the 5th character onward while both stay coherent, so this is a numeric-path trade, not a correctness bug.
+
+4. **Row-scale precompute does not pay for itself on this model.** Per-32-column extra scales would need 35e9 / 32 x 4 B ≈ 4.4 GiB, and even caching only the per-256-column `d` term needs ~550 MiB to remove a single `__half2float` plus a few bit ops per block. The decode/GEMM inner loops are memory-bound on IQ weights, so the saved ALU work is not on the critical path. Not implemented.
+
+Net effect of Phase 5 on the default build: no change (all three switches default off / to the old heuristic). The only actionable item is `SEPPIA_SM86_FUSED_M1=1` for pure no-draft serving, worth roughly 9–10% decode.
+
 ## License
 
 This branch remains under Seppia's **BUSL-1.1** license (`LICENSE`); preserve the license and copyright notices when redistributing. See `CLA.md` for the upstream contribution process if proposing changes back to `sfumato-ai/seppia`.
