@@ -1,10 +1,35 @@
 #pragma once
 
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/quant_decode.cuh"
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/moe/common.cuh"
 
 namespace seppia::kernels::moe::detail {
+
+template <ExpertFormat k_fmt, int M>
+__device__ __forceinline__ void iq_dp4a_256(const uint8_t* blk, int blk_base,
+                                            const int32_t* __restrict__ q_qs,
+                                            const float* __restrict__ q_d, int nblocks, int lane,
+                                            float (&acc)[M]) {
+    if constexpr (k_fmt == ExpertFormat::iq1_s) {
+        qdec::dp4a_256_iq1_s<M>(blk, blk_base, q_qs, q_d, nblocks, lane, acc);
+    } else if constexpr (k_fmt == ExpertFormat::iq1_m) {
+        qdec::dp4a_256_iq1_m<M>(blk, blk_base, q_qs, q_d, nblocks, lane, acc);
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+        qdec::dp4a_256_iq2_xxs<M>(blk, blk_base, q_qs, q_d, nblocks, lane, acc);
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+        qdec::dp4a_256_iq2_xs<M>(blk, blk_base, q_qs, q_d, nblocks, lane, acc);
+    } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+        qdec::dp4a_256_iq2_s<M>(blk, blk_base, q_qs, q_d, nblocks, lane, acc);
+    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+        qdec::dp4a_256_iq3_xxs<M>(blk, blk_base, q_qs, q_d, nblocks, lane, acc);
+    } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
+        qdec::dp4a_256_iq3_s<M>(blk, blk_base, q_qs, q_d, nblocks, lane, acc);
+    } else {
+        static_assert(k_fmt == ExpertFormat::iq1_s, "iq_dp4a_256: unsupported format");
+    }
+}
 
 __device__ __forceinline__ uint32_t q5k_hi_bit(uint32_t vh, int sub) {
     return ((sub <= 4) ? (vh << (4 - sub)) : (vh >> (sub - 4))) & 0x10101010u;
@@ -448,6 +473,44 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         const int ls = static_cast<int>(((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu) |
                                         (((scales_h >> (2 * ib)) & 3u) << 4));
         decode_iq4_chunk32(blk + 8 + ib * 16, d * static_cast<float>(ls - 32), out_bf16x2);
+    } else if constexpr (k_fmt == ExpertFormat::iq1_s || k_fmt == ExpertFormat::iq1_m ||
+                         k_fmt == ExpertFormat::iq2_xxs || k_fmt == ExpertFormat::iq2_xs ||
+                         k_fmt == ExpertFormat::iq2_s || k_fmt == ExpertFormat::iq3_xxs ||
+                         k_fmt == ExpertFormat::iq3_s) {
+        constexpr std::size_t k_blk_bytes =
+            (k_fmt == ExpertFormat::iq1_s)     ? sizeof(BlockIQ1_S)
+            : (k_fmt == ExpertFormat::iq1_m)   ? sizeof(BlockIQ1_M)
+            : (k_fmt == ExpertFormat::iq2_xxs) ? sizeof(BlockIQ2_XXS)
+            : (k_fmt == ExpertFormat::iq2_xs)  ? sizeof(BlockIQ2_XS)
+            : (k_fmt == ExpertFormat::iq2_s)   ? sizeof(BlockIQ2_S)
+            : (k_fmt == ExpertFormat::iq3_xxs) ? sizeof(BlockIQ3_XXS)
+                                               : sizeof(BlockIQ3_S);
+        const int sb = chunk32 >> 3;
+        const int sub0 = (chunk32 & 7) * 32;
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * k_blk_bytes;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float v[8];
+            if constexpr (k_fmt == ExpertFormat::iq1_s) {
+                qdec::decode8_iq1_s(blk, sub0 + g * 8, v);
+            } else if constexpr (k_fmt == ExpertFormat::iq1_m) {
+                qdec::decode8_iq1_m(blk, sub0 + g * 8, v);
+            } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+                qdec::decode8_iq2_xxs(blk, sub0 + g * 8, v);
+            } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+                qdec::decode8_iq2_xs(blk, sub0 + g * 8, v);
+            } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+                qdec::decode8_iq2_s(blk, sub0 + g * 8, v);
+            } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+                qdec::decode8_iq3_xxs(blk, sub0 + g * 8, v);
+            } else {
+                qdec::decode8_iq3_s(blk, sub0 + g * 8, v);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                out_bf16x2[4 * g + i] = pack_bf16x2(v[2 * i], v[2 * i + 1]);
+            }
+        }
     } else if constexpr (k_fmt == ExpertFormat::q2_k) {
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;

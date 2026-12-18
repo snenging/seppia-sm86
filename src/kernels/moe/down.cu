@@ -343,7 +343,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         use_split = policy.split_down_mxfp8;
     } else if (fmt == ExpertFormat::fp8_block) {
         use_split = false;
-    } else if (kH == 2048 && kI == 512 && kExperts == 256 && is_kquant_fast_format(fmt)) {
+    } else if (kH == 2048 && kI == 512 && kExperts == 256 &&
+               (is_kquant_fast_format(fmt) || (m == 1 && is_iq_fast_format(fmt)))) {
         use_split = false;
     } else {
         use_split = policy.split_down_nvfp4 && ws.scratch != nullptr &&
@@ -382,7 +383,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         return;
     }
     if constexpr (kH == 2048 && kI == 512 && kExperts == 256) {
-        if (is_kquant_fast_format(fmt)) {
+        if (is_kquant_fast_format(fmt) || (m == 1 && is_iq_fast_format(fmt))) {
             detail::down_kquant(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                 conv_hist_f32, active_tree_mask, ws, policy, use_tree, evict_first,
                                 enable_pdl, stream);

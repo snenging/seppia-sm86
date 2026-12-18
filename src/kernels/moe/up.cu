@@ -125,7 +125,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
         return;
     }
     if constexpr (kH == 2048 && kI == 512 && kExperts == 256) {
-        if (is_kquant_fast_format(fmt) && delta_gu == nullptr) {
+        if ((is_kquant_fast_format(fmt) || (m == 1 && is_iq_fast_format(fmt))) &&
+            delta_gu == nullptr) {
             detail::up_kquant(x_bf16, m, idx, expert, out_bf16, policy, split, k_softcap,
                               evict_first, enable_pdl, stream);
             return;

@@ -626,6 +626,70 @@ moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __
     pdl_trigger();
 }
 
+template <int kH, int kI, ExpertFormat k_fmt, bool k_split, bool k_softcap, l2::Evict E>
+__global__ void __launch_bounds__(256, 2)
+moe_up_iq_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
+                         const uint8_t* __restrict__ w, uint16_t* __restrict__ out) {
+    static_assert(kH == 2048 && k_topk == 8);
+    constexpr int k_warps = 8;
+    constexpr int k_blocks32 = kH / 32;
+    constexpr int k_blocks256 = kH / 256;
+    constexpr int k_total_tasks = k_topk * kI;
+    constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kH);
+    constexpr int k_blk_bytes = static_cast<int>(expert_row_bytes(k_fmt, 256));
+
+    __shared__ int32_t q_qs[1][k_blocks32][8];
+    __shared__ float q_d[1][k_blocks32];
+    __shared__ Q8SumBuf<false, 1, k_blocks32> q_sum;
+    __shared__ int s_e[k_topk];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int grid_x = static_cast<int>(gridDim.x);
+    const int stride = k_warps * grid_x;
+    const int task0 = warp * grid_x + static_cast<int>(blockIdx.x);
+
+    pdl_wait();
+    if (tid < k_topk) s_e[tid] = pdl_load_dep_i32(idx + tid);
+    quantize_q8_1_coop<256, 1, kH, false>(x, 1, q_qs, q_d, q_sum);
+    __syncthreads();
+
+    auto warp_sum = [](float v) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        return v;
+    };
+
+#pragma unroll 1
+    for (int task = task0; task < k_total_tasks; task += stride) {
+        const int slot = task & (k_topk - 1);
+        const int col = task >> 3;
+        const std::size_t ebase = static_cast<std::size_t>(s_e[slot]) * (2 * kI);
+        const std::size_t gate_row = k_split ? (ebase + col) : (ebase + 2 * col);
+        const std::size_t up_row = k_split ? (ebase + kI + col) : (ebase + 2 * col + 1);
+        const uint8_t* gp = w + gate_row * k_rb;
+        const uint8_t* up = w + up_row * k_rb;
+        float accg[1] = {0.0f};
+        float accu[1] = {0.0f};
+#pragma unroll
+        for (int b = 0; b < k_blocks256; ++b) {
+            const int blk_base = b * 8;
+            iq_dp4a_256<k_fmt, 1>(gp + b * k_blk_bytes, blk_base, &q_qs[0][0][0], &q_d[0][0],
+                                  k_blocks32, lane, accg);
+            iq_dp4a_256<k_fmt, 1>(up + b * k_blk_bytes, blk_base, &q_qs[0][0][0], &q_d[0][0],
+                                  k_blocks32, lane, accu);
+        }
+        const float dg = warp_sum(accg[0]);
+        const float du = warp_sum(accu[0]);
+        if (lane == 0) {
+            out[static_cast<std::size_t>(slot) * kI + col] =
+                f32_to_bf16_bits(swiglu_act<k_softcap>(dg, du));
+        }
+    }
+    pdl_trigger();
+}
+
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split, bool k_softcap,
           l2::Evict E>
 void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
@@ -665,6 +729,27 @@ void up_kquant(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& 
             case ExpertFormat::q6_k:
                 fn(std::integral_constant<ExpertFormat, ExpertFormat::q6_k>{});
                 return;
+            case ExpertFormat::iq1_s:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_s>{});
+                return;
+            case ExpertFormat::iq1_m:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_m>{});
+                return;
+            case ExpertFormat::iq2_xxs:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xxs>{});
+                return;
+            case ExpertFormat::iq2_xs:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xs>{});
+                return;
+            case ExpertFormat::iq2_s:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_s>{});
+                return;
+            case ExpertFormat::iq3_xxs:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_xxs>{});
+                return;
+            case ExpertFormat::iq3_s:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_s>{});
+                return;
             default:
                 SEPPIA_UNREACHABLE();
         }
@@ -677,7 +762,13 @@ void up_kquant(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& 
                 constexpr bool k_sc = std::decay_t<decltype(soft_c)>::value;
                 constexpr l2::Evict k_e =
                     std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
-                if (m == 1) {
+                if constexpr (is_iq_fast_format(k_f)) {
+                    SEPPIA_CHECK(m == 1, "up_kquant: IQ fast path supports m=1 only");
+                    const int grid_x = pick_persistent_grid(k_topk * k_i, 8, policy.sms, 2);
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_iq_m1_fast_kernel<k_h, k_i, k_f, k_sp, k_sc, k_e>, dim3(grid_x),
+                        dim3(256), 0, stream, enable_pdl, x_bf16, idx, w, out_bf16));
+                } else if (m == 1) {
                     const int grid_x = pick_persistent_grid(
                         k_topk * k_i, 8, policy.sms, k_f == ExpertFormat::q6_k ? 2 : 3);
                     CUDA_CHECK(pdl_launch(moe_up_q8_m1_fast_kernel<k_h, k_i, k_f, k_sp, k_sc, k_e>,

@@ -113,6 +113,43 @@ Conclusions from this batch:
 - `DFLASH2_WIDE_KEEP` showed no measurable gain in the current chain path with `--draft-tokens 7` (wide window is only used when tree mode/wide verification triggers); keep default off.
 - The SealKV unpack cache activates (e.g. `158 MiB tokens=8097` / `314 MiB tokens=16113`) and produces correct outputs, but is net negative at 8K and 16K (-3% to -13%): per-request allocation/free and forced chunk-0 unpack outweigh saved unpack work; Qwen4 prefill is attention-bound. Keep default off; only revisit if the cache becomes persistent and 32K+ prefill is enabled.
 
+## Qwen4 IQ series MoE support (phase 4, 2026-12-18)
+
+Model inspected: `Qwen4-35B-A3B-GSQ-RCO-IQ3_S-abliterated.gguf`. Despite the filename it is a mixed-format GSQ-RCO export: most expert gate/up/down tensors are `iq3_s`, some are `iq3_xxs`; layer 1 gate/up are `iq1_m`; layer 0/2 gate/up are `iq2_xxs`; layer 3 gate/up are `iq2_xs`; layer 4/22 gate/up are `iq2_s`; layer 40 is `q4_k`; down layers 15/35 include `iq3_xxs` and other layers include `iq2_s`/`iq2_xxs`.
+
+Implemented (all additive; existing formats and v0.7 default paths unchanged):
+
+- `ExpertFormat` and `quant_blocks.cuh`: added `iq1_s` (50 B), `iq1_m` (56 B), `iq2_xxs` (66 B), `iq2_xs` (74 B), `iq2_s` (82 B), `iq3_xxs` (98 B), `iq3_s` (110 B), all with block size 256; GGUF type mapping and `storage_to_expert()` updated.
+- New `src/kernels/common/quant_decode.cuh`: `decode8_*` and `dp4a_256_*` for all seven formats. Uses the v0.7 `iq_grids.cuh` / `iq3s_grid.cuh` tables. Important: v0.7 `k_iq1s_grid` stores signed int8 bytes (`0xff/0x00/0x01`) while v0.8 uses 4-bit codes, so IQ1 decode reads signed bytes directly and adds `delta`; do not copy v0.8's nibble logic.
+- `src/kernels/moe/decode_formats.cuh`: generic `decode_row_chunk32` fallback for the seven IQ formats (used by generic up/down and wgemm fallback).
+- `src/kernels/moe/wgemm.cu`: prefill-only lane4 IQ decode (`decode_iq_chunk32_lane4`) inside `wgemm_generic_body`; each lane decodes only the 4 bf16x2 words needed by its MMA fragment. Mapping: `byte_off = (c & 1) * 2`, `hi_word = (c >= 2)`.
+- `src/kernels/moe/up_kquant.cu` / `down_kquant.cu` and `up.cu` / `down.cu`: m=1 decode fast path for IQ formats using shared q8 activation + `iq_dp4a_256`; IQ1 delta term uses `delta * sum(q8)` per 32-value block. m>1 (including DFlash2 verify batches) still uses the generic BF16 MMA decode path.
+- No IQ format has an `s8tc_16x256` layout path; IQ models load in row-major layout.
+
+Benchmarks (same RTX 3080 20G profile: `kv=seal4,vision=int8`, `ctx=262144`, `moe-host-mb=1536`, `prefill-chunk=4096`, `ple-io=direct`, external PLE Q4; 5000 max output tokens, temperature 0.7, top_p 0.95, thinking off; writing ends at `finish=stop` early unless noted):
+
+| Test | Writing tok/s | Code tok/s | Accept (writing/code) | VRAM (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| IQ3_S no draft (2819 / 3112 tokens) | 133.4 | 134.8 | — | 14.66 |
+| IQ3_S DFlash2 draft 7 (5000 / 2557 tokens) | 133.6 | 194.4 | 1.21 / 3.26 | 15.17–15.18 |
+| Reference IQ4_XS no draft | 132.1 | 132.7 | — | — |
+| Reference IQ4_XS DFlash2 draft 7 | 115.3 | 231.1 | — | — |
+
+Prefill results (draft off, `--skip-decode`; final build):
+
+| Prompt tokens | prefill_s | tok/s | VRAM (GiB) |
+| ---: | ---: | ---: | ---: |
+| 32150 (32K test) | 5.653 | 5687 | 14.82 |
+| 64262 (64K test) | 11.166 | 5755 | 15.09 |
+| IQ4_XS baseline 32K / 64K | 4.447 / 8.653 | 7230 / 7427 | — |
+
+Conclusions:
+
+- The mixed IQ3_S model loads, produces coherent Chinese writing and Python code, and fits comfortably below the 20 GiB VRAM limit with `kv=seal4`.
+- Removing the IQ3_S prefill lane4 bottleneck raised short-prompt prefill from ~2.25k to ~2.5k tok/s and gives 5.69k / 5.76k tok/s at 32K / 64K, still ~21–22% below IQ4_XS because IQ table lookups and per-subblock scales cost more than q4_k/q6_k arithmetic.
+- m=1 dp4a fast path lifts short decode from ~107–119 to ~119–127 tok/s; long-form no-draft writing/code (~133 tok/s) matches IQ4_XS. With DFlash2 draft, code reaches 194 tok/s (+44% vs no draft) while writing acceptance stays low (~1.21) and is flat vs no draft.
+- Remaining Phase 4/5 work: add an IQ fast path for m>1 draft verification (currently generic MMA), optionally extend IQ formats to s8tc or optimize IQ prefill table lookups, then proceed to phase 5 fused s8tc/wgemm threshold, row-scale precompute, and small-M path selection experiments.
+
 ## License
 
 This branch remains under Seppia's **BUSL-1.1** license (`LICENSE`); preserve the license and copyright notices when redistributing. See `CLA.md` for the upstream contribution process if proposing changes back to `sfumato-ai/seppia`.

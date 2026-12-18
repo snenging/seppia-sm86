@@ -153,8 +153,15 @@ inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view,
     {"iq4_xs", ExpertFormat::iq4_xs},
     {"mxfp4", ExpertFormat::mxfp4},
     {"exl3", ExpertFormat::exl3},
+    {"iq1_s", ExpertFormat::iq1_s},
+    {"iq1_m", ExpertFormat::iq1_m},
+    {"iq2_xxs", ExpertFormat::iq2_xxs},
+    {"iq2_xs", ExpertFormat::iq2_xs},
+    {"iq2_s", ExpertFormat::iq2_s},
+    {"iq3_xxs", ExpertFormat::iq3_xxs},
+    {"iq3_s", ExpertFormat::iq3_s},
 });
-static_assert(k_expert_names.size() == 18);
+static_assert(k_expert_names.size() == 25);
 
 enum class Exl3DenseMode : uint8_t {
     native = 0,
@@ -272,6 +279,13 @@ constexpr FormatSpec expert_spec(ExpertFormat fmt) noexcept {
         case ExpertFormat::iq4_xs:    return {256, 1,   136, false, false, false, 2176};
         case ExpertFormat::mxfp4:     return {32,  1,   17,  false, false, false, 0};
         case ExpertFormat::exl3:      return {128, 128, 0,   true,  false, false, 0};
+        case ExpertFormat::iq1_s:     return {256, 1,   50,  false, false, false, 0};
+        case ExpertFormat::iq1_m:     return {256, 1,   56,  false, false, false, 0};
+        case ExpertFormat::iq2_xxs:   return {256, 1,   66,  false, false, false, 0};
+        case ExpertFormat::iq2_xs:    return {256, 1,   74,  false, false, false, 0};
+        case ExpertFormat::iq2_s:     return {256, 1,   82,  false, false, false, 0};
+        case ExpertFormat::iq3_xxs:   return {256, 1,   98,  false, false, false, 0};
+        case ExpertFormat::iq3_s:     return {256, 1,   110, false, false, false, 0};
     }
     return {};
 }

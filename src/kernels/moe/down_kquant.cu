@@ -736,6 +736,61 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
                                                     conv_hist, tree_mask);
 }
 
+template <int kH, int kI, ExpertFormat k_fmt, l2::Evict E>
+__global__ void __launch_bounds__(256, 2)
+moe_down_iq_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
+                           const float* __restrict__ wts, const uint8_t* __restrict__ w,
+                           const float* __restrict__ conv_w, float* __restrict__ conv_state,
+                           float* __restrict__ out, float* __restrict__ conv_hist) {
+    static_assert(kI == 512);
+    constexpr int k_rows = 8;
+    constexpr int k_blocks32 = kI / 32;
+    constexpr int k_blocks256 = kI / 256;
+    constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kI);
+    constexpr int k_blk_bytes = static_cast<int>(expert_row_bytes(k_fmt, 256));
+
+    __shared__ int32_t q_qs[k_topk][k_blocks32][8];
+    __shared__ float q_d[k_topk][k_blocks32];
+    __shared__ Q8SumBuf<false, k_topk, k_blocks32> q_sum;
+    __shared__ int s_e[k_topk];
+    __shared__ float s_wts[k_topk];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row = static_cast<int>(blockIdx.x) * k_rows + warp;
+
+    pdl_wait();
+    if (tid < k_topk) {
+        s_e[tid] = pdl_load_dep_i32(idx + tid);
+        s_wts[tid] = load_ro_f32(wts + tid);
+    }
+    quantize_q8_1_coop<256, k_topk, kI, false>(act, k_topk, q_qs, q_d, q_sum);
+    __syncthreads();
+
+    float acc = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < k_topk; ++slot) {
+        const std::size_t row_off = static_cast<std::size_t>(s_e[slot]) * kH + row;
+        const uint8_t* rp = w + row_off * k_rb;
+        const int32_t* qq = &q_qs[slot][0][0];
+        const float* qd = &q_d[slot][0];
+        float a[1] = {0.0f};
+#pragma unroll
+        for (int b = 0; b < k_blocks256; ++b) {
+            iq_dp4a_256<k_fmt, 1>(rp + b * k_blk_bytes, b * 8, qq, qd, k_blocks32, lane, a);
+        }
+        float dot = a[0];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        if (lane == 0) acc = __fadd_rn(acc, __fmul_rn(s_wts[slot], round_bf16(dot)));
+    }
+    pdl_trigger();
+    if (lane == 0) {
+        apply_down_epilogue_m1<kH>(row, round_bf16(acc), conv_w, conv_state, out, conv_hist);
+    }
+}
+
 template <int kH, int kI, int kExperts, ExpertFormat kF, l2::Evict kE>
 void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                          const Expert& expert, const float* conv_w, float* conv_state,
@@ -743,6 +798,12 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                          const Workspace& ws, const LaunchPolicy& policy, bool use_tree,
                          bool enable_pdl, cudaStream_t stream) {
     const auto* w = static_cast<const uint8_t*>(expert.w2);
+    if constexpr (is_iq_fast_format(kF)) {
+        SEPPIA_CHECK(m == 1, "down_kquant: IQ fast path supports m=1 only");
+        CUDA_CHECK(pdl_launch(moe_down_iq_m1_fast_kernel<kH, kI, kF, kE>, dim3(kH / 8),
+                              dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
+                              conv_state, out_f32, conv_hist_f32));
+    } else {
     if (m == 1) {
         if constexpr (kF == ExpertFormat::q4_k || kF == ExpertFormat::q5_k ||
                       kF == ExpertFormat::q6_k) {
@@ -830,6 +891,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
             });
         }
     }
+    }
 }
 
 }  // namespace
@@ -856,11 +918,35 @@ void down_kquant(const uint16_t* act_bf16, int m, const int32_t* idx, const floa
             case ExpertFormat::q6_k:
                 fn(std::integral_constant<ExpertFormat, ExpertFormat::q6_k>{});
                 return;
+            case ExpertFormat::iq1_s:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_s>{});
+                return;
+            case ExpertFormat::iq1_m:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_m>{});
+                return;
+            case ExpertFormat::iq2_xxs:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xxs>{});
+                return;
+            case ExpertFormat::iq2_xs:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xs>{});
+                return;
+            case ExpertFormat::iq2_s:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_s>{});
+                return;
+            case ExpertFormat::iq3_xxs:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_xxs>{});
+                return;
+            case ExpertFormat::iq3_s:
+                fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_s>{});
+                return;
             default:
                 SEPPIA_UNREACHABLE();
         }
     };
     dispatch_fmt([&](auto fmt_tag) {
+        if constexpr (is_iq_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
+            SEPPIA_CHECK(m == 1, "down_kquant: IQ fast path supports m=1 only");
+        }
         dispatch_evict(evict_first, [&](auto evict_c) {
             launch_down_q4_fast<k_h, k_i, k_experts, std::decay_t<decltype(fmt_tag)>::value,
                                 std::decay_t<decltype(evict_c)>::value>(

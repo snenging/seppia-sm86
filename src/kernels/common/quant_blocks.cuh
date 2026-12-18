@@ -26,6 +26,12 @@ inline constexpr int k_qk_q5_k = 256;
 inline constexpr int k_qk_q6_k = 256;
 inline constexpr int k_qk_iq4_nl = 32;
 inline constexpr int k_qk_iq4_xs = 256;
+inline constexpr int k_qk_iq1_s = 256;
+inline constexpr int k_qk_iq1_m = 256;
+inline constexpr int k_qk_iq2_xxs = 256;
+inline constexpr int k_qk_iq2_xs = 256;
+inline constexpr int k_qk_iq2_s = 256;
+inline constexpr int k_qk_iq3_xxs = 256;
 inline constexpr int k_qk_iq3_s = 256;
 inline constexpr int k_qk_mxfp4 = 32;
 
@@ -102,6 +108,47 @@ struct BlockIQ4_XS {
     uint8_t qs[128];
 };
 static_assert(sizeof(BlockIQ4_XS) == 136);
+
+struct BlockIQ1_S {
+    uint16_t d;
+    uint8_t qs[32];
+    uint16_t qh[8];
+};
+static_assert(sizeof(BlockIQ1_S) == 50);
+
+struct BlockIQ1_M {
+    uint8_t qs[32];
+    uint8_t qh[16];
+    uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ1_M) == 56);
+
+struct BlockIQ2_XXS {
+    uint16_t d;
+    uint16_t qs[32];
+};
+static_assert(sizeof(BlockIQ2_XXS) == 66);
+
+struct BlockIQ2_XS {
+    uint16_t d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ2_XS) == 74);
+
+struct BlockIQ2_S {
+    uint16_t d;
+    uint8_t qs[64];
+    uint8_t qh[8];
+    uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ2_S) == 82);
+
+struct BlockIQ3_XXS {
+    uint16_t d;
+    uint8_t qs[96];
+};
+static_assert(sizeof(BlockIQ3_XXS) == 98);
 
 struct BlockIQ3_S {
     uint16_t d;
