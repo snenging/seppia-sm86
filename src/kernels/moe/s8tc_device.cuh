@@ -154,7 +154,69 @@ __device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ til
                                                  int lane, int gid, LoadBFn&& load_b,
                                                  LoadDsFn&& load_ds, float (&acc)[4]) {
     const uint64_t pol = l2::policy<E>();
-    if constexpr (k_fmt == ExpertFormat::q2_k) {
+    if constexpr (is_iq_moe_s8tc_format(k_fmt)) {
+        constexpr bool k_split16 =
+            k_fmt == ExpertFormat::iq1_m || k_fmt == ExpertFormat::iq2_xs ||
+            k_fmt == ExpertFormat::iq2_s;
+        const auto* tile = reinterpret_cast<const MoeS8tcTile<k_fmt>*>(tile_ptr);
+        const int gth = lane & 3;
+        const int gl = gth >> 1;
+        const int gh = 2 + gl;
+        const int h = gth & 1;
+        const uint8_t* blk0 = tile->blk[gid];
+        const uint8_t* blk1 = tile->blk[gid + 8];
+#pragma unroll 1
+        for (int sub = 0; sub < 8; ++sub) {
+            const IqQuarterBlock q0l = decode_iq_quarter<k_fmt>(blk0, sub, gl, h);
+            const IqQuarterBlock q1l = decode_iq_quarter<k_fmt>(blk1, sub, gl, h);
+            const IqQuarterBlock q0h = decode_iq_quarter<k_fmt>(blk0, sub, gh, h);
+            const IqQuarterBlock q1h = decode_iq_quarter<k_fmt>(blk1, sub, gh, h);
+            const int blkid = sb * 8 + sub;
+            uint32_t b0 = 0u;
+            uint32_t b1 = 0u;
+            load_b(blkid, b0, b1);
+            float2 xd0{};
+            float2 xd1{};
+            load_ds(blkid, xd0, xd1);
+            if constexpr (k_split16) {
+                uint32_t a_lo[4] = {q0l.q, q1l.q, 0u, 0u};
+                uint32_t a_hi[4] = {0u, 0u, q0h.q, q1h.q};
+                int32_t d_lo[4];
+                int32_t d_hi[4];
+                mma_m16n8k32_s8_z(d_lo, a_lo, b0, 0u);
+                mma_m16n8k32_s8_z(d_hi, a_hi, 0u, b1);
+                const float s0l = q0l.db * xd0.x;
+                const float s1l = q1l.db * xd0.x;
+                const float s0h = q0h.db * xd0.x;
+                const float s1h = q1h.db * xd0.x;
+                acc[0] = fmaf(s0l, static_cast<float>(d_lo[0]),
+                              fmaf(s0h, static_cast<float>(d_hi[0]), acc[0]));
+                acc[2] = fmaf(s1l, static_cast<float>(d_lo[2]),
+                              fmaf(s1h, static_cast<float>(d_hi[2]), acc[2]));
+                if constexpr (!k_m1) {
+                    const float t0l = q0l.db * xd1.x;
+                    const float t1l = q1l.db * xd1.x;
+                    const float t0h = q0h.db * xd1.x;
+                    const float t1h = q1h.db * xd1.x;
+                    acc[1] = fmaf(t0l, static_cast<float>(d_lo[1]),
+                                  fmaf(t0h, static_cast<float>(d_hi[1]), acc[1]));
+                    acc[3] = fmaf(t1l, static_cast<float>(d_lo[3]),
+                                  fmaf(t1h, static_cast<float>(d_hi[3]), acc[3]));
+                }
+            } else {
+                uint32_t a_op[4] = {q0l.q, q1l.q, q0h.q, q1h.q};
+                int32_t d_int[4];
+                mma_m16n8k32_s8_z(d_int, a_op, b0, b1);
+                acc[0] = fmaf(q0l.db * xd0.x, static_cast<float>(d_int[0]), acc[0]);
+                acc[2] = fmaf(q1l.db * xd0.x, static_cast<float>(d_int[2]), acc[2]);
+                if constexpr (!k_m1) {
+                    acc[1] = fmaf(q0l.db * xd1.x, static_cast<float>(d_int[1]), acc[1]);
+                    acc[3] = fmaf(q1l.db * xd1.x, static_cast<float>(d_int[3]), acc[3]);
+                }
+            }
+        }
+        return;
+    } else if constexpr (k_fmt == ExpertFormat::q2_k) {
         const auto* tile = reinterpret_cast<const MoeS8tcTileQ2_K*>(tile_ptr);
         const uint32_t dm0_raw = __ldg(&tile->dm[gid]);
         const uint32_t dm1_raw = __ldg(&tile->dm[gid + 8]);

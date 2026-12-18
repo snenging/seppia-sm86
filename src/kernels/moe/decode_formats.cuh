@@ -31,6 +31,268 @@ __device__ __forceinline__ void iq_dp4a_256(const uint8_t* blk, int blk_base,
     }
 }
 
+struct IqLaneBlock {
+    int32_t q0;
+    int32_t q1;
+    float db;
+    float delta;
+};
+
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ IqLaneBlock decode_iq_lane_block(const uint8_t* __restrict__ blk,
+                                                            int lane) {
+    const int sb = lane >> 2;
+    const int g = lane & 3;
+    IqLaneBlock w{};
+    if constexpr (k_fmt == ExpertFormat::iq1_s) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint16_t qh = qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk + 34 + sb * 2));
+        const float dl = d * static_cast<float>(2u * ((qh >> 12) & 7u) + 1u);
+        w.delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+        const uint32_t idx = static_cast<uint32_t>(__ldg(blk + 2 + sb * 4 + g)) |
+                             ((static_cast<uint32_t>(qh >> (3 * g)) & 7u) << 8);
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq1s_grid + idx);
+        w.q0 = static_cast<int32_t>(static_cast<uint32_t>(g64));
+        w.q1 = static_cast<int32_t>(static_cast<uint32_t>(g64 >> 32));
+        w.db = dl;
+    } else if constexpr (k_fmt == ExpertFormat::iq1_m) {
+        const auto* sc16 = reinterpret_cast<const uint16_t*>(blk + 48);
+        const uint16_t s0 = qdec::ld16_b2(sc16 + 0);
+        const uint16_t s1 = qdec::ld16_b2(sc16 + 1);
+        const uint16_t s2 = qdec::ld16_b2(sc16 + 2);
+        const uint16_t s3 = qdec::ld16_b2(sc16 + 3);
+        const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) |
+                                                      ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+        const float d = quant_f16_to_f32(d_bits);
+        const uint16_t sc_w = (sb < 2) ? s0 : (sb < 4) ? s1 : (sb < 6) ? s2 : s3;
+        const int sc_shift = 6 * (sb & 1) + (g >= 2 ? 3 : 0);
+        const float dl = d * static_cast<float>(2u * ((sc_w >> sc_shift) & 7u) + 1u);
+        const uint8_t qhb = __ldg(blk + 32 + 2 * sb + (g >> 1));
+        const uint32_t qhl =
+            (g & 1) ? static_cast<uint32_t>(qhb >> 4) : static_cast<uint32_t>(qhb & 0x0Fu);
+        w.delta = (qhl & 8u) ? -0.125f : 0.125f;
+        const uint32_t idx = static_cast<uint32_t>(__ldg(blk + sb * 4 + g)) |
+                             ((qhl & 7u) << 8);
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq1s_grid + idx);
+        w.q0 = static_cast<int32_t>(static_cast<uint32_t>(g64));
+        w.q1 = static_cast<int32_t>(static_cast<uint32_t>(g64 >> 32));
+        w.db = dl;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t a0 = qdec::ld32_b2(reinterpret_cast<const uint16_t*>(blk + 2 + sb * 8));
+        const uint32_t a1 = qdec::ld32_b2(reinterpret_cast<const uint16_t*>(blk + 6 + sb * 8));
+        const float db = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq2xxs_grid + ((a0 >> (8 * g)) & 0xFFu));
+        const uint32_t signs = qdec::unpack_iq_ksigns(a1 >> (7 * g));
+        w.q0 = static_cast<int32_t>(
+            qdec::apply_sign_nib4(static_cast<uint32_t>(g64), signs & 0x0Fu));
+        w.q1 = static_cast<int32_t>(
+            qdec::apply_sign_nib4(static_cast<uint32_t>(g64 >> 32), (signs >> 4) & 0x0Fu));
+        w.db = db;
+        w.delta = 0.0f;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint16_t q16 =
+            qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (sb * 4 + g) * 2));
+        const uint8_t sc_b = __ldg(blk + 66 + sb);
+        const uint32_t ls = (g < 2) ? static_cast<uint32_t>(sc_b & 0x0Fu)
+                                    : static_cast<uint32_t>(sc_b >> 4);
+        const float db = d * (0.5f + static_cast<float>(ls)) * 0.25f;
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq2xs_grid + (q16 & 511u));
+        const uint32_t signs = qdec::unpack_iq_ksigns(static_cast<uint32_t>(q16 >> 9));
+        w.q0 = static_cast<int32_t>(
+            qdec::apply_sign_nib4(static_cast<uint32_t>(g64), signs & 0x0Fu));
+        w.q1 = static_cast<int32_t>(
+            qdec::apply_sign_nib4(static_cast<uint32_t>(g64 >> 32), (signs >> 4) & 0x0Fu));
+        w.db = db;
+        w.delta = 0.0f;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t qs_b = static_cast<uint32_t>(__ldg(blk + 2 + sb * 4 + g));
+        const uint32_t qh_b = static_cast<uint32_t>(__ldg(blk + 66 + sb));
+        const uint32_t s_b = static_cast<uint32_t>(__ldg(blk + 34 + sb * 4 + g));
+        const uint8_t sc_b = __ldg(blk + 74 + sb);
+        const uint32_t ls = (g < 2) ? static_cast<uint32_t>(sc_b & 0x0Fu)
+                                    : static_cast<uint32_t>(sc_b >> 4);
+        const float db = d * (0.5f + static_cast<float>(ls)) * 0.25f;
+        const uint32_t idx = qs_b | ((qh_b << (8 - 2 * g)) & 0x300u);
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq2s_grid + idx);
+        w.q0 = static_cast<int32_t>(qdec::apply_sign_nib4(static_cast<uint32_t>(g64), s_b & 0x0Fu));
+        w.q1 = static_cast<int32_t>(
+            qdec::apply_sign_nib4(static_cast<uint32_t>(g64 >> 32), (s_b >> 4) & 0x0Fu));
+        w.db = db;
+        w.delta = 0.0f;
+    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t a = qdec::ld32_b2(reinterpret_cast<const uint16_t*>(blk + 66 + sb * 4));
+        const float db = d * (0.5f + static_cast<float>(a >> 28)) * 0.5f;
+        const uint32_t q2 = static_cast<uint32_t>(
+            qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (sb * 4 + g) * 2)));
+        const uint32_t g0 = __ldg(qdec::iq_tab::k_iq3xxs_grid + (q2 & 0xFFu));
+        const uint32_t g1 = __ldg(qdec::iq_tab::k_iq3xxs_grid + (q2 >> 8));
+        const uint32_t signs = qdec::unpack_iq_ksigns(a >> (7 * g));
+        w.q0 = static_cast<int32_t>(qdec::apply_sign_nib4(g0, signs & 0x0Fu));
+        w.q1 = static_cast<int32_t>(qdec::apply_sign_nib4(g1, (signs >> 4) & 0x0Fu));
+        w.db = db;
+        w.delta = 0.0f;
+    } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint8_t sc_b = __ldg(blk + 106 + (sb >> 1));
+        const uint32_t ls = (sb & 1) ? static_cast<uint32_t>(sc_b >> 4)
+                                     : static_cast<uint32_t>(sc_b & 0x0Fu);
+        const float db = d * static_cast<float>(1u + 2u * ls);
+        const uint32_t q2 = static_cast<uint32_t>(
+            qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (sb * 4 + g) * 2)));
+        const uint32_t qh_b = static_cast<uint32_t>(__ldg(blk + 66 + sb));
+        const uint32_t i0 = (q2 & 0xFFu) | ((qh_b << (8 - 2 * g)) & 0x100u);
+        const uint32_t i1 = (q2 >> 8) | ((qh_b << (7 - 2 * g)) & 0x100u);
+        const uint32_t g0 = __ldg(::k_iq3s_grid + i0);
+        const uint32_t g1 = __ldg(::k_iq3s_grid + i1);
+        const uint32_t s_b = static_cast<uint32_t>(__ldg(blk + 74 + sb * 4 + g));
+        w.q0 = static_cast<int32_t>(qdec::apply_sign_nib4(g0, s_b & 0x0Fu));
+        w.q1 = static_cast<int32_t>(qdec::apply_sign_nib4(g1, (s_b >> 4) & 0x0Fu));
+        w.db = db;
+        w.delta = 0.0f;
+    } else {
+        static_assert(k_fmt == ExpertFormat::iq3_s, "decode_iq_lane_block: unsupported format");
+    }
+    return w;
+}
+
+struct IqQuarterBlock {
+    uint32_t q;
+    float db;
+};
+
+// Decodes one 4-weight quarter (group 0..3, half 0..1) of a 32-column IQ
+// subblock. q packs four signed int8 weights (for IQ1 the weights are scaled
+// by 8 and db already contains the 1/8 factor, folding the +-0.125 delta in).
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ IqQuarterBlock decode_iq_quarter(const uint8_t* __restrict__ blk,
+                                                            int sb, int g, int half) {
+    IqQuarterBlock w{};
+    if constexpr (k_fmt == ExpertFormat::iq1_s) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint16_t qh = qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk + 34 + sb * 2));
+        const float dl = d * static_cast<float>(2u * ((qh >> 12) & 7u) + 1u);
+        const uint32_t idx = static_cast<uint32_t>(__ldg(blk + 2 + sb * 4 + g)) |
+                             ((static_cast<uint32_t>(qh >> (3 * g)) & 7u) << 8);
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq1s_grid + idx);
+        const uint32_t gw = half ? static_cast<uint32_t>(g64 >> 32) : static_cast<uint32_t>(g64);
+        const uint32_t q8 = (gw << 3) & 0xF8F8F8F8u;
+        w.q = (qh & 0x8000u) ? static_cast<uint32_t>(__vsub4(static_cast<int>(q8), 0x01010101))
+                             : static_cast<uint32_t>(__vadd4(static_cast<int>(q8), 0x01010101));
+        w.db = dl * 0.125f;
+    } else if constexpr (k_fmt == ExpertFormat::iq1_m) {
+        const auto* sc16 = reinterpret_cast<const uint16_t*>(blk + 48);
+        const uint16_t s0 = qdec::ld16_b2(sc16 + 0);
+        const uint16_t s1 = qdec::ld16_b2(sc16 + 1);
+        const uint16_t s2 = qdec::ld16_b2(sc16 + 2);
+        const uint16_t s3 = qdec::ld16_b2(sc16 + 3);
+        const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) |
+                                                      ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+        const float d = quant_f16_to_f32(d_bits);
+        const uint16_t sc_w = (sb < 2) ? s0 : (sb < 4) ? s1 : (sb < 6) ? s2 : s3;
+        const int sc_shift = 6 * (sb & 1) + (g >= 2 ? 3 : 0);
+        const float dl = d * static_cast<float>(2u * ((sc_w >> sc_shift) & 7u) + 1u);
+        const uint8_t qhb = __ldg(blk + 32 + 2 * sb + (g >> 1));
+        const uint32_t qhl =
+            (g & 1) ? static_cast<uint32_t>(qhb >> 4) : static_cast<uint32_t>(qhb & 0x0Fu);
+        const uint32_t idx = static_cast<uint32_t>(__ldg(blk + sb * 4 + g)) | ((qhl & 7u) << 8);
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq1s_grid + idx);
+        const uint32_t gw = half ? static_cast<uint32_t>(g64 >> 32) : static_cast<uint32_t>(g64);
+        const uint32_t q8 = (gw << 3) & 0xF8F8F8F8u;
+        w.q = (qhl & 8u) ? static_cast<uint32_t>(__vsub4(static_cast<int>(q8), 0x01010101))
+                         : static_cast<uint32_t>(__vadd4(static_cast<int>(q8), 0x01010101));
+        w.db = dl * 0.125f;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t a0 = qdec::ld32_b2(reinterpret_cast<const uint16_t*>(blk + 2 + sb * 8));
+        const uint32_t a1 = qdec::ld32_b2(reinterpret_cast<const uint16_t*>(blk + 6 + sb * 8));
+        const float db = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq2xxs_grid + ((a0 >> (8 * g)) & 0xFFu));
+        const uint32_t signs = qdec::unpack_iq_ksigns(a1 >> (7 * g));
+        w.q = half ? qdec::apply_sign_nib4(static_cast<uint32_t>(g64 >> 32), (signs >> 4) & 0x0Fu)
+                   : qdec::apply_sign_nib4(static_cast<uint32_t>(g64), signs & 0x0Fu);
+        w.db = db;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint16_t q16 =
+            qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (sb * 4 + g) * 2));
+        const uint8_t sc_b = __ldg(blk + 66 + sb);
+        const uint32_t ls = (g < 2) ? static_cast<uint32_t>(sc_b & 0x0Fu)
+                                    : static_cast<uint32_t>(sc_b >> 4);
+        const float db = d * (0.5f + static_cast<float>(ls)) * 0.25f;
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq2xs_grid + (q16 & 511u));
+        const uint32_t signs = qdec::unpack_iq_ksigns(static_cast<uint32_t>(q16 >> 9));
+        w.q = half ? qdec::apply_sign_nib4(static_cast<uint32_t>(g64 >> 32), (signs >> 4) & 0x0Fu)
+                   : qdec::apply_sign_nib4(static_cast<uint32_t>(g64), signs & 0x0Fu);
+        w.db = db;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t qs_b = static_cast<uint32_t>(__ldg(blk + 2 + sb * 4 + g));
+        const uint32_t qh_b = static_cast<uint32_t>(__ldg(blk + 66 + sb));
+        const uint32_t s_b = static_cast<uint32_t>(__ldg(blk + 34 + sb * 4 + g));
+        const uint8_t sc_b = __ldg(blk + 74 + sb);
+        const uint32_t ls = (g < 2) ? static_cast<uint32_t>(sc_b & 0x0Fu)
+                                    : static_cast<uint32_t>(sc_b >> 4);
+        const float db = d * (0.5f + static_cast<float>(ls)) * 0.25f;
+        const uint32_t idx = qs_b | ((qh_b << (8 - 2 * g)) & 0x300u);
+        const uint64_t g64 = __ldg(qdec::iq_tab::k_iq2s_grid + idx);
+        w.q = half ? qdec::apply_sign_nib4(static_cast<uint32_t>(g64 >> 32), (s_b >> 4) & 0x0Fu)
+                   : qdec::apply_sign_nib4(static_cast<uint32_t>(g64), s_b & 0x0Fu);
+        w.db = db;
+    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t a = qdec::ld32_b2(reinterpret_cast<const uint16_t*>(blk + 66 + sb * 4));
+        const float db = d * (0.5f + static_cast<float>(a >> 28)) * 0.5f;
+        const uint32_t q2 = static_cast<uint32_t>(
+            qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (sb * 4 + g) * 2)));
+        const uint32_t g0 = __ldg(qdec::iq_tab::k_iq3xxs_grid + (q2 & 0xFFu));
+        const uint32_t g1 = __ldg(qdec::iq_tab::k_iq3xxs_grid + (q2 >> 8));
+        const uint32_t signs = qdec::unpack_iq_ksigns(a >> (7 * g));
+        w.q = half ? qdec::apply_sign_nib4(g1, (signs >> 4) & 0x0Fu)
+                   : qdec::apply_sign_nib4(g0, signs & 0x0Fu);
+        w.db = db;
+    } else {
+        static_assert(k_fmt == ExpertFormat::iq3_s, "decode_iq_quarter: unsupported format");
+        const float d = quant_f16_to_f32(qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint8_t sc_b = __ldg(blk + 106 + (sb >> 1));
+        const uint32_t ls = (sb & 1) ? static_cast<uint32_t>(sc_b >> 4)
+                                     : static_cast<uint32_t>(sc_b & 0x0Fu);
+        const float db = d * static_cast<float>(1u + 2u * ls);
+        const uint32_t q2 = static_cast<uint32_t>(
+            qdec::ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (sb * 4 + g) * 2)));
+        const uint32_t qh_b = static_cast<uint32_t>(__ldg(blk + 66 + sb));
+        const uint32_t i0 = (q2 & 0xFFu) | ((qh_b << (8 - 2 * g)) & 0x100u);
+        const uint32_t i1 = (q2 >> 8) | ((qh_b << (7 - 2 * g)) & 0x100u);
+        const uint32_t s_b = static_cast<uint32_t>(__ldg(blk + 74 + sb * 4 + g));
+        if (half) {
+            w.q = qdec::apply_sign_nib4(__ldg(::k_iq3s_grid + i1), (s_b >> 4) & 0x0Fu);
+        } else {
+            w.q = qdec::apply_sign_nib4(__ldg(::k_iq3s_grid + i0), s_b & 0x0Fu);
+        }
+        w.db = db;
+    }
+    return w;
+}
+
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ float iq_dot_lane_block(const IqLaneBlock& w,
+                                                   const int32_t* __restrict__ q8_qs,
+                                                   const float* __restrict__ q8_d, int b32, int g) {
+    const int32_t x0 = q8_qs[b32 * 8 + 2 * g];
+    const int32_t x1 = q8_qs[b32 * 8 + 2 * g + 1];
+    const int32_t dp = __dp4a(w.q1, x1, __dp4a(w.q0, x0, 0));
+    const float xd = q8_d[b32];
+    if constexpr (k_fmt == ExpertFormat::iq1_s || k_fmt == ExpertFormat::iq1_m) {
+        const int32_t sum_x8 = __dp4a(0x01010101, x1, __dp4a(0x01010101, x0, 0));
+        return (w.db * xd) * (static_cast<float>(dp) + w.delta * static_cast<float>(sum_x8));
+    } else {
+        return (w.db * xd) * static_cast<float>(dp);
+    }
+}
+
 __device__ __forceinline__ uint32_t q5k_hi_bit(uint32_t vh, int sub) {
     return ((sub <= 4) ? (vh << (4 - sub)) : (vh >> (sub - 4))) & 0x10101010u;
 }
@@ -675,7 +937,8 @@ __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, in
                                                         int k_cols, int chunk32,
                                                         uint32_t (&out_bf16x2)[16]) {
     static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k ||
-                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k);
+                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k ||
+                  is_iq_moe_s8tc_format(k_fmt));
     const int n_rt = rows_per_expert >> 4;
     const int n_sb = k_cols >> 8;
     const int rt = local_row >> 4;
@@ -691,7 +954,14 @@ __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, in
         static_cast<std::size_t>(sb);
 
     const auto* tile = reinterpret_cast<const MoeS8tcTile<k_fmt>*>(codes) + tile_idx;
-    if constexpr (k_fmt == ExpertFormat::q2_k) {
+    if constexpr (is_iq_moe_s8tc_format(k_fmt)) {
+        // The IQ tile stores one 256-column block contiguously per row.
+        // Reuse the generic chunk decoder with chunk32=sub to keep one shared
+        // pass over the block header instead of re-reading it per quarter.
+        decode_row_chunk32<k_fmt>(tile->blk[r_in_tile], nullptr, nullptr, 0, 0, k_cols, sub,
+                                  out_bf16x2);
+        return;
+    } else if constexpr (k_fmt == ExpertFormat::q2_k) {
         const S8tcU32x4 sc = tile->sc[r_in_tile];
         const uint32_t dm_raw = tile->dm[r_in_tile];
         const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&dm_raw));

@@ -791,6 +791,137 @@ moe_down_iq_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
     }
 }
 
+__device__ __forceinline__ float iq_dot_q8block(const IqLaneBlock& w, const Q8Block& qb, int g) {
+    const int32_t x0 = qb.qs[2 * g + 0];
+    const int32_t x1 = qb.qs[2 * g + 1];
+    const int32_t dp = __dp4a(w.q1, x1, __dp4a(w.q0, x0, 0));
+    if ((w.delta == 0.0f)) {
+        return (w.db * qb.d) * static_cast<float>(dp);
+    }
+    const int32_t sum_x8 = __dp4a(0x01010101, x1, __dp4a(0x01010101, x0, 0));
+    return (w.db * qb.d) * (static_cast<float>(dp) + w.delta * static_cast<float>(sum_x8));
+}
+
+template <int kH, int kI, ExpertFormat k_fmt, bool Tree, l2::Evict E>
+__global__ void __launch_bounds__(256, 2)
+moe_down_iq_multi_fast_kernel(const Q8Block* __restrict__ q_act, const int32_t* __restrict__ idx,
+                              const float* __restrict__ wts, const uint8_t* __restrict__ w,
+                              int m, const float* __restrict__ conv_w,
+                              float* __restrict__ conv_state, float* __restrict__ out,
+                              float* __restrict__ conv_hist,
+                              const uint8_t* __restrict__ tree_mask) {
+    static_assert(kI == 512 && k_topk == 8);
+    constexpr int k_rows = 4;
+    constexpr int k_max_slots = k_topk * k_max_m;
+    constexpr int k_blocks32 = kI / 32;
+    constexpr int k_blocks256 = kI / 256;
+    constexpr int kExperts = 256;
+    constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kI);
+    constexpr int k_blk_bytes = static_cast<int>(expert_row_bytes(k_fmt, 256));
+
+    __shared__ int uexp[k_max_slots];
+    __shared__ uint64_t umask[k_max_slots];
+    __shared__ float swts[k_max_slots];
+    __shared__ int nuniq;
+    __shared__ uint8_t s_first_lo[kExperts];
+    __shared__ uint32_t s_hi_for_lo[32];
+    __shared__ float wred[2][k_max_m][k_rows];
+    __shared__ float sbuf[k_max_m][k_rows];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int sb = lane >> 2;
+    const int g = lane & 3;
+    const int r_in_blk = warp & 3;
+    const int wgrp = warp >> 2;
+    const int nslots = m * k_topk;
+    const int tile = static_cast<int>(blockIdx.x);
+    const int row = tile * k_rows + r_in_blk;
+
+    if (warp == 0) {
+        load_wts_and_compact_warp0<kExperts>(idx, wts, nslots, uexp, umask, swts, &nuniq,
+                                             s_first_lo, s_hi_for_lo);
+    }
+    pdl_wait();
+    __syncthreads();
+
+    float acc[k_max_m];
+#pragma unroll
+    for (int mi = 0; mi < k_max_m; ++mi) acc[mi] = 0.0f;
+
+    const int u_count = nuniq;
+#pragma unroll 1
+    for (int u = wgrp; u < u_count; u += 2) {
+        const int e = uexp[u];
+        const uint64_t mask = umask[u];
+        float slot_dot[k_max_m];
+#pragma unroll
+        for (int mi = 0; mi < k_max_m; ++mi) slot_dot[mi] = 0.0f;
+
+        const std::size_t row_off = static_cast<std::size_t>(e) * kH + row;
+        const uint8_t* rp = w + row_off * k_rb;
+#pragma unroll
+        for (int b = 0; b < k_blocks256; ++b) {
+            const IqLaneBlock wd = decode_iq_lane_block<k_fmt>(rp + b * k_blk_bytes, lane);
+            const int b32 = b * 8 + sb;
+#pragma unroll
+            for (int mi = 0; mi < k_max_m; ++mi) {
+                const uint32_t km =
+                    (mi < m) ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
+                if (km == 0u) continue;
+                const int k = __ffs(km) - 1;
+                const int sl = mi * k_topk + k;
+                slot_dot[mi] +=
+                    iq_dot_q8block(wd, q_act[static_cast<std::size_t>(sl) * k_blocks32 + b32], g);
+            }
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < k_max_m; ++mi) {
+            const uint32_t km =
+                (mi < m) ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
+            if (km == 0u) continue;
+            const int k = __ffs(km) - 1;
+            const int sl = mi * k_topk + k;
+            float dot = slot_dot[mi];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            }
+            if (lane == 0) {
+                acc[mi] = __fadd_rn(acc[mi], __fmul_rn(swts[sl], round_bf16(dot)));
+            }
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int mi = 0; mi < k_max_m; ++mi) {
+            if (mi < m) wred[wgrp][mi][r_in_blk] = acc[mi];
+        }
+    }
+    __syncthreads();
+    pdl_trigger();
+    if (!Tree && conv_w == nullptr) {
+        if (tid < m * k_rows) {
+            const int mi = tid >> 2;
+            const int r = tid & 3;
+            out[static_cast<std::size_t>(mi) * kH + tile * k_rows + r] =
+                round_bf16(__fadd_rn(wred[0][mi][r], wred[1][mi][r]));
+        }
+        return;
+    }
+    if (tid < m * k_rows) {
+        const int mi = tid >> 2;
+        const int r = tid & 3;
+        sbuf[mi][r] = round_bf16(__fadd_rn(wred[0][mi][r], wred[1][mi][r]));
+    }
+    __syncthreads();
+    apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
+                                          tree_mask);
+}
+
 template <int kH, int kI, int kExperts, ExpertFormat kF, l2::Evict kE>
 void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                          const Expert& expert, const float* conv_w, float* conv_state,
@@ -799,10 +930,27 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                          bool enable_pdl, cudaStream_t stream) {
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     if constexpr (is_iq_fast_format(kF)) {
-        SEPPIA_CHECK(m == 1, "down_kquant: IQ fast path supports m=1 only");
-        CUDA_CHECK(pdl_launch(moe_down_iq_m1_fast_kernel<kH, kI, kF, kE>, dim3(kH / 8),
-                              dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
-                              conv_state, out_f32, conv_hist_f32));
+        if (m == 1) {
+            CUDA_CHECK(pdl_launch(moe_down_iq_m1_fast_kernel<kH, kI, kF, kE>, dim3(kH / 8),
+                                  dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
+                                  conv_state, out_f32, conv_hist_f32));
+        } else {
+            const int nslots = m * k_topk;
+            const std::size_t q8_bytes =
+                static_cast<std::size_t>(nslots) * (kI / 32) * sizeof(Q8Block);
+            SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= q8_bytes,
+                         "down_kquant: IQ multi fast path requires q8 workspace");
+            auto* q_act = static_cast<Q8Block*>(ws.scratch);
+            CUDA_CHECK(pdl_launch(quantize_q8_1_global_kernel<kI, false>, dim3(nslots),
+                                  dim3(64), 0, stream, enable_pdl, act_bf16, nslots, q_act));
+            dispatch_bool(use_tree, [&](auto tree_c) {
+                CUDA_CHECK(pdl_launch(
+                    moe_down_iq_multi_fast_kernel<kH, kI, kF,
+                                                  std::decay_t<decltype(tree_c)>::value, kE>,
+                    dim3(kH / 4), dim3(256), 0, stream, enable_pdl, q_act, idx, wts, w, m, conv_w,
+                    conv_state, out_f32, conv_hist_f32, active_tree_mask));
+            });
+        }
     } else {
     if (m == 1) {
         if constexpr (kF == ExpertFormat::q4_k || kF == ExpertFormat::q5_k ||
@@ -944,9 +1092,6 @@ void down_kquant(const uint16_t* act_bf16, int m, const int32_t* idx, const floa
         }
     };
     dispatch_fmt([&](auto fmt_tag) {
-        if constexpr (is_iq_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
-            SEPPIA_CHECK(m == 1, "down_kquant: IQ fast path supports m=1 only");
-        }
         dispatch_evict(evict_first, [&](auto evict_c) {
             launch_down_q4_fast<k_h, k_i, k_experts, std::decay_t<decltype(fmt_tag)>::value,
                                 std::decay_t<decltype(evict_c)>::value>(

@@ -150,6 +150,23 @@ Conclusions:
 - m=1 dp4a fast path lifts short decode from ~107–119 to ~119–127 tok/s; long-form no-draft writing/code (~133 tok/s) matches IQ4_XS. With DFlash2 draft, code reaches 194 tok/s (+44% vs no draft) while writing acceptance stays low (~1.21) and is flat vs no draft.
 - Remaining Phase 4/5 work: add an IQ fast path for m>1 draft verification (currently generic MMA), optionally extend IQ formats to s8tc or optimize IQ prefill table lookups, then proceed to phase 5 fused s8tc/wgemm threshold, row-scale precompute, and small-M path selection experiments.
 
+### Phase 4 wrap-up: m>1 IQ dp4a and IQ s8tc layout (2026-12-18)
+
+- m>1 IQ dp4a fast path (`moe_up_iq_multi_fast_kernel` / `moe_down_iq_multi_fast_kernel`) was implemented and tested with 7 IQ formats. On this mixed IQ3_S model with DFlash2 draft 7 it is consistently slower per spec round than the generic BF16 MMA path (writing +3.5–5.1%, code +6.9–8.6%), because generic BF16 tensor-core MMA covers 16 tokens per instruction while dp4a processes tokens one by one. The m>1 fast path is therefore **opt-in** via `SEPPIA_SM86_IQ_MULTI_DP4A=1` and disabled by default; the m=1 IQ dp4a fast path remains enabled by default.
+- `s8tc_16x256` layout support added for all seven IQ formats (`iq1_s/iq1_m/iq2_xxs/iq2_xs/iq2_s/iq3_xxs/iq3_s`). Tiles keep the compact raw block bytes (`16 x block_bytes`, 50/56/66/74/82/98/110 B per row) in `MoeS8tcTileIQRaw<kBlockBytes>` aliases; repack, trait/dispatch, `s8tc_repack_lane`, `s8tc_mma_tile_sb`, `decode_s8tc_row_chunk32`, and `wgemm` prefill paths are wired up. Uniform 32-column-scale formats use a single s8 int8 MMA; formats with two 16-column half scales (`iq1_m`, `iq2_xs`, `iq2_s`) split the MMA into low/high halves. IQ1's ±0.125 delta is folded into scaled int8 weights (`8*q ± 1`, scale `/8`). Prefill uses a lane4 IQ decoder directly from the s8tc tile row; naive quarter decoding initially regressed long prefill by ~9% due to 4x redundant table lookups, and switching to the lane4 path recovered it.
+- IQ3_S final A/B (same seed 12345, 1500 max tokens, DFlash2 draft 7; per-round timing is decode_s / spec_graph replays):
+  - Generic layout: writing 16.090 s / 919 rounds = 17.51 ms/round (93.2 tok/s, accept 0.61); code 7.791 s / 360 = 21.64 ms/round (192.4 tok/s, accept 3.16).
+  - s8tc layout: writing 15.303 s / 882 = 17.35 ms/round (98.0 tok/s, accept 0.68); code 7.865 s / 366 = 21.49 ms/round (190.6 tok/s, accept 3.10). Decode per-round gain is ~0.7–0.9%; tok/s differences come mainly from changed acceptance under the different numeric path.
+- Prefill final A/B (draft off, warmed same-session sequence, `prefill-chunk=4096`, VRAM 14.82 GiB at 32K for both):
+
+| Prompt tokens | Generic prefill_s / tok/s | IQ s8tc prefill_s / tok/s | s8tc delta |
+| ---: | ---: | ---: | ---: |
+| 4070 | 0.697 s / 5839 | 0.681 s / 5977 | +2.4% |
+| 8102 | 1.342 s / 6037 | 1.312 s / 6175 | +2.3% |
+| 32150 | 5.396 s / 5958 | 5.262 s / 6110 | +2.5% |
+
+- Verification: IQ3_S loads with mixed IQ+q4_k formats in s8tc layout, produces coherent Chinese writing and Python code with draft on (m>1) and no draft (m=1), and 4K/8K/32K prefill requests complete normally. Default build enables IQ s8tc for supported shapes; `SEPPIA_SM86_IQ_MULTI_DP4A` defaults off.
+
 ## License
 
 This branch remains under Seppia's **BUSL-1.1** license (`LICENSE`); preserve the license and copyright notices when redistributing. See `CLA.md` for the upstream contribution process if proposing changes back to `sfumato-ai/seppia`.

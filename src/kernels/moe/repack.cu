@@ -21,7 +21,8 @@ template <ExpertFormat k_fmt>
 __global__ void __launch_bounds__(128, 2)
 repack_s8tc_inplace_kernel(uint8_t* data, int n_sb) {
     static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k ||
-                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k);
+                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k ||
+                  is_iq_moe_s8tc_format(k_fmt));
     using TileT = MoeS8tcTile<k_fmt>;
     constexpr std::size_t k_blk_bytes = moe_s8tc_block_bytes(k_fmt);
 

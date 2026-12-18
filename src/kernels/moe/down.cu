@@ -5,11 +5,20 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace seppia::kernels::moe {
 namespace {
 
 using namespace detail;
+
+bool iq_multi_dp4a_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SEPPIA_SM86_IQ_MULTI_DP4A");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
 
 __device__ __forceinline__ std::size_t down_y_offset(int tile, int slot, int r, int n, int m) {
     return ((static_cast<std::size_t>(tile) * (k_topk * m) + slot) * k_tile + r) * m + n;
@@ -344,7 +353,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     } else if (fmt == ExpertFormat::fp8_block) {
         use_split = false;
     } else if (kH == 2048 && kI == 512 && kExperts == 256 &&
-               (is_kquant_fast_format(fmt) || (m == 1 && is_iq_fast_format(fmt)))) {
+               (is_kquant_fast_format(fmt) || is_iq_fast_format(fmt))) {
         use_split = false;
     } else {
         use_split = policy.split_down_nvfp4 && ws.scratch != nullptr &&
@@ -383,7 +392,14 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         return;
     }
     if constexpr (kH == 2048 && kI == 512 && kExperts == 256) {
-        if (is_kquant_fast_format(fmt) || (m == 1 && is_iq_fast_format(fmt))) {
+        constexpr std::size_t k_iq_q8_per_slot = (512 / 32) * 48;
+        const bool iq_multi_ok =
+            (m == 1) || (ws.scratch != nullptr &&
+                         ws.scratch_bytes >=
+                             static_cast<std::size_t>(m * k_topk) * k_iq_q8_per_slot);
+        const bool iq_multi = iq_multi_dp4a_enabled() && iq_multi_ok;
+        if (is_kquant_fast_format(fmt) ||
+            (is_iq_fast_format(fmt) && (m == 1 || iq_multi))) {
             detail::down_kquant(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                 conv_hist_f32, active_tree_mask, ws, policy, use_tree, evict_first,
                                 enable_pdl, stream);

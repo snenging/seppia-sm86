@@ -690,6 +690,108 @@ moe_up_iq_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
     pdl_trigger();
 }
 
+template <int kH, int kI, ExpertFormat k_fmt, bool k_split, bool k_softcap, l2::Evict E>
+__global__ void __launch_bounds__(256, 2)
+moe_up_iq_multi_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
+                            const uint8_t* __restrict__ w, int m, uint16_t* __restrict__ out) {
+    static_assert(kH == 2048 && k_topk == 8);
+    constexpr int k_warps = 8;
+    constexpr int k_blocks32 = kH / 32;
+    constexpr int k_blocks256 = kH / 256;
+    constexpr int kExperts = 256;
+    constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kH);
+    constexpr int k_blk_bytes = static_cast<int>(expert_row_bytes(k_fmt, 256));
+
+    __shared__ int32_t q_qs[k_max_m][k_blocks32][8];
+    __shared__ float q_d[k_max_m][k_blocks32];
+    __shared__ Q8SumBuf<false, k_max_m, k_blocks32> q_sum;
+    __shared__ int uexp[k_topk * k_max_m];
+    __shared__ uint64_t umask[k_topk * k_max_m];
+    __shared__ int nuniq;
+    __shared__ uint8_t s_first_lo[kExperts];
+    __shared__ uint32_t s_hi_for_lo[32];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int sb = lane >> 2;
+    const int g = lane & 3;
+    const int grid_x = static_cast<int>(gridDim.x);
+    const int stride = k_warps * grid_x;
+    const int task0 = warp * grid_x + static_cast<int>(blockIdx.x);
+
+    pdl_wait();
+    if (warp == 0) {
+        compact_unique_warp0<kExperts>(idx, m * k_topk, uexp, umask, &nuniq, s_first_lo,
+                                       s_hi_for_lo);
+    }
+    for (int i = tid; i < k_max_m * k_blocks32 * 8; i += 256) {
+        (&q_qs[0][0][0])[i] = 0;
+    }
+    for (int i = tid; i < k_max_m * k_blocks32; i += 256) {
+        (&q_d[0][0])[i] = 0.0f;
+    }
+    __syncthreads();
+    quantize_q8_1_coop<256, k_max_m, kH, false>(x, m, q_qs, q_d, q_sum);
+    __syncthreads();
+
+    const int total_tasks = nuniq * kI;
+#pragma unroll 1
+    for (int task = task0; task < total_tasks; task += stride) {
+        const int u = task / kI;
+        const int col = task - u * kI;
+        const int e = uexp[u];
+        const uint64_t mask = umask[u];
+        const std::size_t ebase = static_cast<std::size_t>(e) * (2 * kI);
+        const std::size_t gate_row = k_split ? (ebase + col) : (ebase + 2 * col);
+        const std::size_t up_row = k_split ? (ebase + kI + col) : (ebase + 2 * col + 1);
+        const uint8_t* gp = w + gate_row * k_rb;
+        const uint8_t* up = w + up_row * k_rb;
+
+        float accg[k_max_m];
+        float accu[k_max_m];
+#pragma unroll
+        for (int mi = 0; mi < k_max_m; ++mi) {
+            accg[mi] = 0.0f;
+            accu[mi] = 0.0f;
+        }
+#pragma unroll
+        for (int b = 0; b < k_blocks256; ++b) {
+            const IqLaneBlock wg = decode_iq_lane_block<k_fmt>(gp + b * k_blk_bytes, lane);
+            const IqLaneBlock wu = decode_iq_lane_block<k_fmt>(up + b * k_blk_bytes, lane);
+            const int b32 = b * 8 + sb;
+#pragma unroll
+            for (int mi = 0; mi < k_max_m; ++mi) {
+                if (((mask >> (8 * mi)) & 0xFFu) == 0u) continue;
+                accg[mi] += iq_dot_lane_block<k_fmt>(wg, &q_qs[mi][0][0], &q_d[mi][0], b32, g);
+                accu[mi] += iq_dot_lane_block<k_fmt>(wu, &q_qs[mi][0][0], &q_d[mi][0], b32, g);
+            }
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < k_max_m; ++mi) {
+            uint32_t km = (mi < m) ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
+            if (km == 0u) continue;
+            float dg = accg[mi];
+            float du = accu[mi];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dg += __shfl_xor_sync(0xFFFFFFFFu, dg, off);
+                du += __shfl_xor_sync(0xFFFFFFFFu, du, off);
+            }
+            if (lane == 0) {
+                const uint16_t bits = f32_to_bf16_bits(swiglu_act<k_softcap>(dg, du));
+                while (km != 0u) {
+                    const int k = __ffs(km) - 1;
+                    km &= km - 1u;
+                    out[(static_cast<std::size_t>(mi) * k_topk + k) * kI + col] = bits;
+                }
+            }
+        }
+    }
+    pdl_trigger();
+}
+
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split, bool k_softcap,
           l2::Evict E>
 void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
@@ -763,11 +865,20 @@ void up_kquant(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& 
                 constexpr l2::Evict k_e =
                     std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
                 if constexpr (is_iq_fast_format(k_f)) {
-                    SEPPIA_CHECK(m == 1, "up_kquant: IQ fast path supports m=1 only");
-                    const int grid_x = pick_persistent_grid(k_topk * k_i, 8, policy.sms, 2);
-                    CUDA_CHECK(pdl_launch(
-                        moe_up_iq_m1_fast_kernel<k_h, k_i, k_f, k_sp, k_sc, k_e>, dim3(grid_x),
-                        dim3(256), 0, stream, enable_pdl, x_bf16, idx, w, out_bf16));
+                    if (m == 1) {
+                        const int grid_x = pick_persistent_grid(k_topk * k_i, 8, policy.sms, 2);
+                        CUDA_CHECK(pdl_launch(
+                            moe_up_iq_m1_fast_kernel<k_h, k_i, k_f, k_sp, k_sc, k_e>, dim3(grid_x),
+                            dim3(256), 0, stream, enable_pdl, x_bf16, idx, w, out_bf16));
+                    } else {
+                        const int sms = policy.sms > 0 ? policy.sms : 128;
+                        const int max_tasks = k_max_m * k_topk * k_i;
+                        const int grid_x = std::min(sms * 2, (max_tasks + 7) / 8);
+                        CUDA_CHECK(pdl_launch(
+                            moe_up_iq_multi_fast_kernel<k_h, k_i, k_f, k_sp, k_sc, k_e>,
+                            dim3(grid_x), dim3(256), 0, stream, enable_pdl, x_bf16, idx, w, m,
+                            out_bf16));
+                    }
                 } else if (m == 1) {
                     const int grid_x = pick_persistent_grid(
                         k_topk * k_i, 8, policy.sms, k_f == ExpertFormat::q6_k ? 2 : 3);

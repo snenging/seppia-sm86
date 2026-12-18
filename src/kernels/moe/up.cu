@@ -5,11 +5,20 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace seppia::kernels::moe {
 namespace {
 
 using namespace detail;
+
+bool iq_multi_dp4a_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SEPPIA_SM86_IQ_MULTI_DP4A");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
 
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split,
           bool k_loop, bool k_softcap>
@@ -125,7 +134,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
         return;
     }
     if constexpr (kH == 2048 && kI == 512 && kExperts == 256) {
-        if ((is_kquant_fast_format(fmt) || (m == 1 && is_iq_fast_format(fmt))) &&
+        if ((is_kquant_fast_format(fmt) ||
+             ((m == 1 || iq_multi_dp4a_enabled()) && is_iq_fast_format(fmt))) &&
             delta_gu == nullptr) {
             detail::up_kquant(x_bf16, m, idx, expert, out_bf16, policy, split, k_softcap,
                               evict_first, enable_pdl, stream);

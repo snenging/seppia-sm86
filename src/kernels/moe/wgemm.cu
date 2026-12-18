@@ -184,6 +184,28 @@ __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data,
 }
 
 template <ExpertFormat k_fmt>
+__device__ __forceinline__ void decode_s8tc_iq_chunk32_lane4(const uint8_t* codes, int expert_idx,
+                                                             int local_row, int rows_per_expert,
+                                                             int k_cols, int chunk32, int c,
+                                                             uint32_t (&b_out)[4]) {
+    const int n_rt = rows_per_expert >> 4;
+    const int n_sb = k_cols >> 8;
+    const int rt = local_row >> 4;
+    const int r_in_tile = local_row & 15;
+    const int sb = chunk32 >> 3;
+    const int sub = chunk32 & 7;
+    const std::size_t tile_idx =
+        (static_cast<std::size_t>(expert_idx) * static_cast<std::size_t>(n_rt) +
+         static_cast<std::size_t>(rt)) *
+            static_cast<std::size_t>(n_sb) +
+        static_cast<std::size_t>(sb);
+    const auto* tile = reinterpret_cast<const MoeS8tcTile<k_fmt>*>(codes) + tile_idx;
+    // Each IQ tile row stores one 256-column block contiguously; pass sub as
+    // chunk32 so the shared lane4 decoder selects the requested 32-col subblock.
+    decode_iq_chunk32_lane4<k_fmt>(tile->blk[r_in_tile], sub, c, b_out);
+}
+
+template <ExpertFormat k_fmt>
 __device__ __forceinline__ void decode_kquant_chunk32_lane4(const uint8_t* row_data, int chunk32,
                                                             int c, uint32_t (&b_out)[4]) {
     if constexpr (k_fmt == ExpertFormat::q2_k) {
@@ -403,12 +425,17 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                     mma_sub_k(sk, b_lane[0][sk * 2 + 0], b_lane[0][sk * 2 + 1],
                               b_lane[1][sk * 2 + 0], b_lane[1][sk * 2 + 1]);
                 }
-            } else if constexpr (!k_s8tc && is_iq_fast_format(k_fmt)) {
+            } else if constexpr (is_iq_fast_format(k_fmt)) {
                 uint32_t b_lane[2][4];
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
-                    decode_iq_chunk32_lane4<k_fmt>(g.codes + global_row[nt] * rb, chunk32, c,
-                                                   b_lane[nt]);
+                    if constexpr (k_s8tc) {
+                        decode_s8tc_iq_chunk32_lane4<k_fmt>(g.codes, e, local_row[nt], ne, k_cols,
+                                                             chunk32, c, b_lane[nt]);
+                    } else {
+                        decode_iq_chunk32_lane4<k_fmt>(g.codes + global_row[nt] * rb, chunk32, c,
+                                                       b_lane[nt]);
+                    }
                 }
 #pragma unroll
                 for (int sk = 0; sk < 2; ++sk) {
