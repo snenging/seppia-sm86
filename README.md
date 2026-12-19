@@ -1,478 +1,172 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seppia-banner-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/seppia-banner-light.png">
-    <img alt="sfumato seppia: bare-metal C++20 and CUDA LLM inference engine" src="docs/assets/seppia-banner-dark.png" width="100%">
-  </picture>
-</p>
+# seppia-sm86
 
-<h3 align="center">
-Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini — Native NVFP4, Official FP8, GGUF, and EXL3 at hardware speed
-</h3>
+Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia)。本仓库不是上游 README 的副本，主要记录本 fork 相对上游的改动、适配的模型架构、量化挡位和实测速度。
 
-<p align="center">
-| <a href="#about"><b>Why seppia</b></a> | <a href="#quickstart"><b>Quickstart</b></a> | <a href="#memory-and-kv-precision"><b>Memory &amp; KV Precision</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#serving-features"><b>Serving</b></a> | <a href="#build"><b>Build</b></a> | <a href="docs/CLI.md"><b>CLI Reference</b></a> | <a href="#references--credits"><b>References</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
-</p>
+预编译包见 [Releases](https://github.com/snenging/seppia-sm86/releases)：
 
----
+| Release | 分支 / 提交 | 版本 | 资产 |
+|---|---|---|---|
+| [`sm86-v0.8.0-r1`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.0-r1)（Latest） | `sm86` @ `5f72b519` | `seppia v0.8.0` | Windows x64 zip（含 `seppia.exe` + `cublasLt64_13.dll` + `cudart64_13.dll` + 许可/声明/README） |
+| [`dense-v0.7.0`](https://github.com/snenging/seppia-sm86/releases/tag/dense-v0.7.0) | `dense` @ `44aa6172` | `seppia v0.7.0`（Qwen3.8 dense） | 同上 |
 
-> [!WARNING]
-> **Super early beta.** `seppia` is under active development. Expect rough edges and breaking CLI changes.
+压缩包不包含模型权重、PLE、mmproj、DFlash2；校验值见各 Release 附带的 `SHA256SUMS.txt`。
 
-<p align="center">
-  <b>Anthropic has banned us for developing this, so we are now using Gemini Neon.</b>
-</p>
+## 分支布局
 
-<p align="center">
-  <img alt="Anthropic account ban email" src="docs/assets/anthropic-ban.jpeg" width="320">
-</p>
+| 分支 | 基线 | 用途 |
+|---|---|---|
+| `main` | 上游 `upstream/main` = `e0e19aaa` | 纯上游镜像，不放本地提交 |
+| `sm86`（默认） | 上游 v0.8.0 `e0e19aaa` + 3 个提交 | Qwen4-35B-A3B MoE + RTX 3080 20G sm86 特调主线 |
+| `dense` | 上游 v0.7.0 `b6953c6` + Qwen3.8 适配 | Qwen3.8-27B dense 独立产品线 |
 
-## About
-
-**You should not need a $30,000 datacenter GPU or a Python stack to run frontier MoEs at hardware speed.**
-
-`seppia` is a single-binary C++20 and CUDA inference engine for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (ModelOpt [NVFP4](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4), Official Hugging Face [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), GGUF, Safetensors, and native [EXL3](https://github.com/turboderp-org/exllamav3)) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (official Safetensors and community `llama.cpp` `inkling2_loop` GGUFs). It streams Qwen4's 20.5B n-gram table from host RAM at `0.00 GiB` VRAM, packs flexible KV precision from lossless `bf16` and `fp8` down to 2-bit [SealKV](https://arxiv.org/abs/2612.02036), and accelerates decoding with built-in Native MTP, [DFlash2](https://github.com/z-lab/dflash), and [DSpark](https://arxiv.org/abs/2607.05147) drafters behind native OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and built-in chat UI endpoints.
-
-Prebuilt Linux and Windows releases target RTX 3090 `sm_86`, RTX 4090 `sm_89`, and Blackwell `sm_120`/`sm_120a` (`cu134` with L2 cache hints + `cu128` fallback). Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
-
-> [!IMPORTANT]
-> **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** in revenue/funding. Running `seppia` in production at **>= $1M**, offering a **hosted inference API**, or need **custom MoE / quantization kernels**?
-> **[Book a 15-min licensing call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [Enterprise Licensing](ENTERPRISE.md) · [BUSL-1.1](LICENSE)
-
-<p align="center">
-  <img alt="seppia streaming Qwen4-35B-A3B UD-IQ4_XS with DFlash2 and live telemetry HUD at 804.2 tok/s in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-804tps-41ms.gif" width="100%">
-</p>
-
-<p align="center">
-  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B UD-IQ4_XS + DFlash2 + W4A8 Vision in 20.6 GiB VRAM — 8,115 tokens in 10.13 s at 804.2 tok/s live chat, 41 ms TTFT. <a href="docs/assets/seppia-demo-qwen4-1m-804tps-41ms.mp4">Full MP4</a>.</sub>
-</p>
+`dense` 不并入 `sm86`：上游 v0.8 的 `src/models/qwen35` 是 Qwen3.5/3.6 MoE（GGUF arch `qwen35`），而 Qwen3.8-27B dense 的 GGUF arch 名同样是 `qwen35`，直接合入会与 `qwen38` probe 冲突；两条线保持独立，未来需要时另开移植分支。
 
 ---
 
-## Quickstart
+## 对上游做的改动
 
-### 1. Install or build `seppia`
+### `sm86` 分支：v0.8.0 + 3 个 sm86 端口提交
 
-Prebuilt Linux and Windows releases ship as multi-arch fatbins for `sm_86`, `sm_89`, and `sm_120` in two CUDA builds: `cu134` (CUDA 13.0+ driver, L2 cache hints on) and `cu128` (CUDA 12.8+ driver fallback). The installers inspect `nvidia-smi` and pick the matching build automatically.
+上游 v0.8.0 的官方预编译 exe 在 32G 主机上会因 #334 fail-closed MoE host spill 校验拒载 Qwen4（要求约 18.6 GiB pinned host，而本机安全预算约 5.8 GiB）。本分支在 `e0e19aaa` 之上移植了 3 个提交：
 
-```bash
-# Linux (x86_64)
-curl -fsSL https://raw.githubusercontent.com/sfumato-ai/seppia/main/install.sh | sh
+| 提交 | 改动 | 关键点 |
+|---|---|---|
+| `a3f10b72` | hybrid MoE spill 显存规划器 | 前缀整层驻留显存，仅尾部放不下的层做 LRU + fetch_scratch；host pinned 预算只按实际溢出层计算，并加 `kv_growth_reserve`；适配 CPU 规划器单测。32G 主机恢复可加载 |
+| `e108ec5a` | PLE-direct CUDA Graph + DFlash2 codebook 覆盖 | 非 UVA 的 `--ple-io direct` 不再禁用 Qwen4 decode/spec CUDA Graph；新增 `SEPPIA_DFLASH2_CODEBOOK_QUANT=int4|int8|bf16` |
+| `5f72b519` | fetch-scratch 槽位合并为 LRU 缓存 | 规划器仍输出 `primary_vram_slots + fetch_scratch_slots`，加载时合并为单一 LRU 池；尾层每层缓存从 87/256 提升到 151/256（同显存预算下），早期测试代码 165.7 → 217.4 tok/s |
 
-# Windows (x86_64, PowerShell)
-irm https://raw.githubusercontent.com/sfumato-ai/seppia/main/install.ps1 | iex
-```
+运行参数层面的适配（不改代码）：
 
-Optional environment variables: `SEPPIA_CUDA` (`cu134` or `cu128`, or pass `--cuda` / `-Cuda`), `SEPPIA_VERSION` (default `latest`), and `SEPPIA_INSTALL_DIR` (default `~/.local` on Linux, `%LOCALAPPDATA%\seppia` on Windows).
+- `SEPPIA_PRUNED_UNEMBED=0` 省约 0.25 GiB 静态显存；配合 `--vram-reserve 512mb`，无草稿尾层 7 → 6、开草稿 10 → 9，同 seed 输出与默认一致。
+- v0.8 CLI：`--vision dynamic --vision-path PATH`（旧的 `--vision PATH` 写法被拒）；不要传旧 `--moe-host-mb 1536`。
+- 旧 v0.7 fork 的 `SEPPIA_SM86_*` 开关、fused-m1、`s8tc_16x256` 布局未搬入 v0.8 主线（上游 0.8 已重写 roofline/MTP/batch）；旧 v0.7 状态归档在 tag `sm86-v0.7.0`。
 
-<details>
-<summary><strong>Build from source or download manually</strong></summary>
+### `dense` 分支：Qwen3.8-27B dense（基于 v0.7.0）
 
-Download `seppia-linux-x86_64-cu134.tar.gz` or `seppia-windows-x86_64-cu134.zip` (CUDA 13.0+ driver), or the `-cu128` archives (CUDA 12.8+ driver), from [GitHub Releases](https://github.com/sfumato-ai/seppia/releases/latest).
+相对 v0.7 vendored 基线（`3e4ed5d9`）约 70 个文件 `+12,046 / -171`，其中 `src/models/qwen38` 为 11 个新文件，注册 family 为 `ArchFamily::qwen38`。
 
-Building from source requires CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+ (`sm_120a` requires CUDA 12.8+, L2 cache hints require CUDA 13.4+):
-
-```bash
-git clone https://github.com/sfumato-ai/seppia.git && cd seppia
-cmake --preset sm89 && cmake --build --preset sm89 -j   # presets: sm86 (3090), sm89 (4090), sm120 (5090/PRO 6000)
-```
-
-</details>
-
-### 2. Native ModelOpt NVFP4 (RTX 5090 / Blackwell) & Official FP8
-
-`seppia` natively loads ModelOpt [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) with Blackwell `sm_120a` W4A4 block-scaled Tensor Core prefill + decode and official [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) Safetensors directories with block-128 `fp8_block` MoE experts and zero-VRAM FP8 UVA host-mapped PLE tables:
-
-```bash
-# Blackwell RTX 5090 / RTX PRO 6000: Native NVFP4 + DFlash2 + lossless BF16 KV (986.8 tok/s Solo 2M, 24.7 GiB VRAM)
-hf download Integral-Inference/Qwen4-35B-A3B-NVFP4 --local-dir ./Qwen4-35B-A3B-NVFP4
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B/DFlash2
-seppia serve ./Qwen4-35B-A3B-NVFP4 \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant dense=int8,kv=bf16 --ctx 140000 --thinking-answer-reserve 512 --port 8003
-
-# Official FP8 + Native MTP (zero extra download, 1,073.7 tok/s code on RTX PRO 6000)
-hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ./Qwen4-35B-A3B-FP8
-seppia serve ./Qwen4-35B-A3B-FP8 \
-  --drafter mtp --quant dense=fp8,kv=fp8 --port 8003
-```
-
-### 3. Quantized GGUF on 24 GiB GPUs (RTX 3090 / RTX 4090)
-
-Pull `UD-IQ4_XS` (or higher-precision `UD-Q4_K_XL`) from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and the optional 754 MB drafter from [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2):
-
-```bash
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-IQ4_XS*" --local-dir ./Qwen4-35B-A3B/UD-IQ4_XS
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B/DFlash2
-
-# Recommended 24 GiB serving: DFlash2 + FP8 KV + thinking guardrails
-seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=fp8 --embed-host --thinking-answer-reserve 512 --thinking-loop-guard on --port 8003
-
-# Native MTP (zero extra download)
-seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter mtp --quant kv=fp8 --embed-host --port 8003
-
-# Ultra-compact KV (SealKV 2-bit) for maximum context headroom on 24 GiB GPUs
-seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=seal2 --embed-host --port 8003
-```
-
-Open `http://127.0.0.1:8003` for the built-in chat UI, point OpenAI clients at `http://127.0.0.1:8003/v1` (`/v1/chat/completions`, `/v1/responses`), or point Claude Code / Anthropic SDKs at `http://127.0.0.1:8003` (`/v1/messages`).
-
-### 4. Run Inkling-2-Mini
-
-```bash
-hf download thinkingmachines/Inkling-2-Mini --local-dir ./Inkling-2-Mini
-
-# Hybrid DSpark + SealKV 2-bit (22.4 GiB VRAM)
-seppia serve ./Inkling-2-Mini \
-  --drafter hybrid --quant kv=seal2,dense=int8,vision=int8 --port 8003
-
-# Plain decode with k8v4 KV
-seppia serve ./Inkling-2-Mini \
-  --drafter none --quant kv=k8v4,dense=int8 --port 8003
-```
+- 文本专用、全权重驻留 VRAM 的 Qwen3.8-27B dense 路径（GGUF arch `qwen35`）
+- GGUF 权重加载：`bf16/f16/f32`，以及 `q4_k / q5_k / q6_k / iq4_xs / iq3_s / iq2_xxs / iq2_xs / iq2_s / q2_0`
+- 支持 Ternary Q2_0 的 Prism Hadamard 元数据（`prism.hadamard.version` 1/2，block 1024，归一化 Sylvester–Walsh 变换）
+- KV 全 VRAM：`bf16 / fp8 / seal4 / seal42 / seal3 / seal2`；SealKV prefill 带持久 unpack 缓存（多 chunk prompt）
+- 投机解码（仅 greedy）：外部 DFlash2 drafter（int4 block 8，tap layers `[5,19,33,47,61]`，约 1.1 GiB 预留）或内置 native MTP（`blk.64`，默认最多 7 tokens）
+- 默认权重排布为 raw row-major（`QWEN38_S8TC=1` 可切回 `s8tc_16x32` repack，但会多占约 4 GiB 显存）
+- `--prefill-chunk` 默认 2048，范围 `[32, 8192]`；按实测峰值预算 arena
+- 限制：不支持 raw `q8_0`；不支持 HF safetensors / EXL3；纯文本，不含视觉
+- 已知限制：DFlash2 / MTP 的 greedy 投机解码与 plain decode 并非逐 token 完全一致（首次分歧 16–105 token，batched verify kernel 非 bit-identical），详见 [docs/QWEN38.md](https://github.com/snenging/seppia-sm86/blob/dense/docs/QWEN38.md) 与 [docs/SPEC_ALIGNMENT.md](https://github.com/snenging/seppia-sm86/blob/dense/docs/SPEC_ALIGNMENT.md)
 
 ---
 
-## Memory and KV Precision
+## 适配的模型架构
 
-### 0.00 GiB VRAM N-Gram Table (PLE)
-
-Qwen4-35B-A3B stores a 20.5B-parameter per-layer n-gram embedding table (11 GB in GGUF shard 2, or native FP8 in Official FP8 Safetensors). `seppia` maps that table into host RAM via pinned UVA or read-only hugepage `mmap` with `0.00 GiB` GPU VRAM. Active rows stream over PCIe overlapped behind layer 0 at `0.005 ms` GPU cost. Keep GGUF shards in the same folder and pass shard 1 to `seppia` (or pass `--ple-path /path/to/ple.gguf`).
-
-### KV Cache Formats
-
-Choose KV precision per workload with `--quant kv=<fmt>` — from lossless `bf16` and hardware `fp8` to [TurboQuant](https://arxiv.org/abs/2504.19874) and trellis-coded [SealKV](https://arxiv.org/abs/2612.02036) in zero-spill CUDA kernels. Elastic CUDA VMM `--kv-grow` is on by default, mapping only active context slabs physically at boot. Full scaling curves and Qwen4 / Inkling-2-Mini footprints live in [docs/sealkv.md](docs/sealkv.md).
-
-| Format | Bits / Val | KV VRAM @ 1M | 4K Mean KL ↓ | Top-1 Match ↑ | Spec Violations |
-|---|---:|---:|---:|---:|---:|
-| `k8v4` | 6.06 | 12.13 GiB | 0.003474 | 94.12% | — |
-| `tq4` | 4.06 | 8.13 GiB | 0.002057 | 97.06% | 1 |
-| `tq3` | 3.06 | 6.13 GiB | 0.011500 | 97.06% | 2 |
-| `seal4` | 4.41 | 8.82 GiB | 0.001062 | 100.00% | 0 |
-| `seal3` | 3.41 | 6.82 GiB | 0.002047 | 97.06% | 0 |
-| **`seal2`** | **2.41** | **4.82 GiB** | **0.004645** | **97.06%** | **0** |
-
-*Measured on Inkling-2-Mini against unquantized BF16 with `dense=int8`. Lower Mean KL stays closer to BF16 logits; higher Top-1 Match agrees more often on the greedy token; Spec Violations counts speculative verify mismatches against BF16, where `0` is exact.*
+| 分支 | 模型 | 架构要点 | 执行方式 |
+|---|---|---|---|
+| `sm86` | Qwen4-35B-A3B MoE | 40 层 MoE；外部 Q4 PLE 表；DFlash2 草稿 | 上游 v0.8 kernel；混合 MoE spill（前缀层独占 VRAM + 尾层 LRU 缓存） |
+| `dense` | Qwen3.8-27B dense（GGUF arch `qwen35`） | 64 层 = 48 Gated DeltaNet + 16 gated full-attention（interval 4）；hidden 5120；FFN 17408 dense SwiGLU；vocab 248320；GDN 16 QK / 48 V heads、head_dim 128、conv_k 4；full attention 24 Q / 4 KV heads、head_dim 256、Q+gate 交错、per-head QK RMSNorm、partial RoPE（rotary_dim 64，theta 1e7） | 文本专用、全权重驻留 VRAM；seal 系列 KV；DFlash2 或 native MTP 投机解码 |
 
 ---
 
-## Benchmarks
+## 量化挡位
 
-Verified clean-room snapshot for **`seppia v0.7.0` (`9ab6bfe`)** with CUDA Graphs on, `0` register spills across hot and cold kernels on CUDA `12.8` and `13.4` (`10,186` `sm_120`/`sm_120f` entries checked), `0.00 MiB` VRAM leak (`profile_mem.py --repeat 2`), and `vision=off`. Single-GPU throughput tables use [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench) `v3.3` at `temperature=0.0`; all throughput numbers are **tok/s** unless a unit is shown.
+### Qwen4-35B-A3B（`sm86`）
 
-### Official `truetok.dev` Deep `2M` Evaluation — RTX 5090 & RTX 3090
+| 项 | 实测 / 推荐挡位 | 说明 |
+|---|---|---|
+| 模型权重 | `UD-IQ4_XS`（主推）；`GSQ-RCO-IQ3_S`（混合格式） | IQ4_XS 使用分片命名 GGUF（测试目录仅存 00001-of-00002，v0.8 加载器要求分片齐全，本机用无分片后缀单文件硬链接指向 shard 00001 加载）；IQ3_S 为 mostly iq3_s + iq3_xxs/iq1_m/iq2_xxs/iq2_xs/iq2_s/q4_k 混合层 |
+| KV cache | `kv=seal4` | 本分支实测组合 `--quant kv=seal4,draft=int4,vision=int8`；其他上游档位未重新标定 |
+| 草稿模型 | DFlash2，`draft=int4`，`--draft-tokens 7` | `SEPPIA_DFLASH2_CODEBOOK_QUANT=int4|int8|bf16` 可覆盖 codebook 量化格式；`--drafter none` 为无草稿模式 |
+| 视觉权重 | `vision=int8` + `--vision dynamic` 层流式 | mmproj BF16 外置 |
+| 静态 VRAM | `SEPPIA_PRUNED_UNEMBED=0` + `--embed-host` + `--vram-reserve 512mb` | 相对默认省约 0.25 GiB，尾层 7→6 / 10→9 |
 
-Full-suite sealed `truetok.dev` Deep `2M` evaluations (`720/720` Everyday tasks, `1,355k–1,366k` total tokens, `0` swap, verified via `truetok verify`) on **RTX 5090** (`NVFP4`, `dense=int8,kv=bf16`) and **RTX 3090** (`UD-IQ4_XS`, `kv=int8`, `--embed-host`). `seppia v0.7.0` is **#1** in Solo Decode, Cache TTFT, C=8 Concurrent, Run Time (full-token runs), and Efficiency on RTX 5090, and **#1** in Solo Decode, Cold Prefill, Cache TTFT, and C=8 Concurrent on RTX 3090.
+### Qwen3.8-27B dense（`dense`）
 
-#### RTX 5090 Deep `2M` — `sm_120a`, 32 GiB, `Qwen4-35B-A3B`
+| 项 | 支持 / 实测挡位 | 说明 |
+|---|---|---|
+| 模型权重格式 | `bf16 / f16 / f32`；`q4_k / q5_k / q6_k / iq4_xs / iq3_s / iq2_xxs / iq2_xs / iq2_s / q2_0` | 实测模型：IQ4_XS（FIT-13.5G）、Orca GSQ-RCO IQ3_XXS-v2.1、Ternary Q2_0-mtp；raw `q8_0` 拒绝 |
+| KV cache | `bf16 / fp8 / seal4 / seal42 / seal3 / seal2` | 兼容别名：`int8`、`k8v4` → `fp8`；`int4`、`fp4`、`tq4` → `seal4`；`tq3` → `seal3` |
+| 投机解码 | DFlash2 外部 drafter（int4）或内置 native MTP（1–7 tokens） | 仅 greedy 路径；可用 `QWEN38_NO_SPEC=1` / `--drafter none` 关闭 |
+| 权重排布 | 默认 raw row-major；`QWEN38_S8TC=1` 可启用 `s8tc_16x32` repack | repack 会额外占用约 4 GiB，20G 卡上可能挤占 KV/草稿空间 |
 
-| Engine | Quant | KV | Quality | Solo tok/s | HE+ tok/s | Reasoning tok/s | Cold Prefill tok/s | Cache TTFT ms | C=4 tok/s | C=8 tok/s | Run Time | Peak VRAM GiB | tok/s/W |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`seppia` `v0.7.0`** | `NVFP4` | `bf16` | 80.5% | **986.8** | **1,364.3** | **1,127.7** | 29,109 | **29.5** | 600.3 | **687.9** | **32m 38s** | 24.7 | **2.50** |
-| `qwen4_fast` `v0.4.2` | `MXFP6-NVFP4` | `fp8` | 80.5% | 912.0 | 1,191.7 | 1,077.4 | 18,878 | 197.1 | 606.7 | FAIL | 34m 01s | 28.2 | 2.32 |
-| `Basalt` `v0.7.3` | `NVFP4` | `int8` | 81.9% | 834.6 | 1,055.6 | 962.2 | **30,552** | 44.7 | **1,062.2** | FAIL | 37m 51s | 28.8 | 2.13 |
-| `qwengine` `v2026.12` | `NVFP4` | `k8v8` | 78.8% | 844.1 | 1,020.4 | 974.6 | 24,804 | 232.0 | 540.6 | FAIL | 40m 04s | **23.8** | 2.12 |
-| `QEngine` `v2.3.0` | `KF4-DenseINT8` | `q8_0` | **83.3%** | 584.5 | 810.4 | 661.3 | 17,915 | 490.0 | 911.0 | FAIL | 49m 37s | 25.8 | 1.70 |
-| `Strata` `v0.2.30` | `Balanced-v3` | `int8` | 82.5% | 289.3 | 328.9 | 316.2 | 1,508 | 12,800.0 | 239.4 | FAIL | 93m 02s | 30.4 | 0.72 |
+---
 
-#### RTX 3090 Deep `2M` — `sm_86`, 24 GiB, `Qwen4-35B-A3B`
+## 测试速度
 
-| Engine | Quant | KV | Quality | Solo tok/s | HE+ tok/s | Reasoning tok/s | Cold Prefill tok/s | Cache TTFT ms | C=4 tok/s | C=8 tok/s | Run Time | Peak VRAM GiB | tok/s/W |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`seppia` `v0.7.0`** | `UD-IQ4_XS` | `int8` | 82.4% | **537.5** | **740.8** | **618.8** | **9,030** | **45.5** | 344.3 | **350.2** | **59m 12s** | 21.3 | 1.59 |
-| `qwen4_fast` `v0.4.2` | `UD-IQ4_XS` | `int8` | 82.5% | 510.2 | 709.7 | 569.9 | 4,895 | 238.5 | 306.9 | FAIL | 64m 19s | 21.7 | **1.60** |
-| `QEngine` `v2.3.0` | `KF4-DenseINT8` | `int8` | **83.2%** | 358.0 | 485.7 | 355.4 | 8,534 | 315.9 | 598.5 | FAIL | 76m 01s | 23.4 | 1.04 |
-| `HyperQwen` `v2026.12` | `INT4-Marlin` | `fp8-host` | 79.6% | 397.6 | 479.2 | 437.4 | 6,212 | 13,311.8 | **623.5** | FAIL | 76m 19s | 23.0 | 1.15 |
-| `tqLLM` `v3.2.0` | `UD-IQ4_XS` | `q8_0` | 80.9% | 326.4 | 501.2 | 349.7 | 4,323 | 123.6 | 290.9 | FAIL | 52m 18s | 23.2 | 1.00 |
-| `ExLlamaV3` `v1.7.4` | `EXL3-3.65bpw` | `q8` | 79.5% | 235.3 | 272.3 | 257.0 | 4,361 | 231.6 | 268.6 | FAIL | 125m 25s | **20.0** | 0.68 |
-| `Strata` `v0.2.30` | `Balanced-v3` | `int8` | 81.8% | 130.7 | 150.5 | 145.9 | 731 | 108,424.3 | 116.8 | FAIL | 212m 02s | 23.3 | 0.40 |
+测试环境：**RTX 3080 20G（sm_86）/ Windows 11 / 32 GB RAM / CUDA 13.3 / 驱动 621.47**。除非另注，v0.8 数据来自同口径 A/B（`temperature=0.7`、`top_p=0.95`、`max_tokens=5000`、`seed=12345`、`enable_thinking=false`；prefill 为 greedy `max_tokens=1`，`--ctx 262144 --prefill-chunk 4096 --ple-io direct`）。
 
-*Note: `tqLLM` completed `1,137k` tokens on 3090 2M vs `1,355k` for `seppia` and `qwen4_fast`. All `seppia` runs use full `1,355k–1,366k` tokens and `0.0 MiB` swap.*
+### `sm86` — Qwen4-35B-A3B IQ4_XS（v0.8 端口最终参数）
 
-### Qwen4-35B-A3B on RTX PRO 6000 Blackwell
-
-Measured on one **RTX PRO 6000 Blackwell** (`sm_120`, `96 GiB`) in **`v0.7.0` (`9ab6bfe`)** comparing ModelOpt `NVFP4`, Official Hugging Face `Qwen/Qwen4-35B-A3B-FP8`, and Unsloth GGUF `UD-IQ4_XS` (`DFlash2` drafter):
-
-#### Decode Throughput — RTX PRO 6000 Blackwell
-
-| Checkpoint | Dense | KV | `DFlash2` MT-Bench tok/s | `DFlash2` Math tok/s | `DFlash2` Code tok/s | Code TTFT ms |
-|---|---|---|---:|---:|---:|---:|
-| **`NVFP4`** | `int8` | `bf16` | **601.8** | 1,078.9 | **1,382.4** | **18.4** |
-| **`NVFP4`** | `int8` | `seal2` | 559.9 | **1,089.1** | 1,352.8 | **18.4** |
-| Official `FP8` | `int8` | `seal2` | 468.3 | 818.7 | 1,154.7 | 23.9 |
-| `UD-IQ4_XS` | native | `int8` | 561.5 | 1,028.6 | 1,101.8 | 21.8 |
-
-#### Cold Prefill and 224K Long-Context — RTX PRO 6000 Blackwell
-
-| Checkpoint | Dense | KV | 16K Prefill tok/s | 32K Prefill tok/s | 224K Prefill tok/s | 224K Decode tok/s | 224K Peak VRAM GiB |
-|---|---|---|---:|---:|---:|---:|---:|
-| Official FP8 | `fp8` | `fp8` | **33,320.8** | **33,161.6** | **30,389.4** | 282.0 | 36.77 |
-| Official FP8 | `bf16` | `fp8` | 29,789.0 | — | 27,574.9 | — | — |
-| `UD-Q4_K_XL` | native | `fp8` | 30,520.7 | — | 27,083.1 | — | — |
-| `UD-IQ4_XS` | native | `fp8` | 31,880.7 | — | 28,897.2 | **308.8** | **22.20** |
-
-### Qwen4-35B-A3B on 24 GiB GPUs — RTX 4090 and RTX 3090
-
-Measured in **`v0.7.0` (`9ab6bfe`)** with `kv=int8` and `--embed-host` (`350 W` on RTX 3090). On RTX 4090, `UD-IQ4_XS` hits **`1,031.9 tok/s`** HumanEval code (`831.6 tok/s` math, `557.1 tok/s` across 35 short+code prompts, `25.0 ms` median TTFT, `19.92 GiB` VRAM), **`21,305 tok/s`** 16K prefill, and **`17,760 tok/s`** 224K prefill.
-
-#### RTX 4090 — `sm_89`, 24 GiB
-
-| Checkpoint | KV | `DFlash2` Short+Code tok/s | `DFlash2` Math tok/s | `DFlash2` Code tok/s | 16K Prefill tok/s | 224K Prefill tok/s | 224K Decode tok/s |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `UD-IQ4_XS` | `int8` | **557.1** | **831.6** | **1,031.9** | **21,305** | **17,760** | **233.2** |
-| `UD-Q4_K_XL` | `fp8` | 496.3 | — | 731.6 | — | — | — |
-
-#### RTX 3090 — `sm_86`, 350 W, 24 GiB, `--embed-host`
-
-| Checkpoint | KV | Plain Short tok/s | `DFlash2` Short tok/s | `DFlash2` Code tok/s |
+| 配置 | 布局 / pinned host | 写作 tok/s（ms/round, accept） | 代码 tok/s（ms/round, accept） | Prefill 8K / 16K / 32K tok/s |
 |---|---|---:|---:|---:|
-| `UD-IQ4_XS` | `fp8` | **211.7** | **391.5** | **698.4** |
-| `UD-Q4_K_XL` | `fp8` | 190.1 | 355.7 | 608.7 |
+| v0.8 无草稿（`PRUNED=0`, `r512`） | 6/40 尾层，162/256 slots × 6，2.89 GiB | 124.0（8.06 ms） | 128.6（7.78 ms） | 7943 / 8479 / 8256 |
+| v0.8 DFlash2 k=7（`PRUNED=0`, `r512`） | 9/40 尾层，165/256 slots × 9，4.11 GiB | 102.8（17.15 ms, 0.75） | 248.4（18.57 ms, 3.61） | 7537 / 8055 / 7870 |
+| v0.7 参考，无草稿 | 7/40 尾层，120/256 slots × 7，3.29 GiB | 130.3（7.68 ms） | 133.8（7.48 ms） | 7273 / 7824 / 7628 |
+| v0.7 参考，DFlash2 k=7 | 7/40 尾层，120/256 slots × 7，3.29 GiB | 103.5（15.87 ms, 0.63） | 236.1（18.95 ms, 3.48） | 7138 / 7657 / 7473 |
 
-#### 12 GiB and 16 GiB Low-VRAM Support
+- 相对 v0.7：开草稿时代码 tok/s 约 **+5%**、每轮快约 2%；写作原始 tok/s 持平但每轮慢约 8%（本版尾层 9 vs 7）；prefill 快约 5%。
+- 无草稿时 decode 每轮比 v0.7 慢 4–6%，prefill 快 8–9%；纯无草稿长上下文对速度敏感时 v0.7 仍略优。
+- `SEPPIA_PRUNED_UNEMBED=0`：相同时 seed 输出内容/token 数与默认一致（3975/3278、3024/2848）。
+- IQ3_S（GSQ-RCO，全驻留）：DFlash2 k=7 + `--vram-reserve 768mb`，0/40 尾层，显存 18.94/20.00 GiB，代码 225.8 tok/s（20.2 ms/round，accept 3.56，3566 tokens）。
+- Argus 实测（v0.8 开草稿 `PRUNED=0` r512）：就绪时内存用 16.69 GiB / 可用 15.21 GiB，GPU 19547/20253 MiB；32K prefill 后内存用 17.67 GiB / 可用 14.23 GiB，GPU 19733 MiB、100%、45.4°C、295.8 W；v0.7 开草稿 32K 后内存可用仅 12.18 GiB，v0.8 多约 2 GiB 余量。
 
-<p align="center">
-  <img src="docs/assets/fig_vram_lru_scaling.png" alt="seppia GPU Per-Expert LRU Cache scaling across 12 GiB, 16 GiB, and 24 GiB VRAM" width="100%">
-</p>
+### `dense` — Qwen3.8-27B dense（RTX 3080 20G）
 
-`seppia` runs `Qwen4-35B-A3B UD-IQ4_XS` with 128K context on 12 GiB and 16 GiB GPUs using an on-device per-expert GPU LRU slot cache ([`src/kernels/moe/cache.cu`](src/kernels/moe/cache.cu)) inside the captured CUDA graph, with zero overhead on 24 GiB cards and bit-exact logits. Measured on RTX 3090 under real VRAM caps via [`tools/vram_balloon.cu`](tools/vram_balloon.cu) at `ctx=131K`, `kv=seal2`:
+稳态 greedy（`temperature=0`），除非另注为 121-token prompt + 256 生成；`free VRAM` 为权重加载后、KV/arena/drafter 分配前的空闲显存。
 
-| VRAM Budget | Cached Slots | Hit Rate | Peak VRAM | Plain tok/s | Native MTP tok/s | `DFlash2` tok/s |
-|---|---:|---:|---:|---:|---:|---:|
-| **16 GiB** | 183–192 / 256 | 95.3%–97.6% | 15.2 GiB | 149.0 | — | **470.9** |
-| **12 GiB** | 120–129 / 256 | 83.4%–90.5% | 11.2 GiB | 125.3 | **162.1** | **280.9** |
+| 模型（权重挡位） | 权重 VRAM | 加载后空闲 | 无投机 decode（bf16 / seal4） | Prefill（seal4） | 投机 decode |
+|---|---:|---:|---:|---:|---:|
+| IQ4_XS（FIT-13.5G） | 13,853 MiB | 4,899 MiB | 41.6 / 41.2 tok/s | 2,290 @chunk2048；2,575 @8192 | — |
+| Orca GSQ-RCO IQ3_XXS-v2.1 | 9,847 MiB | 8,767 MiB | 53.9 / 53.3 tok/s | ~1,855 @8192 | DFlash2：**~131 tok/s**（96 gen，81 accepted / 13 rounds） |
+| Ternary Q2_0-mtp | 7,490 MiB | 11,275 MiB | 67.4 / 67.0 tok/s | 1,724 @8192；1,481 @2048（6695 prompt） | native MTP：**79.4 tok/s**（96 gen，80 accepted / 14 rounds） |
 
-```bash
-# Auto-fits 12 GiB or 16 GiB GPUs with 128K context
-seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=seal2 --embed-host --vram-budget auto --ctx 131072 --port 8003
-```
-
-### Inkling-2-Mini — `NVFP4 + MXFP8`, `kv=seal2`, `dense=int8`, `ctx=262K`
-
-Measured in-process via `seppia bench` (`v0.7.0` RTX 4090 refresh: Plain **`207.9 tok/s`**, Spec **`337.3 tok/s`**).
-
-| GPU | Mode | All Short tok/s | MT-Bench tok/s | Code tok/s | Math tok/s | 4K Prefill tok/s | 4K Decode tok/s |
-|---|---|---:|---:|---:|---:|---:|---:|
-| RTX PRO 6000 | Plain | 283.6 | 287.6 | 288.5 | 291.4 | 19,906 | 270.8 |
-| RTX PRO 6000 | `DSpark` | 402.4 | 354.3 | 448.1 | 479.2 | — | — |
-| RTX PRO 6000 | `DFlash2` | **472.6** | **410.2** | **496.6** | **597.9** | — | — |
-| RTX 4090 | Plain | **207.9** | 208.9 | 207.8 | 209.1 | 14,202 | 199.4 |
-| RTX 4090 | `DSpark` | 290.3 | 260.9 | 319.4 | 338.2 | — | — |
-| RTX 4090 | `DFlash2` | **337.3** | **300.3** | **368.8** | **436.5** | — | — |
-| RTX 3090 | Plain | 156.2 | 161.1 | 158.3 | 158.2 | 6,460 | 151.0 |
-| RTX 3090 | `DSpark` | 223.3 | 206.4 | 245.9 | 261.9 | — | — |
-| RTX 3090 | `DFlash2` | **246.0** | **220.9** | **265.2** | **314.7** | — | — |
-
-`kv=seal2` runs at 98.2%–98.3% of `kv=k8v4` decode speed across all three GPUs while saving 3.3–3.6 GiB VRAM at 512K context; see [docs/sealkv.md](docs/sealkv.md).
+IQ4_XS + seal4 prefill chunk 扫描（6,695-token prompt，gen=1）：`1024：2,101`、`2048：2,290`、`4096：2,502`、`8192：2,575 tok/s`（默认 2048，4096 为速度/显存折中）。
 
 ---
 
-## Serving Features
+## 快速使用
 
-### Thinking Guardrails (`--thinking-answer-reserve`, `--thinking-loop-guard`, and close notes)
+模型权重、PLE、mmproj、DFlash2 均需自备，下载压缩包后直接使用包内 `bin\seppia.exe`（已附 CUDA 13 运行库）。
 
-When serving reasoning models over OpenAI (`/v1/chat/completions`, `/v1/responses`) or Anthropic (`/v1/messages`), built-in guardrails eliminate empty answers and degenerate reasoning loops without altering normal completions:
+### `sm86`：Qwen4-35B-A3B（IQ4_XS + DFlash2 推荐参数）
 
-- **`--thinking-answer-reserve N`:** Reserves at least `min(N, max(min(64, max_new_tokens/2), max_new_tokens/3))` output tokens for the final answer when thinking is active and no explicit request thinking budget is passed (recommended `--thinking-answer-reserve 512`).
-- **`--thinking-loop-guard [off|on|N]`:** Enabled by default (`32`-token repeated trailing `N`-gram detector, range `[8, 128]`) inside the last 2048 thinking tokens; cleanly closes `</think>` so generation finishes with an answer.
-- **`--thinking-close-note TEXT` / `--thinking-loop-note TEXT`:** Model-agnostic transition sentence tokenized via the loaded model's tokenizer and emitted before `</think>` when the budget or loop guard fires (pass `""` to emit raw `</think>` only).
-
-```bash
-seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=fp8 --embed-host \
-  --thinking-answer-reserve 512 --thinking-loop-guard on --port 8003
+```bat
+set SEPPIA_PRUNED_UNEMBED=0
+bin\seppia.exe serve <IQ4_XS.gguf> ^
+  --quant kv=seal4,draft=int4,vision=int8 --embed-host ^
+  --ctx 262144 --prefill-chunk 4096 ^
+  --ple-path <PLE-Q4.gguf> --ple-io direct ^
+  --drafter dflash2 --drafter-path <DFlash2-BF16> --draft-tokens 7 ^
+  --vision dynamic --vision-path <mmproj-BF16.gguf> ^
+  --vram-reserve 512mb --port 8100
 ```
 
-### Structured Outputs (`response_format`: `json_object` and `json_schema`)
+无草稿：去掉 drafter 参数，改为 `--drafter none --quant kv=seal4,vision=int8`。
 
-`seppia serve` enforces OpenAI `response_format` (`json_object` and `json_schema`, including `enum`, `minItems`, `maxItems`, `additionalProperties`, `$ref`, `anyOf`, and `pattern`) **by default** via vendored [XGrammar](https://github.com/mlc-ai/xgrammar) and a zero-spill GPU logit bitmask kernel. Reasoning inside `<think>...</think>` stays unconstrained, grammar enforcement activates right after `</think>` (or immediately when thinking is disabled), and `DFlash2` / `Hybrid DSpark` speculative verification stays active (`553.9 tok/s` constrained vs `565.5 tok/s` unconstrained on RTX 4090). Pass `--structured-outputs off` (or `--no-structured-outputs`) to disable enforcement and fail loudly with HTTP `400`.
+### `dense`：Qwen3.8-27B dense
 
-```bash
-curl -s http://127.0.0.1:8003/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen4-35b-a3b",
-    "temperature": 0.7,
-    "messages": [{"role": "user", "content": "Classify this scene: astronaut on the moon."}],
-    "response_format": {
-      "type": "json_schema",
-      "json_schema": {
-        "name": "facets",
-        "strict": true,
-        "schema": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["occasion"],
-          "properties": {
-            "occasion": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 3,
-              "items": {"type": "string", "enum": ["party", "festival", "wedding", "birthday"]}
-            }
-          }
-        }
-      }
-    }
-  }'
+```bat
+bin\seppia.exe serve <Qwen3.8-27B-dense.gguf> ^
+  --quant kv=seal4 --drafter none --prefill-chunk 4096 --port 8100
 ```
 
-### API Key Authentication (`--api-key`)
+需要 DFlash2 投机解码时加 `--drafter-path <DFlash2-BF16>`（仅 greedy）。
 
-`seppia serve` is unauthenticated by default, which is fine on `127.0.0.1` but publishes an open inference server the moment `--host` is anything else. Pass `--api-key` to require a key on every `/v1/*` route:
+### 源码编译（`sm86`，v0.8）
 
-```bash
-# key on the command line
-seppia serve MODEL --host 0.0.0.0 --api-key "s3cret"
+环境：Windows 11 x64、VS2022 `vcvars64.bat`、CUDA 13.3、Ninja。
 
-# or from a file, so it stays out of the process list and shell history
-seppia serve MODEL --host 0.0.0.0 --api-key-file /etc/seppia/api.key
-
-# or from the environment, when neither flag is passed
-SEPPIA_API_KEY=s3cret seppia serve MODEL --host 0.0.0.0
+```bat
+cmake --preset sm86 -DSEPPIA_BUILD_TESTS=OFF
+cmake --build build/sm86 -j 12
 ```
 
-Both header forms are accepted, so OpenAI- and Anthropic-style clients work unchanged:
-
-```bash
-curl -s http://127.0.0.1:8003/v1/models -H "Authorization: Bearer s3cret"
-curl -s http://127.0.0.1:8003/v1/models -H "x-api-key: s3cret"
-```
-
-- A missing or wrong key returns HTTP `401` with a JSON error body and a `WWW-Authenticate: Bearer` header, so clients report "unauthorized" rather than a transport failure.
-- The key is compared without an early exit on the first differing byte, and is never written to the log.
-- `/` (the chat UI) and `/health` stay reachable without a key: the former is static HTML that cannot send a header before it loads, the latter is what orchestrators poll and carries no model data. The bundled chat UI keeps the key in `localStorage`; when the server refuses a turn, the error under it links to the field.
-- `--api-key` and `--api-key-file` are mutually exclusive, and an empty or whitespace-only key is rejected rather than silently disabling authentication, so `--api-key "$UNSET_VAR"` fails closed instead of publishing an open server.
-- With neither flag passed, `SEPPIA_API_KEY` is used if set; with nothing set at all the previous behaviour is kept exactly, so existing localhost setups are unaffected.
-- Binding a non-loopback address without a key logs a warning at startup.
-
-### Agent CLI and Diagnostics: `doctor`, `warmup`, and `suffix-build`
-
-```bash
-# Inspect GPU capabilities, build metadata, sidecars (DFlash2 / vision / PLE), KV caches, and local agent histories
-seppia doctor ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-
-# Machine-readable JSON diagnostics (CI, remote provisioning, support tickets)
-seppia doctor --json
-
-# Pre-warm and park the default OpenCode system+tools prefix on NVMe (0.97 s prefill -> 0.40 s Turn-1 TTFT)
-seppia warmup ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --preset opencode --kv-disk auto
-
-# Build a scrubbed Tier-2 suffix drafting corpus from local OpenCode or Claude Code history
-seppia suffix-build ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --from opencode --from claude --since 90d -o ~/.cache/seppia/agent.suffix.bin --stats
-```
+CPU 规划器单测：`cmake --preset cpu-tests` 后跑 `build-cpu\Debug\test_gpu_memory_plan.exe`。
 
 ---
 
-## Build
+## 文档与许可
 
-```bash
-cmake --preset dev && cmake --build --preset dev -j    # multi-arch sm_86 + sm_89 + sm_120 -> ./build/dev/seppia
-cmake --workflow --preset cpu-tests                    # CPU unit tests, no GPU needed
-```
-
-Every `sm_86`, `sm_89`, and `sm_120`/`sm_120a` hot kernel is verified at zero register spills (`STACK:0 LOCAL:0`) via `cuobjdump`.
-
-CLI subcommands: `seppia serve`, `seppia bench`, `seppia ppl`, `seppia validate`, `seppia warmup`, `seppia suffix-build`, and `seppia doctor` (`--json`). See the complete [CLI & Environment Variable Reference](docs/CLI.md) (or run `seppia <cmd> --help-all`) for all flags, presets, and `SEPPIA_*` variables.
-
-Docs: [CLI Reference](docs/CLI.md) · [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [Batched Decode Spec](docs/specs/batched_decode.md) · [SealKV Benchmarks](docs/sealkv.md) · [Roofline Ceilings](docs/ceilings.md) · [Perf Engineering](docs/PERF_ENGINEERING.md) · [Coding Style](docs/CODING_STYLE.md)
-
----
-
-## References & Credits
-
-### Models & Checkpoints
-
-| Work | Link | Role in `seppia` |
-|---|---|---|
-| Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Target hybrid MoE + PLE + QSA architecture and Official FP8 checkpoint |
-| Unsloth GGUF | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | Quantized `UD-IQ4_XS` / `UD-Q4_K_XL` weights and host-mapped PLE shard |
-| RadixArk DFlash2 | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | Pretrained block-diffusion speculative drafter for Qwen4 |
-| Inkling-2-Mini | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Target looped MoE + multimodal ViT architecture |
-| Inkling-2-Mini DFlash2 | [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) | Block-diffusion drafter and published 1x H200 SGLang reference |
-| Qwen4 Uncensored Quants | [dealignai GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF) · [NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) | Community calibrated uncensored Qwen4-35B-A3B checkpoints |
-| tela | [sfumato-ai/tela](https://github.com/sfumato-ai/tela) | Sibling bare-metal C++20/CUDA engine for MiniMax-H3 |
-
-### Attention & KV Compression
-
-| Work | Link | Role in `seppia` |
-|---|---|---|
-| SealKV | [arXiv:2612.02036](https://arxiv.org/abs/2612.02036) | CPTC `L=10` trellis-coded 2–4 bit KV compression |
-| TurboQuant | [arXiv:2504.19874](https://arxiv.org/abs/2504.19874) | Hadamard-rotated 3-bit and 4-bit KV cache formats |
-| FlashAttention-2 | [arXiv:2307.08691](https://arxiv.org/abs/2307.08691) | Online-softmax tiled attention for prefill and verification |
-| FlashAttention-3 | [arXiv:2407.08608](https://arxiv.org/abs/2407.08608) | Asynchronous warp-specialized FP8/Hopper+ attention design |
-| FlashDecoding | [Stanford CRFM](https://crfm.stanford.edu/2023/10/12/flashdecoding.html) | Split-K long-context decode parallelization across SMs |
-| Gated DeltaNet | [arXiv:2412.06464](https://arxiv.org/abs/2412.06464) | Linear-attention recurrence design in hybrid attention layers |
-| Hyper-Connections | [arXiv:2409.19606](https://arxiv.org/abs/2409.19606) | Multi-stream residual routing in modern transformer blocks |
-| Native Sparse Attention | [arXiv:2502.11089](https://arxiv.org/abs/2502.11089) | Hardware-aligned block-sparse long-context attention design |
-
-### Speculative Decoding
-
-| Work | Link | Role in `seppia` |
-|---|---|---|
-| DFlash & DFlash2 | [arXiv:2602.06036](https://arxiv.org/abs/2602.06036) · [z-lab/dflash](https://github.com/z-lab/dflash) | Parallel block-diffusion speculative drafter |
-| DSpark | [arXiv:2607.05147](https://arxiv.org/abs/2607.05147) | Native lightweight drafter for Inkling-2-Mini |
-| SuffixDecoding | [arXiv:2411.04975](https://arxiv.org/abs/2411.04975) | Model-free suffix-tree drafting and hybrid speculation |
-| Speculative Decoding | [arXiv:2211.17192](https://arxiv.org/abs/2211.17192) | Exact rejection-sampling verification (Leviathan et al.) |
-| EAGLE-3 | [arXiv:2503.01840](https://arxiv.org/abs/2503.01840) | Multi-layer feature fusion for speculative draft heads |
-| SpecForge | [sgl-project/SpecForge](https://github.com/sgl-project/SpecForge) · [PR #983](https://github.com/sgl-project/SpecForge/pull/983) | Open drafter training ecosystem and Qwen4 DFlash2 `next_attn_mix` tap spec |
-| Multi-Token Prediction | [arXiv:2404.19737](https://arxiv.org/abs/2404.19737) | Multi-token prediction foundation behind Qwen4 native `blk.40` MTP |
-
-### MoE, Quantization & GPU Systems
-
-| Work | Link | Role in `seppia` |
-|---|---|---|
-| SGLang | [sgl-project/sglang](https://github.com/sgl-project/sglang) · [arXiv:2312.07104](https://arxiv.org/abs/2312.07104) | Serving baseline and RadixAttention prefix-caching reference |
-| llama.cpp | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | GGUF v3 container spec, K/IQ quantization layouts, Jinja runtime |
-| ik_llama.cpp | [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) | Low-bit GGUF quantization formats and consumer-GPU MoE ideas |
-| Strata | [Niko1221/Strata](https://github.com/Niko1221/Strata) · [PR #7774](https://github.com/Niko1221/Strata/pull/7774) | Consumer-GPU Qwen4 kernel optimizations and host-RAM streaming inspiration |
-| NVIDIA HyperFlare | [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) | Adaptive speculation width (`PrefixEstimate`), Tensor-Core QSA/GDN prefill, and Blackwell kernel patterns |
-| DeepSeek-V3 | [arXiv:2412.19437](https://arxiv.org/abs/2412.19437) | Fine-grained MoE routing and native MTP architecture reference |
-| GPTQ | [arXiv:2210.17323](https://arxiv.org/abs/2210.17323) | 4-bit weight quantization format supported natively in `seppia` |
-| CUTLASS | [NVIDIA/cutlass](https://github.com/NVIDIA/cutlass) | Tensor Core MMA layouts, swizzling, and warp-specialized patterns |
-| FlashInfer | [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer) · [arXiv:2501.01005](https://arxiv.org/abs/2501.01005) | Split-K attention scheduling and writethrough merge patterns |
-| Marlin | [IST-DASLab/marlin](https://github.com/IST-DASLab/marlin) · [arXiv:2408.11743](https://arxiv.org/abs/2408.11743) | Register-level INT4/FP4 weight unpacking into Tensor Core fragments |
-| Stream-K | [arXiv:2301.03598](https://arxiv.org/abs/2301.03598) | Work-centric persistent GEMM scheduling across SMs |
-| OCP Microscaling (MX) | [OCP MX v1.0 Spec](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf) | Block-scaled MXFP8 and FP4 tensor formats |
-| vLLM | [vllm-project/vllm](https://github.com/vllm-project/vllm) · [arXiv:2309.06180](https://arxiv.org/abs/2309.06180) | Paged KV management and serving systems reference |
-
-### Benchmarks & Libraries
-
-| Work | Link | Role in `seppia` |
-|---|---|---|
-| truetok.dev | [truetok.dev](https://truetok.dev) | Standardized end-to-end quality, SWE, RULER, BFCL v3, and concurrency benchmark |
-| llm-serving-bench | [Francesco/llm-serving-bench](https://huggingface.co/datasets/Francesco/llm-serving-bench) | Reproducible `v3.3` multi-domain throughput benchmark suite |
-| HumanEval | [arXiv:2107.03374](https://arxiv.org/abs/2107.03374) | Code generation prompts in the `code` suite |
-| MATH & MATH-500 | [arXiv:2103.03874](https://arxiv.org/abs/2103.03874) · [HuggingFaceH4/MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500) | Math reasoning benchmark suite |
-| MT-Bench | [arXiv:2306.05685](https://arxiv.org/abs/2306.05685) | Multi-turn chat prompts in the `mt_bench` suite |
-| Vendored C/C++ | [stb_image](https://github.com/nothings/stb) · [cpp-httplib](https://github.com/yhirose/cpp-httplib) · [nlohmann/json](https://github.com/nlohmann/json) · [spdlog](https://github.com/gabime/spdlog) · [utf8proc](https://github.com/JuliaStrings/utf8proc) · [libwebp](https://github.com/webmproject/libwebp) · [XGrammar](https://github.com/mlc-ai/xgrammar) | Zero-external-dependency HTTP, JSON, logging, UTF-8, image decoding, and structured outputs |
-
----
-
-## License
-
-`seppia` is licensed by **ScrapeGraphAI Inc. (Sfumato AI)** under the **[Business Source License 1.1](LICENSE)** (`BUSL-1.1`), converting automatically to **Apache-2.0** four years after each version's release date.
-
-- **Free for personal, academic, non-production, and small-business use:** Individuals, accredited academic/non-profit researchers, non-production evaluation/benchmarking (for any organization), and solo operators or companies with **Total Finances < USD $1,000,000** (consolidated TTM/FY gross revenue, cumulative external funding, or annual operating budget) may use `seppia` in production free of charge — including embedded inside their own applications — with a **60-day grace period** if they grow past $1M.
-- **Commercial License required for:** Organizations with **Total Finances >= USD $1,000,000** using `seppia` in production, white-label/managed hosting on behalf of `>= $1M` entities, or standalone general-purpose hosted inference APIs competing with Sfumato AI.
-- **Third-party notices & weights:** Vendored library licenses are documented in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Pretrained model weights (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `DFlash2`, community quants, etc.) are not covered by `seppia`'s license and remain subject to their respective upstream licenses.
-- **Contributing:** All external pull requests require signing the [Sfumato AI CLA](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md)).
-
-### Commercial Licensing & Enterprise
-
-Running open LLMs or MoE models in production and need a commercial license, custom model/quantization kernels, or direct engineering support?
-
-- **Email:** [enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)
-- **Book a licensing call:** [calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)
-
-Built by Sfumato AI at [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia).
+- `sm86` CLI 与环境变量：[docs/CLI.md](docs/CLI.md)
+- `dense` Qwen3.8 支持与性能说明：[dense:docs/QWEN38.md](https://github.com/snenging/seppia-sm86/blob/dense/docs/QWEN38.md)
+- `dense` 采样对齐：[dense:docs/SPEC_ALIGNMENT.md](https://github.com/snenging/seppia-sm86/blob/dense/docs/SPEC_ALIGNMENT.md)
+- 上游项目：[sfumato-ai/seppia](https://github.com/sfumato-ai/seppia)
+- 许可证沿用上游 [LICENSE](LICENSE)（BUSL-1.1，含商业使用门槛条款）；预编译包同时附带 `THIRD_PARTY_NOTICES.txt`。
