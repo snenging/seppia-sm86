@@ -1,3 +1,4 @@
+#include "kernels/common/atomic.cuh"
 #include "kernels/dense/gemv_common.cuh"
 
 #include <cuda_bf16.h>
@@ -225,7 +226,7 @@ gemv_silu_q8_dp4a_1row_kernel(weights::Dense w, const int32_t* __restrict__ q8_q
     }
     __syncthreads();
     if (tid == 0) {
-        sm_is_last = (atom_add_acq_rel_gpu(split_done + tile32, 1u) == 31u);
+        sm_is_last = (splitk_arrive_last_u32(split_done, tile32, 32) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -237,8 +238,6 @@ gemv_silu_q8_dp4a_1row_kernel(weights::Dense w, const int32_t* __restrict__ q8_q
         const std::size_t blk = static_cast<std::size_t>(warp) * silu_nblocks + tile32;
         emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, lane);
     }
-    __syncthreads();
-    if (tid == 0) split_done[tile32] = 0u;
 }
 
 template <weights::DenseFormat Fmt, int M, l2::Evict Evict>

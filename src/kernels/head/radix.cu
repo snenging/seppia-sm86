@@ -79,13 +79,12 @@ __device__ __forceinline__ bool finalize_online_stats(int b, int parts, float m,
     float bs = 0.0f;
     online_reduce_block(m, s, bm, bs);
     if (threadIdx.x == 0) {
-        part_m[b] = bm;
-        part_s[b] = bs;
+        __stcg(&part_m[b], bm);
+        __stcg(&part_s[b], bs);
     }
     if (!finish_nparts(done, parts, red)) return false;
-    const float mk =
-        threadIdx.x < parts ? const_cast<volatile float&>(part_m[threadIdx.x]) : -CUDART_INF_F;
-    const float sk = threadIdx.x < parts ? const_cast<volatile float&>(part_s[threadIdx.x]) : 0.0f;
+    const float mk = threadIdx.x < parts ? __ldcg(&part_m[threadIdx.x]) : -CUDART_INF_F;
+    const float sk = threadIdx.x < parts ? __ldcg(&part_s[threadIdx.x]) : 0.0f;
     zmax = fast_max(mk, red);
     sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.0f, red);
     return true;
@@ -297,7 +296,6 @@ softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
             qstats_out[2 * r] = zmax;
             qstats_out[2 * r + 1] = sum;
         }
-        done[r] = 0u;
     }
 }
 
@@ -359,8 +357,8 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
     if (h[threadIdx.x] != 0u) atomicAdd(&st->hist[r][threadIdx.x], h[threadIdx.x]);
     if (!finish_nparts(&done[r], parts, red)) return;
 
-    h[threadIdx.x] = const_cast<volatile uint32_t&>(st->hist[r][threadIdx.x]);
-    st->hist[r][threadIdx.x] = 0u;
+    h[threadIdx.x] = __ldcg(&st->hist[r][threadIdx.x]);
+    __stcg(&st->hist[r][threadIdx.x], 0u);
     __syncthreads();
     if (threadIdx.x == 0) {
         int rem = st->remaining[r];
@@ -377,7 +375,6 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
             st->kth[r] = p;
             st->thr[r] = p;
         }
-        done[r] = 0u;
     }
 }
 
@@ -415,7 +412,6 @@ trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
         st->min_thr[r] = min_key;
         st->thr[r] = max(st->kth[r], min_key);
         st->prefix[r] = 0u;
-        done[r] = 0u;
     }
 }
 
@@ -452,8 +448,8 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int pa
     if (h[threadIdx.x] != 0ULL) atomicAdd(&st->mass[r][threadIdx.x], h[threadIdx.x]);
     if (!finish_nparts(&done[r], parts, red)) return;
 
-    h[threadIdx.x] = const_cast<volatile unsigned long long&>(st->mass[r][threadIdx.x]);
-    st->mass[r][threadIdx.x] = 0ULL;
+    h[threadIdx.x] = __ldcg(&st->mass[r][threadIdx.x]);
+    __stcg(&st->mass[r][threadIdx.x], 0ULL);
     __syncthreads();
     if (threadIdx.x == 0) {
         unsigned long long above = st->above[r];
@@ -476,7 +472,6 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int pa
             st->prefix[r] = p;
             if (shift == 0) st->thr[r] = max(p, min_key);
         }
-        done[r] = 0u;
     }
 }
 
@@ -503,14 +498,13 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int p
     if (threadIdx.x == 0) {
         float x = 0.0f;
         for (int w = 0; w < k_fast_warps; ++w) x += red.f[w];
-        st->s[r][b] = x;
+        __stcg(&st->s[r][b], x);
     }
     if (!finish_nparts(&done[r], parts, red)) return;
-    const float sk = threadIdx.x < parts ? const_cast<volatile float&>(st->s[r][threadIdx.x]) : 0.0f;
+    const float sk = threadIdx.x < parts ? __ldcg(&st->s[r][threadIdx.x]) : 0.0f;
     const float kept = fast_sum(sk, red);
     if (threadIdx.x == 0) {
         st->kept[r] = kept;
-        done[r] = 0u;
     }
 }
 

@@ -584,8 +584,18 @@ embed_iq_ext_kernel(const int64_t* __restrict__ tokens, weights::Dense table,
     __shared__ float warp_ss[8];
     const int m = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    const int tok = static_cast<int>(__ldg(tokens + m));
+    const int64_t tok_i64 = __ldg(tokens + m);
+    float* dst = out + static_cast<std::size_t>(m) * table.cols;
+    if (static_cast<uint64_t>(tok_i64) >= static_cast<uint64_t>(table.rows)) {
+        for (int col = tid; col < table.cols; col += 256) dst[col] = 0.0f;
+        return;
+    }
+    const int tok = static_cast<int>(tok_i64);
     const int phys = (table.row_map != nullptr) ? __ldg(table.row_map + tok) : tok;
+    if (phys < 0 || static_cast<int64_t>(phys) >= table.rows) {
+        for (int col = tid; col < table.cols; col += 256) dst[col] = 0.0f;
+        return;
+    }
     const int blocks = table.cols / k_qk;
     const int chunks = table.cols >> 3;
     const uint8_t* rowp = static_cast<const uint8_t*>(table.data) +
@@ -605,7 +615,6 @@ embed_iq_ext_kernel(const int64_t* __restrict__ tokens, weights::Dense table,
     }
     const float inv =
         rsqrtf(__fadd_rn(__fmul_rn(block_reduce_sum_256(ss, warp_ss), 1.0f / table.cols), 1e-6f));
-    float* dst = out + static_cast<std::size_t>(m) * table.cols;
     for (int c = tid; c < chunks; c += 256) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {

@@ -56,6 +56,7 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
         .rms_eps = model_.rms_norm_eps,
         .head_map = lw.gdn.head_map,
         .persist_state_l2 = false,
+        .gate_act = kernels::gdn::GateAct::silu,
     };
     const int qkv_dim = shape.qkv_dim();
     const int val_dim = shape.value_dim();
@@ -205,57 +206,92 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
                                    cudaMemcpyDeviceToDevice, c.stream));
     }
 
-    auto conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
+    auto core = c.alloc<__nv_bfloat16>(tokens, val_dim);
     float* const conv_state = gdn_conv_[static_cast<std::size_t>(gdn_i)];
     float* const rec_state = gdn_rec_[static_cast<std::size_t>(gdn_i)];
     float* const conv_out_state = verify ? nullptr : conv_state;
     float* const rec_out_state = verify ? nullptr : rec_state;
-    prof_begin(c.stream);
-    if (!c.is_measuring()) {
-        kernels::gdn::conv1d_silu_strided(qkv.data, qkv_dim, lw.gdn.conv_w, conv_state,
-                                          conv_out_state, conv.data, tokens, qkv_dim, conv_k,
-                                          c.stream, nullptr, -1, 0);
+    bool verify_norm_fused = false;
+    bool conv_norm_fused = false;
+    if (!c.is_measuring() && tokens == 1 && !verify && head_dim == 128 && conv_k == 4) {
+        const int q8_slot = (weights_->hadamard || x_q8_slot < 0) ? 2 : x_q8_slot;
+        const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch(q8_slot);
+        prof_begin(c.stream);
+        conv_norm_fused = kernels::gdn::recurrent_step_conv_norm_gated_q8(
+            shape, qkv.data, lw.gdn.conv_w, conv_state, a.data, b.data, lw.gdn.a_log,
+            lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_state, rec_out_state, z.data, lw.gdn.norm_w,
+            core.data, q8.qs, q8.ds, reinterpret_cast<int32_t*>(gdn_head_counters_.data()),
+            c.stream);
+        prof_end(kProfGdnScan, c.stream);
     }
-    prof_end(kProfGdnConv, c.stream);
-
-    auto g = c.alloc<float>(tokens, v_heads);
-    auto beta = c.alloc<float>(tokens, v_heads);
-    const bool decode_step = (tokens == 1 || (verify && tokens <= 8));
-    const bool fuse_gates = decode_step && !verify;
-    if (!fuse_gates && !c.is_measuring()) {
-        kernels::gdn::compute_gates(a.data, b.data, lw.gdn.a_log, lw.gdn.dt_bias, tokens, v_heads,
-                                    g.data, beta.data, c.stream, lw.gdn.a_is_neg_exp);
-    }
-
-    auto core = c.alloc<__nv_bfloat16>(tokens, val_dim);
-    const __nv_bfloat16* const q_ptr = conv.data;
-    const __nv_bfloat16* const k_ptr = conv.data ? (conv.data + key_dim) : nullptr;
-    const __nv_bfloat16* const v_ptr = conv.data ? (conv.data + 2 * key_dim) : nullptr;
-    if (decode_step) {
+    if (!conv_norm_fused) {
+        auto conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
         prof_begin(c.stream);
         if (!c.is_measuring()) {
-            if (fuse_gates) {
-                kernels::gdn::recurrent_step_fused(
-                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a.data, b.data,
-                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_state, rec_out_state,
-                    core.data, tokens, c.stream);
-            } else {
-                kernels::gdn::recurrent_step(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim,
-                                             g.data, beta.data, rec_state, rec_out_state,
-                                             core.data, tokens, c.stream, nullptr, -1, 0);
+            kernels::gdn::conv1d_silu_strided(qkv.data, qkv_dim, lw.gdn.conv_w, conv_state,
+                                              conv_out_state, conv.data, tokens, qkv_dim, conv_k,
+                                              c.stream, nullptr, -1, 0);
+        }
+        prof_end(kProfGdnConv, c.stream);
+
+        auto g = c.alloc<float>(tokens, v_heads);
+        auto beta = c.alloc<float>(tokens, v_heads);
+        const bool decode_step = (tokens == 1 || (verify && tokens <= 8));
+        const bool fuse_gates = decode_step && !verify;
+        const bool verify_fused_norm_candidate =
+            !c.is_measuring() && verify && tokens >= 1 && tokens <= 8 && head_dim == 128;
+        if (!fuse_gates && !verify_fused_norm_candidate && !c.is_measuring()) {
+            kernels::gdn::compute_gates(a.data, b.data, lw.gdn.a_log, lw.gdn.dt_bias, tokens,
+                                        v_heads, g.data, beta.data, c.stream,
+                                        lw.gdn.a_is_neg_exp);
+        }
+
+        const __nv_bfloat16* const q_ptr = conv.data;
+        const __nv_bfloat16* const k_ptr = conv.data ? (conv.data + key_dim) : nullptr;
+        const __nv_bfloat16* const v_ptr = conv.data ? (conv.data + 2 * key_dim) : nullptr;
+        if (decode_step) {
+            prof_begin(c.stream);
+            if (!c.is_measuring()) {
+                if (fuse_gates) {
+                    kernels::gdn::recurrent_step_fused(
+                        shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a.data, b.data,
+                        lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_state, rec_out_state,
+                        core.data, tokens, c.stream);
+                } else if (verify_fused_norm_candidate) {
+                    const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch(2);
+                    verify_norm_fused = kernels::gdn::recurrent_step_fused_norm_gated_q8(
+                        shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a.data, b.data,
+                        lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_state, rec_out_state,
+                        z.data, val_dim, lw.gdn.norm_w, core.data, q8.qs, q8.ds,
+                        reinterpret_cast<int32_t*>(gdn_head_counters_.data()), tokens, c.stream);
+                    if (!verify_norm_fused) {
+                        kernels::gdn::compute_gates(a.data, b.data, lw.gdn.a_log, lw.gdn.dt_bias,
+                                                    tokens, v_heads, g.data, beta.data, c.stream,
+                                                    lw.gdn.a_is_neg_exp);
+                        kernels::gdn::recurrent_step(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim,
+                                                     qkv_dim, g.data, beta.data, rec_state,
+                                                     rec_out_state, core.data, tokens, c.stream,
+                                                     nullptr, -1, 0);
+                    }
+                } else {
+                    kernels::gdn::recurrent_step(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim,
+                                                 qkv_dim, g.data, beta.data, rec_state,
+                                                 rec_out_state, core.data, tokens, c.stream, nullptr,
+                                                 -1, 0);
+                }
             }
+            prof_end(kProfGdnScan, c.stream);
+        } else {
+            prof_begin(c.stream);
+            const std::size_t ws_bytes = kernels::gdn::prefill_workspace_bytes(shape, tokens);
+            auto ws = ws_bytes > 0 ? c.alloc_ws(ws_bytes) : nn::Workspace{};
+            if (!c.is_measuring()) {
+                kernels::gdn::prefill(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, g.data,
+                                      beta.data, rec_state, rec_state, core.data, tokens, c.stream,
+                                      ws.data, ws.bytes);
+            }
+            prof_end(kProfGdnScan, c.stream);
         }
-        prof_end(kProfGdnScan, c.stream);
-    } else {
-        prof_begin(c.stream);
-        const std::size_t ws_bytes = kernels::gdn::prefill_workspace_bytes(shape, tokens);
-        auto ws = ws_bytes > 0 ? c.alloc_ws(ws_bytes) : nn::Workspace{};
-        if (!c.is_measuring()) {
-            kernels::gdn::prefill(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, g.data,
-                                  beta.data, rec_state, rec_state, core.data, tokens, c.stream,
-                                  ws.data, ws.bytes);
-        }
-        prof_end(kProfGdnScan, c.stream);
     }
 
     lin.w = lw.gdn.out;
@@ -264,8 +300,11 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
         auto rot = c.alloc<__nv_bfloat16>(tokens, val_dim);
         const bool fused_q8 = (tokens == 1) && kernels::dense::can_prepare_q8_1(lw.gdn.out, 1);
         if (!c.is_measuring()) {
-            kernels::gdn::rms_norm_gated_silu(core.data, z.data, lw.gdn.norm_w, tokens * v_heads,
-                                              head_dim, model_.rms_norm_eps, core.data, c.stream);
+            if (!conv_norm_fused && !verify_norm_fused) {
+                kernels::gdn::rms_norm_gated_silu(core.data, z.data, lw.gdn.norm_w,
+                                                  tokens * v_heads, head_dim, model_.rms_norm_eps,
+                                                  core.data, c.stream);
+            }
             if (fused_q8) {
                 kernels::dense::hadamard_transform_q8(core.data, val_dim, weights_->had_signs6144,
                                                       weights_->had_gdn_perm, nullptr, 2, c.stream);
@@ -291,7 +330,7 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
     } else if (x_q8_slot >= 0 && head_dim == 128 && !verify) {
         prof_begin(c.stream);
         const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch(x_q8_slot);
-        if (!c.is_measuring()) {
+        if (!c.is_measuring() && !conv_norm_fused) {
             kernels::gdn::rms_norm_gated_silu_q8(core.data, z.data, lw.gdn.norm_w, tokens * v_heads,
                                                  head_dim, model_.rms_norm_eps, core.data, q8.qs,
                                                  q8.ds, c.stream);
@@ -302,7 +341,7 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
         prof_end(kProfGdnOut, c.stream);
     } else {
         prof_begin(c.stream);
-        if (!c.is_measuring()) {
+        if (!c.is_measuring() && !conv_norm_fused && !verify_norm_fused) {
             kernels::gdn::rms_norm_gated_silu(core.data, z.data, lw.gdn.norm_w, tokens * v_heads,
                                               head_dim, model_.rms_norm_eps, core.data, c.stream);
         }
@@ -918,6 +957,7 @@ void Qwen38Engine::commit_gdn_state(int keep_rows) {
         .rms_eps = model_.rms_norm_eps,
         .head_map = kernels::gdn::HeadMap::grouped,
         .persist_state_l2 = false,
+        .gate_act = kernels::gdn::GateAct::silu,
     };
     for (int il = 0; il < k_layers; ++il) {
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];

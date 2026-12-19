@@ -1,3 +1,4 @@
+#include "kernels/common/atomic.cuh"
 #include "kernels/dense/gemv_common.cuh"
 #include "kernels/dense/gemv_iq2xs_fast.cuh"
 
@@ -299,10 +300,11 @@ gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
         if (pm < M) {
             const float sum =
                 sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
-            split_partial[(static_cast<std::size_t>(bx) * (2 * k_sk) +
-                           static_cast<std::size_t>(slot * k_sk + sk)) *
-                              16 * M +
-                          pm * 16 + pr] = sum;
+            __stcg(&split_partial[(static_cast<std::size_t>(bx) * (2 * k_sk) +
+                                   static_cast<std::size_t>(slot * k_sk + sk)) *
+                                      16 * M +
+                                  pm * 16 + pr],
+                   sum);
         }
         __syncthreads();
     };
@@ -310,10 +312,8 @@ gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
     run_half(w_gate, 0);
     run_half(w_up, 1);
 
-    __threadfence();
-    __syncthreads();
     if (tid == 0) {
-        sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(k_sk - 1));
+        sm_is_last = (splitk_arrive_last_u32(split_done, bx, k_sk) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -328,14 +328,12 @@ gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
         const std::size_t u_base = g_base + static_cast<std::size_t>(k_sk) * 16 * M;
 #pragma unroll
         for (int k = 0; k < k_sk; ++k) {
-            g_sum += split_partial[g_base + static_cast<std::size_t>(k) * 16 * M];
-            u_sum += split_partial[u_base + static_cast<std::size_t>(k) * 16 * M];
+            g_sum += __ldcg(&split_partial[g_base + static_cast<std::size_t>(k) * 16 * M]);
+            u_sum += __ldcg(&split_partial[u_base + static_cast<std::size_t>(k) * 16 * M]);
         }
         const float y = (g_sum / (1.0f + expf(-g_sum))) * u_sum;
         out_bf16[static_cast<std::size_t>(pm) * w_gate.rows + (r0 + pr)] = f32_to_bf16_bits(y);
     }
-    __syncthreads();
-    if (tid == 0) split_done[bx] = 0u;
 }
 
 template <int M, int Sk>
@@ -347,13 +345,12 @@ __device__ __forceinline__ void swiglu_q8_tile_epilogue(
     const int pr = tid & 31;
     const int r0 = bx * 32;
     if (pm < M) {
-        split_partial[((static_cast<std::size_t>(bx) * (2 * Sk) + by) * M + pm) * 32 + pr] =
-            local_sum;
+        __stcg(&split_partial[((static_cast<std::size_t>(bx) * (2 * Sk) + by) * M + pm) * 32 + pr],
+               local_sum);
     }
-    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(2 * Sk - 1));
+        sm_is_last = (splitk_arrive_last_u32(split_done, bx, 2 * Sk) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -365,8 +362,8 @@ __device__ __forceinline__ void swiglu_q8_tile_epilogue(
         const std::size_t u_base = g_base + static_cast<std::size_t>(Sk) * M * 32;
 #pragma unroll
         for (int k = 0; k < Sk; ++k) {
-            g_sum += split_partial[g_base + static_cast<std::size_t>(k) * M * 32];
-            u_sum += split_partial[u_base + static_cast<std::size_t>(k) * M * 32];
+            g_sum += __ldcg(&split_partial[g_base + static_cast<std::size_t>(k) * M * 32]);
+            u_sum += __ldcg(&split_partial[u_base + static_cast<std::size_t>(k) * M * 32]);
         }
         const float y = (g_sum / (1.0f + expf(-g_sum))) * u_sum;
         const uint16_t bf_bits = f32_to_bf16_bits(y);
@@ -376,8 +373,6 @@ __device__ __forceinline__ void swiglu_q8_tile_epilogue(
         const std::size_t blk = static_cast<std::size_t>(pm) * static_cast<std::size_t>(rows >> 5) + bx;
         emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, pr);
     }
-    __syncthreads();
-    if (tid == 0) split_done[bx] = 0u;
 }
 
 template <int M, l2::Evict Evict>

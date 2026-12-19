@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
@@ -524,8 +525,9 @@ __device__ __forceinline__ void emit_q8_warp32(uint16_t bf_bits, int32_t* q8_qs_
     for (int off = 16; off > 0; off >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
     }
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const bool valid = (amax > 1e-30f) && isfinite(amax);
+    const float d = valid ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_d = valid ? (127.0f / amax) : 0.0f;
     const int32_t q = max(-127, min(127, __float2int_rn(v * inv_d)));
     int32_t sum_q = q;
 #pragma unroll
@@ -547,15 +549,7 @@ __device__ __forceinline__ void emit_q8_warp32(uint16_t bf_bits, int32_t* q8_qs_
 
 __device__ __forceinline__ uint32_t splitk_arrive_last(uint32_t* split_done, int tile_idx,
                                                        int split_k) {
-    uint32_t ticket = 0u;
-    // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                 : "=r"(ticket)
-                 : "l"(split_done + tile_idx)
-                 : "memory");
-    const uint32_t is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-    if (is_last != 0u) split_done[tile_idx] = 0u;
-    return is_last;
+    return seppia::kernels::splitk_arrive_last_u32(split_done, tile_idx, split_k);
 }
 
 __device__ __forceinline__ float sum_splitk_partials_cg(const float* base, int split_k,

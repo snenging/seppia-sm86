@@ -15,7 +15,8 @@ __global__ void __launch_bounds__(k_warps_cta * 32)
 rms_norm_gated_sigmoid_128_kernel(const ActT* __restrict__ x, const __nv_bfloat16* __restrict__ z,
                                   int z_row_stride, const WeightT* __restrict__ weight, int rows,
                                   int v_heads, float eps, __nv_bfloat16* __restrict__ out,
-                                  int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+                                  int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
+                                  bool gate_silu) {
     const int wid = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * k_warps_cta + wid;
@@ -33,7 +34,7 @@ rms_norm_gated_sigmoid_128_kernel(const ActT* __restrict__ x, const __nv_bfloat1
         (void)v_heads;
     }
     detail::rms_norm_gated_128_warp<ActT, WeightT, k_emit_q8>(
-        x + x_off, z + z_off, weight, row, eps, out + x_off, q8_qs, q8_ds, lane);
+        x + x_off, z + z_off, weight, row, eps, out + x_off, q8_qs, q8_ds, lane, gate_silu);
 }
 
 template <class ActT, class WeightT, int k_warps_cta, bool k_strided>
@@ -41,7 +42,8 @@ __global__ void __launch_bounds__(k_warps_cta * 32)
 rms_norm_gated_sigmoid_generic_kernel(const ActT* __restrict__ x,
                                       const __nv_bfloat16* __restrict__ z, int z_row_stride,
                                       const WeightT* __restrict__ weight, int rows, int v_heads,
-                                      int head_dim, float eps, __nv_bfloat16* __restrict__ out) {
+                                      int head_dim, float eps, __nv_bfloat16* __restrict__ out,
+                                      bool gate_silu) {
     const int wid = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * k_warps_cta + wid;
@@ -68,7 +70,7 @@ rms_norm_gated_sigmoid_generic_kernel(const ActT* __restrict__ x,
 
     for (int d = lane; d < head_dim; d += 32) {
         const float v = to_f32(x[x_base + d]) * inv * to_f32(weight[d]) *
-                        sigmoid_f32(__bfloat162float(z[z_base + d]));
+                        detail::apply_gate_f32(__bfloat162float(z[z_base + d]), gate_silu);
         out[x_base + d] = __float2bfloat16_rn(v);
     }
 }
@@ -76,17 +78,17 @@ rms_norm_gated_sigmoid_generic_kernel(const ActT* __restrict__ x,
 template <class ActT, class WeightT, bool k_emit_q8, bool k_strided>
 void launch_128(const ActT* x, const __nv_bfloat16* z, int z_row_stride, const WeightT* weight,
                 int rows, int v_heads, float eps, __nv_bfloat16* out, int32_t* q8_qs,
-                float2* q8_ds, cudaStream_t stream) {
+                float2* q8_ds, cudaStream_t stream, bool gate_silu) {
     if (rows <= k_small_max_rows) {
         const int blocks = math::ceil_div(rows, k_small_warps);
         rms_norm_gated_sigmoid_128_kernel<ActT, WeightT, k_emit_q8, k_small_warps, k_strided>
             <<<blocks, k_small_warps * 32, 0, stream>>>(x, z, z_row_stride, weight, rows, v_heads,
-                                                        eps, out, q8_qs, q8_ds);
+                                                        eps, out, q8_qs, q8_ds, gate_silu);
     } else {
         const int blocks = math::ceil_div(rows, k_large_warps);
         rms_norm_gated_sigmoid_128_kernel<ActT, WeightT, k_emit_q8, k_large_warps, k_strided>
             <<<blocks, k_large_warps * 32, 0, stream>>>(x, z, z_row_stride, weight, rows, v_heads,
-                                                        eps, out, q8_qs, q8_ds);
+                                                        eps, out, q8_qs, q8_ds, gate_silu);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -94,17 +96,17 @@ void launch_128(const ActT* x, const __nv_bfloat16* z, int z_row_stride, const W
 template <class ActT, class WeightT, bool k_strided>
 void launch_generic(const ActT* x, const __nv_bfloat16* z, int z_row_stride, const WeightT* weight,
                     int rows, int v_heads, int head_dim, float eps, __nv_bfloat16* out,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool gate_silu) {
     if (rows <= k_small_max_rows) {
         const int blocks = math::ceil_div(rows, k_small_warps);
         rms_norm_gated_sigmoid_generic_kernel<ActT, WeightT, k_small_warps, k_strided>
             <<<blocks, k_small_warps * 32, 0, stream>>>(x, z, z_row_stride, weight, rows, v_heads,
-                                                        head_dim, eps, out);
+                                                        head_dim, eps, out, gate_silu);
     } else {
         const int blocks = math::ceil_div(rows, k_large_warps);
         rms_norm_gated_sigmoid_generic_kernel<ActT, WeightT, k_large_warps, k_strided>
             <<<blocks, k_large_warps * 32, 0, stream>>>(x, z, z_row_stride, weight, rows, v_heads,
-                                                        head_dim, eps, out);
+                                                        head_dim, eps, out, gate_silu);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -112,16 +114,18 @@ void launch_generic(const ActT* x, const __nv_bfloat16* z, int z_row_stride, con
 template <class ActT, class WeightT>
 void launch_rms_norm_gated_sigmoid(const ActT* x, const __nv_bfloat16* z, const WeightT* weight,
                                    int rows, int head_dim, float eps, __nv_bfloat16* out,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, GateAct gate_act) {
     SEPPIA_CHECK(rows >= 0 && head_dim > 0,
                  "gdn::rms_norm_gated_sigmoid: invalid rows or head_dim");
     if (rows == 0) return;
     SEPPIA_CHECK(x && z && weight && out, "gdn::rms_norm_gated_sigmoid: null pointer");
+    const bool gate_silu = (gate_act == GateAct::silu);
     if (head_dim == 128) {
         launch_128<ActT, WeightT, false, false>(x, z, 0, weight, rows, 0, eps, out, nullptr,
-                                                nullptr, stream);
+                                                nullptr, stream, gate_silu);
     } else {
-        launch_generic<ActT, WeightT, false>(x, z, 0, weight, rows, 0, head_dim, eps, out, stream);
+        launch_generic<ActT, WeightT, false>(x, z, 0, weight, rows, 0, head_dim, eps, out, stream,
+                                             gate_silu);
     }
 }
 
@@ -137,84 +141,93 @@ inline bool is_strided_128_aligned(const __nv_bfloat16* x, const __nv_bfloat16* 
 }  // namespace
 
 void rms_norm_gated_sigmoid(const float* x, const __nv_bfloat16* z, const float* weight, int rows,
-                            int head_dim, float eps, __nv_bfloat16* out, cudaStream_t stream) {
-    launch_rms_norm_gated_sigmoid<float, float>(x, z, weight, rows, head_dim, eps, out, stream);
+                            int head_dim, float eps, __nv_bfloat16* out, cudaStream_t stream,
+                            GateAct gate_act) {
+    launch_rms_norm_gated_sigmoid<float, float>(x, z, weight, rows, head_dim, eps, out, stream,
+                                                gate_act);
 }
 
 void rms_norm_gated_sigmoid(const float* x, const __nv_bfloat16* z, const __nv_bfloat16* weight,
                             int rows, int head_dim, float eps, __nv_bfloat16* out,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, GateAct gate_act) {
     launch_rms_norm_gated_sigmoid<float, __nv_bfloat16>(x, z, weight, rows, head_dim, eps, out,
-                                                        stream);
+                                                        stream, gate_act);
 }
 
 void rms_norm_gated_sigmoid(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
                             int rows, int head_dim, float eps, __nv_bfloat16* out,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, GateAct gate_act) {
     launch_rms_norm_gated_sigmoid<__nv_bfloat16, float>(x, z, weight, rows, head_dim, eps, out,
-                                                        stream);
+                                                        stream, gate_act);
 }
 
 void rms_norm_gated_sigmoid(const __nv_bfloat16* x, const __nv_bfloat16* z,
                             const __nv_bfloat16* weight, int rows, int head_dim, float eps,
-                            __nv_bfloat16* out, cudaStream_t stream) {
+                            __nv_bfloat16* out, cudaStream_t stream, GateAct gate_act) {
     launch_rms_norm_gated_sigmoid<__nv_bfloat16, __nv_bfloat16>(x, z, weight, rows, head_dim, eps,
-                                                                out, stream);
+                                                                out, stream, gate_act);
 }
 
 bool rms_norm_gated_sigmoid_q8(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
                                int rows, int head_dim, float eps, __nv_bfloat16* out,
-                               int32_t* q8_qs, float* q8_ds, cudaStream_t stream) {
+                               int32_t* q8_qs, float* q8_ds, cudaStream_t stream,
+                               GateAct gate_act) {
     SEPPIA_CHECK(rows >= 0 && head_dim > 0,
                  "gdn::rms_norm_gated_sigmoid_q8: invalid rows or head_dim");
     if (rows == 0) return false;
     SEPPIA_CHECK(x && z && weight && out, "gdn::rms_norm_gated_sigmoid_q8: null pointer");
+    const bool gate_silu = (gate_act == GateAct::silu);
     if (head_dim == 128 && q8_qs != nullptr && q8_ds != nullptr) {
         launch_128<__nv_bfloat16, float, true, false>(x, z, 0, weight, rows, 0, eps, out, q8_qs,
-                                                      reinterpret_cast<float2*>(q8_ds), stream);
+                                                      reinterpret_cast<float2*>(q8_ds), stream,
+                                                      gate_silu);
         return true;
     }
     launch_rms_norm_gated_sigmoid<__nv_bfloat16, float>(x, z, weight, rows, head_dim, eps, out,
-                                                        stream);
+                                                        stream, gate_act);
     return false;
 }
 
 void rms_norm_gated_sigmoid_strided(const __nv_bfloat16* x, const __nv_bfloat16* z,
                                     int z_row_stride, const float* weight, int tokens, int v_heads,
                                     int head_dim, float eps, __nv_bfloat16* out,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream, GateAct gate_act) {
     SEPPIA_CHECK(tokens >= 0 && v_heads > 0 && head_dim > 0 && z_row_stride >= v_heads * head_dim,
                  "gdn::rms_norm_gated_sigmoid_strided: invalid arguments");
     if (tokens == 0) return;
     SEPPIA_CHECK(x && z && weight && out, "gdn::rms_norm_gated_sigmoid_strided: null pointer");
     const int rows = tokens * v_heads;
+    const bool gate_silu = (gate_act == GateAct::silu);
     if (head_dim == 128 && is_strided_128_aligned(x, z, z_row_stride, weight, out)) {
         launch_128<__nv_bfloat16, float, false, true>(x, z, z_row_stride, weight, rows, v_heads,
-                                                      eps, out, nullptr, nullptr, stream);
+                                                      eps, out, nullptr, nullptr, stream,
+                                                      gate_silu);
     } else {
         launch_generic<__nv_bfloat16, float, true>(x, z, z_row_stride, weight, rows, v_heads,
-                                                   head_dim, eps, out, stream);
+                                                   head_dim, eps, out, stream, gate_silu);
     }
 }
 
 bool rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat16* z,
                                        int z_row_stride, const float* weight, int tokens,
                                        int v_heads, int head_dim, float eps, __nv_bfloat16* out,
-                                       int32_t* q8_qs, float* q8_ds, cudaStream_t stream) {
+                                       int32_t* q8_qs, float* q8_ds, cudaStream_t stream,
+                                       GateAct gate_act) {
     SEPPIA_CHECK(tokens >= 0 && v_heads > 0 && head_dim > 0 && z_row_stride >= v_heads * head_dim,
                  "gdn::rms_norm_gated_sigmoid_strided_q8: invalid arguments");
     if (tokens == 0) return false;
     SEPPIA_CHECK(x && z && weight && out, "gdn::rms_norm_gated_sigmoid_strided_q8: null pointer");
     const int rows = tokens * v_heads;
+    const bool gate_silu = (gate_act == GateAct::silu);
     if (head_dim == 128 && is_strided_128_aligned(x, z, z_row_stride, weight, out) &&
         q8_qs != nullptr && q8_ds != nullptr) {
         launch_128<__nv_bfloat16, float, true, true>(x, z, z_row_stride, weight, rows, v_heads, eps,
                                                      out, q8_qs, reinterpret_cast<float2*>(q8_ds),
-                                                     stream);
+                                                     stream, gate_silu);
         return true;
     }
     rms_norm_gated_sigmoid_strided(x, z, z_row_stride, weight, tokens, v_heads, head_dim, eps, out,
-                                   stream);
+                                   stream, gate_act);
     return false;
 }
 

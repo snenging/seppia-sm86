@@ -345,6 +345,14 @@ __device__ __forceinline__ uint4 pack_scaled_bf16x8_u4(const float (&f)[8], floa
 }
 
 template <bool IsFp8>
+__device__ __forceinline__ void act_8bit_scales(float amax, float& s, float& inv_s) {
+    constexpr float k_qmax = IsFp8 ? 448.0f : 127.0f;
+    const bool valid = (amax > 1e-30f) && isfinite(amax);
+    s = valid ? (amax * (1.0f / k_qmax)) : 0.0f;
+    inv_s = valid ? (k_qmax / amax) : 0.0f;
+}
+
+template <bool IsFp8>
 __global__ void __launch_bounds__(64)
 quantize_act_8bit_small_kernel(const uint16_t* __restrict__ x, int slots, int slot_rows,
                                int slot_stride, int cols, uint4* __restrict__ out_u4,
@@ -389,9 +397,9 @@ quantize_act_8bit_small_kernel(const uint16_t* __restrict__ x, int slots, int sl
         amax = fmaxf(amax, __shfl_xor_sync(mask, amax, off));
     }
 
-    constexpr float k_qmax = IsFp8 ? 448.0f : 127.0f;
-    const float s = amax * (1.0f / k_qmax);
-    const float inv_s = amax > 0.0f ? (k_qmax / amax) : 0.0f;
+    float s = 0.0f;
+    float inv_s = 0.0f;
+    act_8bit_scales<IsFp8>(amax, s, inv_s);
     if (lane == 0) scales[out_row] = s;
     if (lane >= cols16) return;
 
@@ -442,9 +450,9 @@ quantize_act_8bit_fast_kernel(const uint16_t* __restrict__ x, int slots, int slo
 #pragma unroll
     for (int w = 0; w < k_warps; ++w) row_max = fmaxf(row_max, red[w]);
 
-    constexpr float k_qmax = IsFp8 ? 448.0f : 127.0f;
-    const float s = row_max * (1.0f / k_qmax);
-    const float inv_s = row_max > 0.0f ? (k_qmax / row_max) : 0.0f;
+    float s = 0.0f;
+    float inv_s = 0.0f;
+    act_8bit_scales<IsFp8>(row_max, s, inv_s);
     if (tid == 0) scales[out_row] = s;
     if (tid >= cols16) return;
 
@@ -482,9 +490,9 @@ quantize_act_8bit_kernel(const uint16_t* __restrict__ x, int slots, int slot_row
         for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
     }
     amax = warp_reduce_max(amax);
-    constexpr float k_qmax = IsFp8 ? 448.0f : 127.0f;
-    const float s = amax * (1.0f / k_qmax);
-    const float inv_s = amax > 0.0f ? (k_qmax / amax) : 0.0f;
+    float s = 0.0f;
+    float inv_s = 0.0f;
+    act_8bit_scales<IsFp8>(amax, s, inv_s);
     if (lane == 0) scales[out_row] = s;
 
     for (int i = lane; i < cols16; i += 32) {

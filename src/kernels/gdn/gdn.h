@@ -17,6 +17,11 @@ enum class HeadMap : uint8_t {
     tiled = 1,
 };
 
+enum class GateAct : uint8_t {
+    sigmoid = 0,
+    silu = 1,
+};
+
 struct Shape {
     int k_heads = 16;
     int v_heads = 32;
@@ -25,6 +30,7 @@ struct Shape {
     float rms_eps = 1e-6f;
     HeadMap head_map = HeadMap::grouped;
     bool persist_state_l2 = false;
+    GateAct gate_act = GateAct::sigmoid;
 
     [[nodiscard]] constexpr int key_dim() const noexcept { return k_heads * head_dim; }
     [[nodiscard]] constexpr int value_dim() const noexcept { return v_heads * head_dim; }
@@ -190,6 +196,33 @@ void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, in
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 
+struct PrefillConvArgs {
+    const __nv_bfloat16* qkv = nullptr;
+    int qkv_stride = 0;
+    const float* conv_w = nullptr;
+    const float* conv_state_in = nullptr;
+    float* conv_state_out = nullptr;
+    const __nv_bfloat16* a = nullptr;
+    const __nv_bfloat16* b = nullptr;
+    int ba_stride = 0;
+    const float* a_log = nullptr;
+    const float* dt_bias = nullptr;
+    bool a_is_neg_exp = false;
+    const float* state_in = nullptr;
+    float* state_out = nullptr;
+    __nv_bfloat16* out = nullptr;
+    int tokens = 0;
+    int sms = 0;
+    void* workspace = nullptr;
+    std::size_t workspace_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<PrefillConvArgs>);
+static_assert(!std::is_polymorphic_v<PrefillConvArgs>);
+
+[[nodiscard]] std::size_t prefill_conv_workspace_bytes(const Shape& shape, int tokens) noexcept;
+
+void prefill_conv(const Shape& shape, const PrefillConvArgs& args, cudaStream_t stream);
+
 void prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
              const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride, const float* g,
              const float* beta, const float* state_in, float* state_out, float* out, int tokens,
@@ -213,33 +246,37 @@ void prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
              std::size_t workspace_bytes = 0);
 
 void rms_norm_gated_sigmoid(const float* x, const __nv_bfloat16* z, const float* weight, int rows,
-                            int head_dim, float eps, __nv_bfloat16* out, cudaStream_t stream);
+                            int head_dim, float eps, __nv_bfloat16* out, cudaStream_t stream,
+                            GateAct gate_act = GateAct::sigmoid);
 
 void rms_norm_gated_sigmoid(const float* x, const __nv_bfloat16* z, const __nv_bfloat16* weight,
                             int rows, int head_dim, float eps, __nv_bfloat16* out,
-                            cudaStream_t stream);
+                            cudaStream_t stream, GateAct gate_act = GateAct::sigmoid);
 
 void rms_norm_gated_sigmoid(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
                             int rows, int head_dim, float eps, __nv_bfloat16* out,
-                            cudaStream_t stream);
+                            cudaStream_t stream, GateAct gate_act = GateAct::sigmoid);
 
 void rms_norm_gated_sigmoid(const __nv_bfloat16* x, const __nv_bfloat16* z,
                             const __nv_bfloat16* weight, int rows, int head_dim, float eps,
-                            __nv_bfloat16* out, cudaStream_t stream);
+                            __nv_bfloat16* out, cudaStream_t stream,
+                            GateAct gate_act = GateAct::sigmoid);
 
 bool rms_norm_gated_sigmoid_q8(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
                                int rows, int head_dim, float eps, __nv_bfloat16* out,
-                               int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
+                               int32_t* q8_qs, float* q8_ds, cudaStream_t stream,
+                               GateAct gate_act = GateAct::sigmoid);
 
 void rms_norm_gated_sigmoid_strided(const __nv_bfloat16* x, const __nv_bfloat16* z,
                                     int z_row_stride, const float* weight, int tokens, int v_heads,
                                     int head_dim, float eps, __nv_bfloat16* out,
-                                    cudaStream_t stream);
+                                    cudaStream_t stream, GateAct gate_act = GateAct::sigmoid);
 
 bool rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat16* z,
                                        int z_row_stride, const float* weight, int tokens,
                                        int v_heads, int head_dim, float eps, __nv_bfloat16* out,
-                                       int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
+                                       int32_t* q8_qs, float* q8_ds, cudaStream_t stream,
+                                       GateAct gate_act = GateAct::sigmoid);
 
 // Qwen3.5/3.8 GDN output gate: RMSNorm(x) * weight * SiLU(z), contiguous rows.
 void rms_norm_gated_silu(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,

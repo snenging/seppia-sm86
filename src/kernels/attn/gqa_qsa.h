@@ -204,6 +204,8 @@ struct GqaDecode {
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
     void* out = nullptr;
+    int32_t* q8_qs = nullptr;
+    float* q8_ds = nullptr;
     const uint8_t* tree_attn_mask = nullptr;
     GqaShape shape{};
     int sms = 0;
@@ -212,7 +214,7 @@ static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
 
 std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape = {}) noexcept;
-void gqa_decode(const GqaDecode& args, Stream stream);
+bool gqa_decode(const GqaDecode& args, Stream stream);
 
 struct GqaCompactKv {
     kv::Format format = kv::Format::fp8;

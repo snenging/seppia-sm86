@@ -37,6 +37,7 @@ inline constexpr int k_topk_chunks = 32;
 inline constexpr int k_q6k_topk_max_blocks = 512;
 inline constexpr std::size_t k_q4_tile_bytes = 288;
 inline constexpr int k_q4_topk_max_blocks = 256;
+inline constexpr int k_q4_max_top_k = 16;
 inline constexpr int k_shortlist_tier0 = 65536;
 inline constexpr int k_shortlist_tier1 = 98304;
 inline constexpr int k_shortlist_tier2 = 151552;
@@ -247,11 +248,14 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
                       float* stage_vals, int32_t* stage_ids, Stream stream);
 
-void repack_q6k_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles,
-                            Stream stream);
+bool supports_compact_q4_head(const weights::Dense& w) noexcept;
+
+bool supports_q4_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
+
+void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles, Stream stream);
 
 void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
-                     const weights::Dense& hot_q6k_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
+                     const weights::Dense& hot_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
                      float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream);
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,

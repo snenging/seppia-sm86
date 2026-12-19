@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/iq_grids.cuh"
 #include "kernels/dense/reduce.cuh"
@@ -1268,16 +1269,6 @@ __device__ __forceinline__ void emit_q8_blk_warp32(uint16_t bf_bits, int32_t* q8
     float qs = 0.0f;
     quantize_f32_warp32<true>(bf16_bits_to_f32(bf_bits), q8_qs_out + blk * 8, qd, &qs, lane);
     if (lane == 0) q8_ds_out[blk] = make_float2(qd, qs);
-}
-
-__device__ __forceinline__ uint32_t atom_add_acq_rel_gpu(uint32_t* p, uint32_t val) {
-    uint32_t old;
-    // Acquire-release GPU atomic orders producer stores before consumer L2 reads without membar.gl.
-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-                 : "=r"(old)
-                 : "l"(p), "r"(val)
-                 : "memory");
-    return old;
 }
 
 __device__ __forceinline__ uint16_t ld_cg_u16(const uint16_t* p) {

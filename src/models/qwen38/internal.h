@@ -185,6 +185,7 @@ class Qwen38Engine final : public Engine {
     std::vector<float*> gdn_conv_;
     std::vector<float*> gdn_rec_;
     std::vector<cuda::DeviceBuffer> state_bufs_;
+    cuda::DeviceBuffer gdn_head_counters_;
 
     cuda::DeviceBuffer decode_arena_;
     cuda::DeviceBuffer prefill_arena_;

@@ -172,6 +172,12 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     state_bufs_.emplace_back(state_total);
     CUDA_CHECK(cudaMemsetAsync(state_bufs_.back().data(), 0, state_total, stream_.get()));
 
+    gdn_head_counters_ = cuda::DeviceBuffer(static_cast<std::size_t>(model_.gdn_v_heads) *
+                                            sizeof(int32_t));
+    CUDA_CHECK(cudaMemsetAsync(gdn_head_counters_.data(), 0,
+                               static_cast<std::size_t>(model_.gdn_v_heads) * sizeof(int32_t),
+                               stream_.get()));
+
     gdn_conv_.assign(static_cast<std::size_t>(k_gdn_layers), nullptr);
     gdn_rec_.assign(static_cast<std::size_t>(k_gdn_layers), nullptr);
     const std::size_t conv_bytes =

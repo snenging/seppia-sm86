@@ -171,8 +171,9 @@ template <bool NeedsSum>
 __device__ __forceinline__ void quantize_f32_warp32(float xf, int32_t* dst_qs, float& dst_d,
                                                     float* dst_s, int lane) {
     const float amax = warp_reduce_max(fabsf(xf));
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const bool valid = (amax > 1e-30f) && isfinite(amax);
+    const float d = valid ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_d = valid ? (127.0f / amax) : 0.0f;
     const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
     const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
     const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);

@@ -17,6 +17,7 @@ using namespace detail;
 template <int Bw>
 __global__ void __launch_bounds__(Bw) embed_bf16_kernel(const int64_t* __restrict__ tokens,
                                                         const __nv_bfloat16* __restrict__ table,
+                                                        int vocab_rows,
                                                         const float* __restrict__ norm_w,
                                                         float* __restrict__ out) {
     constexpr int k_nv = k_h / 4;
@@ -33,6 +34,17 @@ __global__ void __launch_bounds__(Bw) embed_bf16_kernel(const int64_t* __restric
     pdl_wait();
     pdl_launch_dependents();
     const int64_t tok = pdl_load_dep_i64(tokens + m);
+    if (static_cast<uint64_t>(tok) >= static_cast<uint64_t>(vocab_rows)) {
+        float* o = out + static_cast<std::size_t>(m) * k_h;
+#pragma unroll
+        for (int k = 0; k < k_per; ++k) {
+            if (t + k * Bw < k_nv) {
+                *reinterpret_cast<float4*>(o + 4 * (t + k * Bw)) =
+                    make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        return;
+    }
     const __nv_bfloat16* row = table + static_cast<std::size_t>(tok) * k_h;
     float4 v[k_per];
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -95,7 +107,15 @@ __global__ void __launch_bounds__(256) embed_quant_kernel(const int64_t* __restr
     const int tid = static_cast<int>(threadIdx.x);
     pdl_wait();
     pdl_launch_dependents();
-    const int tok = static_cast<int>(pdl_load_dep_i64(tokens + m));
+    const int64_t tok_i64 = pdl_load_dep_i64(tokens + m);
+    if (static_cast<uint64_t>(tok_i64) >= static_cast<uint64_t>(table.rows)) {
+        float* dst = out + static_cast<std::size_t>(m) * k_h;
+        for (int col = tid * 4; col < k_h; col += 256 * 4) {
+            *reinterpret_cast<float4*>(dst + col) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
+    const int tok = static_cast<int>(tok_i64);
     const float rscale = Tile::load_row_scale(table, tok);
 
     float ss = 0.0f;
@@ -127,14 +147,18 @@ __global__ void __launch_bounds__(256) embed_quant_kernel(const int64_t* __restr
 
 __global__ void __launch_bounds__(256)
 embed_bf16_generic_kernel(const int64_t* __restrict__ tokens,
-                          const __nv_bfloat16* __restrict__ table,
+                          const __nv_bfloat16* __restrict__ table, int vocab_rows,
                           const float* __restrict__ norm_w, int hidden,
                           float* __restrict__ out) {
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int64_t tok = tokens[row];
-    const __nv_bfloat16* src = table + static_cast<std::size_t>(tok) * hidden;
     float* dst = out + static_cast<std::size_t>(row) * hidden;
+    if (static_cast<uint64_t>(tok) >= static_cast<uint64_t>(vocab_rows)) {
+        for (int i = tid; i < hidden; i += 256) dst[i] = 0.0f;
+        return;
+    }
+    const __nv_bfloat16* src = table + static_cast<std::size_t>(tok) * hidden;
 
     float ss = 0.0f;
     for (int i = tid; i < hidden; i += 256) {
@@ -150,14 +174,14 @@ embed_bf16_generic_kernel(const int64_t* __restrict__ tokens,
 
 }  // namespace
 
-void embed(const int64_t* tokens, int m, const void* table_bf16, const float* norm_w, float* out,
-           const gpu::Paths& paths, Stream stream, int hidden) {
-    SEPPIA_CHECK(m >= 1 && hidden > 0 && tokens && table_bf16 && norm_w && out,
+void embed(const int64_t* tokens, int m, const void* table_bf16, int vocab_rows,
+           const float* norm_w, float* out, const gpu::Paths& paths, Stream stream, int hidden) {
+    SEPPIA_CHECK(m >= 1 && vocab_rows > 0 && hidden > 0 && tokens && table_bf16 && norm_w && out,
                  "dense::embed: invalid argument");
     const auto* tbl = static_cast<const __nv_bfloat16*>(table_bf16);
     if (hidden != k_h) {
         embed_bf16_generic_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
-            tokens, tbl, norm_w, hidden, out);
+            tokens, tbl, vocab_rows, norm_w, hidden, out);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -165,7 +189,7 @@ void embed(const int64_t* tokens, int m, const void* table_bf16, const float* no
     auto go = [&](auto bw_c) {
         constexpr int k_bw = decltype(bw_c)::value;
         launch_dense(embed_bf16_kernel<k_bw>, dim3(static_cast<unsigned>(m)), k_bw, 0, 1, false,
-                     use_pdl, stream, tokens, tbl, norm_w, out);
+                     use_pdl, stream, tokens, tbl, vocab_rows, norm_w, out);
     };
     if (m == 1) go(std::integral_constant<int, 512>{});
     else if (m < 4) go(std::integral_constant<int, 256>{});
@@ -175,16 +199,19 @@ void embed(const int64_t* tokens, int m, const void* table_bf16, const float* no
 
 void embed(const int64_t* tokens, int m, const weights::Dense& table, const float* norm_w,
            float* out, const gpu::Paths& paths, Stream stream) {
-    SEPPIA_CHECK(m >= 1 && tokens && table.data && table.cols == k_h && norm_w && out,
+    SEPPIA_CHECK(m >= 1 && tokens && table.data && table.rows > 0 && table.cols > 0 && norm_w &&
+                     out,
                  "dense::embed(Dense): invalid argument");
     if (table.format == weights::DenseFormat::bf16) {
-        embed(tokens, m, table.data, norm_w, out, paths, stream);
+        embed(tokens, m, table.data, static_cast<int>(table.rows), norm_w, out, paths, stream,
+              table.cols);
         return;
     }
     if (is_iq_ext_format(table.format)) {
         embed_iq_ext(tokens, m, table, norm_w, out, stream);
         return;
     }
+    SEPPIA_CHECK(table.cols == k_h, "dense::embed(Dense): quantized table requires cols == 2304");
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
     const dim3 grid(static_cast<unsigned>(m));
     dispatch_dense_format(table.format, "dense::embed(Dense): unsupported format", [&](auto fmt_tag) {

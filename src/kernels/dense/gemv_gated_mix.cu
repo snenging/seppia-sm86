@@ -1,3 +1,4 @@
+#include "kernels/common/atomic.cuh"
 #include "kernels/dense/gemv_common.cuh"
 
 #include <cuda_bf16.h>
@@ -30,13 +31,12 @@ __device__ __forceinline__ void gated_mix_tile_epilogue(
         const std::size_t xn_off =
             (static_cast<std::size_t>(pm) * groups + g) * group_dim + d;
         const float x_val = __bfloat162float(xn[xn_off]);
-        xs_partial[((static_cast<std::size_t>(bx) * groups + g) * M + pm) * 32 + pr] =
-            make_float2(x_val, sig);
+        __stcg(&xs_partial[((static_cast<std::size_t>(bx) * groups + g) * M + pm) * 32 + pr],
+               make_float2(x_val, sig));
     }
-    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(groups - 1));
+        sm_is_last = (splitk_arrive_last_u32(split_done, bx, groups) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -45,7 +45,7 @@ __device__ __forceinline__ void gated_mix_tile_epilogue(
         float acc = 0.0f;
         const std::size_t base = (static_cast<std::size_t>(bx) * groups * M + pm) * 32 + pr;
         for (int k = 0; k < groups; ++k) {
-            const float2 xs = xs_partial[base + static_cast<std::size_t>(k) * M * 32];
+            const float2 xs = __ldcg(&xs_partial[base + static_cast<std::size_t>(k) * M * 32]);
             acc = fmaf(xs.x, xs.y, acc);
         }
         const uint16_t bf_bits = f32_to_bf16_bits(acc / static_cast<float>(groups));
@@ -59,8 +59,6 @@ __device__ __forceinline__ void gated_mix_tile_epilogue(
             emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, pr);
         }
     }
-    __syncthreads();
-    if (tid == 0) split_done[bx] = 0u;
 }
 
 template <int M, int Parts, int Warps>
@@ -72,8 +70,7 @@ __device__ __forceinline__ void gated_mix_pair_emit_q8(
     constexpr int k_shift = (Parts == 2) ? 1 : 2;
     const int tile32 = bx >> k_shift;
     if (tid == 0) {
-        sm_is_last =
-            (atom_add_acq_rel_gpu(split_done + tile32, 1u) == static_cast<uint32_t>(Parts - 1));
+        sm_is_last = (splitk_arrive_last_u32(split_done, tile32, Parts) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -86,8 +83,6 @@ __device__ __forceinline__ void gated_mix_pair_emit_q8(
             static_cast<std::size_t>(m) * static_cast<std::size_t>(group_dim >> 5) + tile32;
         emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, lane);
     }
-    __syncthreads();
-    if (tid == 0) split_done[tile32] = 0u;
 }
 
 template <int M, l2::Evict Evict>

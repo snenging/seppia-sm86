@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/head/head.h"
 
@@ -220,14 +221,12 @@ __device__ __forceinline__ void fast_argmax(float& v, int& i, FastReduce& r) {
 }
 
 __device__ __forceinline__ bool finish_nparts(uint32_t* done, int parts, FastReduce& r) {
+    __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence();
-        r.last = atomicAdd(done, 1u) == static_cast<uint32_t>(parts - 1);
+        r.last = (splitk_arrive_last_u32(done, 0, parts) != 0u);
     }
     __syncthreads();
-    if (!r.last) return false;
-    __threadfence();
-    return true;
+    return r.last;
 }
 
 __device__ __forceinline__ float fast_max(float v, FastReduce& r) {

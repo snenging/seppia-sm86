@@ -441,22 +441,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                              c.stream, nullptr);
                 }
             }
-        } else if (seppia::kernels::dense::supports_gemv_topk(hw, num_pred, top_k)) {
-            const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(v.valid_vocab);
-            auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
-            auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
-            if (!c.is_measuring()) {
-                seppia::kernels::dense::gemv_topk(pred_hidden.data, num_pred, hidden, hw,
-                                                  v.valid_vocab, top_k, stage_vals.data,
-                                                  stage_ids.data, *v.lm_head.facts,
-                                                  *v.lm_head.paths, c.stream);
-                kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
-                                    cfg.output_multiplier, pre_cap, cand_ids.data,
-                                    unary_logits.data, c.stream, hw.row_map);
-            }
         } else if (v.compact_q4_dev != nullptr && v.compact_q4_prefix_vocab > 0 &&
-                   num_pred >= 2 && num_pred <= 8 && hidden == 2048 && top_k <= 16 &&
-                   hw.format == weights::DenseFormat::q6_k) {
+                   kernels::supports_q4_lm_head_topk(hw, num_pred, top_k)) {
             const int n_q4_blocks = q4_topk_blocks(v.compact_q4_prefix_vocab);
             const int n_hot_blocks = q4_hot_tail_blocks(v.valid_vocab - v.compact_q4_prefix_vocab);
             const int n_blocks = n_q4_blocks + n_hot_blocks;
@@ -470,6 +456,19 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                          v.compact_q4_prefix_vocab, hw, v.valid_vocab, top_k,
                                          q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
                                          c.stream);
+                kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
+                                    cfg.output_multiplier, pre_cap, cand_ids.data,
+                                    unary_logits.data, c.stream, hw.row_map);
+            }
+        } else if (seppia::kernels::dense::supports_gemv_topk(hw, num_pred, top_k)) {
+            const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(v.valid_vocab);
+            auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
+            auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
+            if (!c.is_measuring()) {
+                seppia::kernels::dense::gemv_topk(pred_hidden.data, num_pred, hidden, hw,
+                                                  v.valid_vocab, top_k, stage_vals.data,
+                                                  stage_ids.data, *v.lm_head.facts,
+                                                  *v.lm_head.paths, c.stream);
                 kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream, hw.row_map);
@@ -1802,19 +1801,33 @@ void DFlash2::init_shortlist(Stream stream) {
     }
     CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), map_elems * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
-    if (shared_.unembed.format == weights::DenseFormat::q6_k && shared_.unembed.cols == 2048 &&
-        num_tiers_ > 1 && max_tokens_ >= 2 && max_tokens_ <= 8) {
-        const int target_vocab = tiers_[static_cast<std::size_t>(std::min(1, num_tiers_ - 2))].hot_offset;
-        const std::size_t q4_bytes = q4_lm_head_bytes(target_vocab, shared_.unembed.cols);
-        constexpr std::size_t k_q4_headroom_bytes = std::size_t{256} << 20;
+    if (kernels::supports_compact_q4_head(shared_.unembed) && num_tiers_ > 1 && max_tokens_ >= 1 &&
+        cfg_.selector_top_k <= k_q4_max_top_k) {
+        const int pref_tier = std::min(1, num_tiers_ - 2);
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        if (q4_bytes > 0 && free_bytes >= q4_bytes + k_q4_headroom_bytes) {
-            compact_q4_buf_ = cuda::DeviceBuffer(q4_bytes);
-            kernels::repack_q6k_to_q4_tiles(shared_.unembed, target_vocab, compact_q4_buf_.data(),
-                                            stream);
-            compact_q4_vocab_ = target_vocab;
+        int chosen_vocab = 0;
+        std::size_t chosen_bytes = 0;
+        constexpr std::size_t k_q4_headroom_bytes = std::size_t{256} << 20;
+        for (int t = pref_tier; t >= 0; --t) {
+            const int cand_vocab = tiers_[static_cast<std::size_t>(t)].hot_offset;
+            const std::size_t cand_bytes = q4_lm_head_bytes(cand_vocab, shared_.unembed.cols);
+            if (cand_vocab > 0 && cand_bytes > 0 &&
+                free_bytes >= cand_bytes + k_q4_headroom_bytes) {
+                chosen_vocab = cand_vocab;
+                chosen_bytes = cand_bytes;
+                break;
+            }
+        }
+        if (chosen_vocab > 0) {
+            compact_q4_buf_ = cuda::DeviceBuffer(chosen_bytes);
+            kernels::repack_to_q4_tiles(shared_.unembed, chosen_vocab, compact_q4_buf_.data(),
+                                        stream);
+            compact_q4_vocab_ = chosen_vocab;
+        } else {
+            perf::state().note("dflash2_compact_q4_skipped_vram",
+                               "tight VRAM headroom; skipping compact Q4 shortlist");
         }
     }
     cuda::sync_setup(stream);

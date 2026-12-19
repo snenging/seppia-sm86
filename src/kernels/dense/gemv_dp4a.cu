@@ -1,3 +1,4 @@
+#include "kernels/common/atomic.cuh"
 #include "kernels/dense/gemv_common.cuh"
 #include "kernels/dense/gemv_iq2xs_fast.cuh"
 
@@ -749,14 +750,15 @@ gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
         if (pm < M) {
             const float sum =
                 sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
-            split_partial[(static_cast<std::size_t>(bx) * SplitK + static_cast<std::size_t>(sk)) *
-                              16 * M +
-                          pm * 16 + pr] = sum;
+            __stcg(&split_partial[(static_cast<std::size_t>(bx) * SplitK +
+                                   static_cast<std::size_t>(sk)) *
+                                      16 * M +
+                                  pm * 16 + pr],
+                   sum);
         }
-        __threadfence();
         __syncthreads();
         if (tid == 0) {
-            sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(SplitK - 1));
+            sm_is_last = (splitk_arrive_last_u32(split_done, bx, SplitK) != 0u);
         }
         __syncthreads();
         if (!sm_is_last) return;
@@ -766,12 +768,10 @@ gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                                          static_cast<std::size_t>(pm) * 16 + pr;
 #pragma unroll
             for (int k = 0; k < SplitK; ++k) {
-                total += split_partial[base_off + static_cast<std::size_t>(k) * 16 * M];
+                total += __ldcg(&split_partial[base_off + static_cast<std::size_t>(k) * 16 * M]);
             }
             epi.store1(r0 + pr, pm, total);
         }
-        __syncthreads();
-        if (tid == 0) split_done[bx] = 0u;
     }
 }
 

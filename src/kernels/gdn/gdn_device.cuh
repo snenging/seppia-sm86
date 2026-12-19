@@ -42,6 +42,19 @@ __device__ __forceinline__ int key_head_of(int v_head, int k_heads, int v_per_k)
     }
 }
 
+template <bool k_tiled_heads>
+__device__ __forceinline__ bool owns_key_head(int v_head, int k_heads, int v_per_k) {
+    if constexpr (k_tiled_heads) {
+        return v_head < k_heads;
+    } else {
+        return (v_head % v_per_k) == 0;
+    }
+}
+
+__device__ __forceinline__ float4 load_conv_w4(const float* __restrict__ weight, int c) {
+    return __ldg(reinterpret_cast<const float4*>(weight + static_cast<std::size_t>(c) * 4));
+}
+
 // ld.global.cg bypasses L1 for cross-CTA visibility after __threadfence.
 __device__ __forceinline__ float4 load_bf16x4_cg(const __nv_bfloat16* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -57,6 +70,11 @@ __device__ __forceinline__ float4 load_bf16x4_cg(const __nv_bfloat16* p) {
 #endif
 }
 
+__device__ __forceinline__ float apply_gate_f32(float z, bool gate_silu) {
+    if (gate_silu) return z / (1.0f + __expf(-z));
+    return sigmoid_f32(z);
+}
+
 template <class T>
 __device__ __forceinline__ float4 load4_f32(const T* p) {
     if constexpr (std::is_same_v<T, float>) {
@@ -70,7 +88,7 @@ template <class ActT, class WeightT, bool k_emit_q8, bool k_cg_x = false>
 __device__ __forceinline__ void rms_norm_gated_128_warp(
     const ActT* __restrict__ x_row, const __nv_bfloat16* __restrict__ z_row,
     const WeightT* __restrict__ weight, int row, float eps, __nv_bfloat16* __restrict__ out_row,
-    int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int lane) {
+    int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int lane, bool gate_silu = false) {
     const std::size_t col = static_cast<std::size_t>(lane) * 4;
     float4 xv;
     if constexpr (k_cg_x && std::is_same_v<ActT, __nv_bfloat16>) {
@@ -84,10 +102,10 @@ __device__ __forceinline__ void rms_norm_gated_128_warp(
     const float4 zv = load_bf16x4(z_row + col);
     const float4 wv = load4_f32(weight + col);
 
-    const float4 yv = make_float4(xv.x * inv * wv.x * sigmoid_f32(zv.x),
-                                  xv.y * inv * wv.y * sigmoid_f32(zv.y),
-                                  xv.z * inv * wv.z * sigmoid_f32(zv.z),
-                                  xv.w * inv * wv.w * sigmoid_f32(zv.w));
+    const float4 yv = make_float4(xv.x * inv * wv.x * apply_gate_f32(zv.x, gate_silu),
+                                  xv.y * inv * wv.y * apply_gate_f32(zv.y, gate_silu),
+                                  xv.z * inv * wv.z * apply_gate_f32(zv.z, gate_silu),
+                                  xv.w * inv * wv.w * apply_gate_f32(zv.w, gate_silu));
     if constexpr (!k_emit_q8) {
         (void)row;
         (void)q8_qs;
@@ -107,8 +125,9 @@ __device__ __forceinline__ void rms_norm_gated_128_warp(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
-        const float d = amax * (1.0f / 127.0f);
-        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const bool valid = (amax > 1e-30f) && isfinite(amax);
+        const float d = valid ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv_d = valid ? (127.0f / amax) : 0.0f;
         const int32_t q0 = max(-127, min(127, __float2int_rn(f0 * inv_d)));
         const int32_t q1 = max(-127, min(127, __float2int_rn(f1 * inv_d)));
         const int32_t q2 = max(-127, min(127, __float2int_rn(f2 * inv_d)));

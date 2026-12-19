@@ -43,8 +43,9 @@ quantize_x_q8_topk_s8tc_kernel(const __nv_bfloat16* __restrict__ x, int m, int c
     for (int off = 16; off > 0; off >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
     }
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const bool valid = (amax > 1e-30f) && isfinite(amax);
+    const float d = valid ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_d = valid ? (127.0f / amax) : 0.0f;
     const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
     const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
     const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
@@ -470,7 +471,7 @@ s8tc_argmax_merge_kernel(const float* __restrict__ stage_vals,
             }
         }
         if (lane == 0) {
-            ids_out[m] = wi;
+            ids_out[m] = (wi == 0x7FFFFFFF) ? -1 : wi;
             if (vals_out != nullptr) vals_out[m] = wv;
         }
     }
@@ -542,7 +543,7 @@ s8tc_topk32_merge_bitonic_kernel(const float* __restrict__ stage_vals,
         const std::size_t dst =
             static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(lane);
-        ids_out[dst] = cur_i;
+        ids_out[dst] = (cur_i == 0x7FFFFFFF) ? -1 : cur_i;
         vals_out[dst] = cur_v;
     }
 }
@@ -605,7 +606,8 @@ s8tc_topk64_merge_kernel(const float* __restrict__ stage_vals,
         const std::size_t dst =
             static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(k);
-        ids_out[dst] = sm_ids[0][k];
+        const int32_t out_i = sm_ids[0][k];
+        ids_out[dst] = (out_i == 0x7FFFFFFF) ? -1 : out_i;
         vals_out[dst] = sm_vals[0][k];
     }
 }
