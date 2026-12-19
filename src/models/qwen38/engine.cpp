@@ -853,7 +853,8 @@ void Qwen38Engine::mtp_shortlist_init() {
         (fmt == weights::DenseFormat::q6_k || fmt == weights::DenseFormat::q8_0 ||
          fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k ||
          fmt == weights::DenseFormat::q3_k || fmt == weights::DenseFormat::q4_0 ||
-         fmt == weights::DenseFormat::q5_0 || fmt == weights::DenseFormat::iq4_xs);
+         fmt == weights::DenseFormat::q5_0 || fmt == weights::DenseFormat::iq4_xs ||
+         fmt == weights::DenseFormat::q2_0);
     const int total = std::min(requested, hw.rows);
     if (!fmt_ok || total < 1024 || total >= hw.rows) {
         log::info("qwen38: MTP draft shortlist disabled (lm_head fmt/layout unsupported or size)");
@@ -877,6 +878,12 @@ void Qwen38Engine::mtp_shortlist_init() {
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
     mtp_shortlist_ok_ = true;
     mtp_shortlist_active_ = true;
+    mtp_shortlist_slow_verify_ =
+        (fmt == weights::DenseFormat::q2_0 || fmt == weights::DenseFormat::iq1_s ||
+         fmt == weights::DenseFormat::iq1_m);
+    if (const char* sa = std::getenv("QWEN38_MTP_SL_ADAPT"); sa != nullptr && sa[0] == '1') {
+        mtp_shortlist_slow_verify_ = true;
+    }
     log::info("qwen38: MTP draft shortlist enabled (prefix=" + std::to_string(prefix) +
               ", hot=" + std::to_string(hot) + ", total=" + std::to_string(total) + ")");
 }
@@ -937,7 +944,10 @@ int32_t Qwen38Engine::mtp_argmax_row(const __nv_bfloat16* hidden_row) {
 void Qwen38Engine::mtp_reset() {
     mtp_committed_pos_ = 0;
     mtp_draft_count_ = 0;
-    mtp_draft_limit_ = mtp_draft_max_;
+    mtp_draft_limit_ =
+        (mtp_shortlist_ok_ && mtp_shortlist_slow_verify_)
+            ? std::min(2, mtp_draft_max_)
+            : mtp_draft_max_;
     mtp_low_streak_ = 0;
     mtp_full_streak_ = 0;
     mtp_rounds_ = 0;
@@ -1037,17 +1047,7 @@ void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
             mtp_acc_ema_ = 0.85f * mtp_acc_ema_ + 0.15f * static_cast<float>(accepted);
         }
         ++mtp_rounds_;
-        if (mtp_rounds_ < 8) {
-            mtp_draft_limit_ = mtp_draft_max_;
-        } else if (mtp_shortlist_active_) {
-            mtp_draft_limit_ = mtp_draft_max_;
-            if (mtp_acc_ema_ < 1.05f) {
-                mtp_shortlist_active_ = false;
-                mtp_draft_limit_ = mtp_draft_max_;
-                mtp_low_streak_ = 0;
-                mtp_full_streak_ = 0;
-            }
-        } else {
+        auto adapt_limit = [&]() {
             int limit = mtp_draft_limit_;
             if (limit > 1) {
                 if (accepted == 0) {
@@ -1082,9 +1082,30 @@ void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
                 }
             }
             mtp_draft_limit_ = std::clamp(limit, 1, mtp_draft_max_);
+        };
+        if (mtp_rounds_ < 8) {
+            if (!(mtp_shortlist_active_ && mtp_shortlist_slow_verify_)) {
+                mtp_draft_limit_ = mtp_draft_max_;
+            }
+        } else if (mtp_shortlist_active_) {
+            if (mtp_shortlist_slow_verify_) {
+                adapt_limit();
+            } else {
+                mtp_draft_limit_ = mtp_draft_max_;
+            }
+            if (mtp_acc_ema_ < 1.05f) {
+                mtp_shortlist_active_ = false;
+                mtp_draft_limit_ = mtp_draft_max_;
+                mtp_low_streak_ = 0;
+                mtp_full_streak_ = 0;
+            }
+        } else {
+            adapt_limit();
             if (mtp_shortlist_ok_ && mtp_acc_ema_ > 1.8f) {
                 mtp_shortlist_active_ = true;
-                mtp_draft_limit_ = mtp_draft_max_;
+                mtp_draft_limit_ = mtp_shortlist_slow_verify_
+                                       ? std::min(2, mtp_draft_max_)
+                                       : mtp_draft_max_;
                 mtp_low_streak_ = 0;
                 mtp_full_streak_ = 0;
             }

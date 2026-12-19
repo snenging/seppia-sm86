@@ -251,6 +251,7 @@ class Qwen38Engine final : public Engine {
     cuda::PinnedHost mtp_argmax_host_;
     bool mtp_shortlist_ok_ = false;
     bool mtp_shortlist_active_ = false;
+    bool mtp_shortlist_slow_verify_ = false;
     int mtp_shortlist_prefix_ = 0;
     int mtp_shortlist_hot_ = 0;
     int mtp_shortlist_size_ = 0;
