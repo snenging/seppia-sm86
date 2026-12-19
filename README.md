@@ -7,6 +7,7 @@ Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [s
 | Release | 分支 / 提交 | 版本 | 资产 |
 |---|---|---|---|
 | [`sm86-v0.8.0-r1`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.0-r1)（Latest） | `sm86` @ `5f72b519` | `seppia v0.8.0` | Windows x64 zip（含 `seppia.exe` + `cublasLt64_13.dll` + `cudart64_13.dll` + 许可/声明/README） |
+| [`dense-v0.8.0`](https://github.com/snenging/seppia-sm86/releases/tag/dense-v0.8.0) | `dense` @ `dense-v0.8.0` | `seppia v0.8.0`（Qwen3.8 dense） | 同上 |
 | [`dense-v0.7.0`](https://github.com/snenging/seppia-sm86/releases/tag/dense-v0.7.0) | `dense` @ `44aa6172` | `seppia v0.7.0`（Qwen3.8 dense） | 同上 |
 
 压缩包不包含模型权重、PLE、mmproj、DFlash2；校验值见各 Release 附带的 `SHA256SUMS.txt`。
@@ -46,10 +47,10 @@ Seppia 的 **RTX 3080 20G（`sm_86`）+ 32G RAM** 特调仓库，基于上游 [s
 相对 v0.7 vendored 基线（`3e4ed5d9`）约 70 个文件 `+12,046 / -171`，其中 `src/models/qwen38` 为 11 个新文件，注册 family 为 `ArchFamily::qwen38`。
 
 - 文本专用、全权重驻留 VRAM 的 Qwen3.8-27B dense 路径（GGUF arch `qwen35`）
-- GGUF 权重加载：`bf16/f16/f32`，以及 `q4_k / q5_k / q6_k / iq4_xs / iq3_s / iq2_xxs / iq2_xs / iq2_s / q2_0`
+- GGUF 权重加载：`bf16/f16/f32`，以及 `q4_k / q5_k / q6_k / iq4_xs / iq3_s / iq2_xxs / iq2_xs / iq2_s / q2_0 / pq2_0 / ptq1_0` 等（含 PrismML 三元格式）
 - 支持 Ternary Q2_0 的 Prism Hadamard 元数据（`prism.hadamard.version` 1/2，block 1024，归一化 Sylvester–Walsh 变换）
 - KV 全 VRAM：`bf16 / fp8 / seal4 / seal42 / seal3 / seal2`；SealKV prefill 带持久 unpack 缓存（多 chunk prompt）
-- 投机解码（仅 greedy）：外部 DFlash2 drafter（int4 block 8，tap layers `[5,19,33,47,61]`，约 1.1 GiB 预留）或内置 native MTP（`blk.64`，默认最多 7 tokens）
+- 投机解码（仅 greedy）：外部 DFlash2 drafter（int4 block 8，tap layers `[5,19,33,47,61]`，约 1.1 GiB 预留）或内置 native MTP（`blk.64`，默认最多 7 tokens；MTP shortlist 支持 `q6_k/q8_0/q4_k/q5_k/q3_k/q4_0/q5_0/iq4_xs/q2_0/pq2_0/ptq1_0`）
 - 默认权重排布为 raw row-major（`QWEN38_S8TC=1` 可切回 `s8tc_16x32` repack，但会多占约 4 GiB 显存）
 - `--prefill-chunk` 默认 2048，范围 `[32, 8192]`；按实测峰值预算 arena
 - 限制：不支持 raw `q8_0`；不支持 HF safetensors / EXL3；纯文本，不含视觉
