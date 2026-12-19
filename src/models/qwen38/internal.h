@@ -153,6 +153,8 @@ class Qwen38Engine final : public Engine {
                                const __nv_bfloat16* hidden_in_dev, bool pack_only,
                                __nv_bfloat16* out_last_hidden);
     int32_t mtp_argmax_row(const __nv_bfloat16* hidden_row);
+    void mtp_shortlist_init();
+    void mtp_shortlist_add(int32_t tok);
     void mtp_note_prompt(const int32_t* tokens, int n, const uint16_t* taps, int start_pos);
     void mtp_propose(int32_t anchor_token, int token_pos);
     void mtp_advance(const int32_t* committed_tokens, int keep_rows,
@@ -201,6 +203,7 @@ class Qwen38Engine final : public Engine {
     cudaGraph_t graph_ = nullptr;
     bool graph_ready_ = false;
     bool graph_enabled_ = true;
+    std::array<cudaGraphExec_t, 9> spec_verify_graph_{};
     cuda::DeviceBuffer penalty_dev_;
     cuda::PinnedHost penalty_host_;
     cuda::PinnedHost token_host_;
@@ -223,10 +226,17 @@ class Qwen38Engine final : public Engine {
     cuda::PinnedHost spec_tokens_host_;
     cuda::PinnedHost spec_argmax_host_;
     cuda::PinnedHost spec_batch_host_;
+    cuda::DeviceBuffer spec_head_scratch_;
+    cuda::DeviceBuffer spec_head_counters_;
 
     // Optional native embedded MTP speculative decoding state.
     bool native_mtp_ = false;
     int mtp_draft_max_ = 7;
+    int mtp_draft_limit_ = 7;
+    int mtp_low_streak_ = 0;
+    int mtp_full_streak_ = 0;
+    int mtp_rounds_ = 0;
+    float mtp_acc_ema_ = 0.0f;
     int mtp_committed_pos_ = 0;
     int mtp_draft_count_ = 0;
     std::array<int32_t, 8> mtp_draft_host_{};
@@ -239,6 +249,14 @@ class Qwen38Engine final : public Engine {
     cuda::DeviceBuffer mtp_tokens_stage_;
     cuda::DeviceBuffer mtp_argmax_dev_;
     cuda::PinnedHost mtp_argmax_host_;
+    bool mtp_shortlist_ok_ = false;
+    bool mtp_shortlist_active_ = false;
+    int mtp_shortlist_prefix_ = 0;
+    int mtp_shortlist_hot_ = 0;
+    int mtp_shortlist_size_ = 0;
+    int mtp_shortlist_cursor_ = 0;
+    std::vector<int32_t> mtp_shortlist_host_;
+    cuda::DeviceBuffer mtp_shortlist_dev_;
 };
 
 std::unique_ptr<Engine> open_engine(const Options& options);

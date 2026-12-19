@@ -104,8 +104,23 @@ weights::Dense load_dense_impl(checkpoint::Bundle& bundle, Weights& w, std::stri
                               .format = weights::DenseFormat::bf16};
     }
 
-    SEPPIA_CHECK(*fmt != weights::DenseFormat::q8_0,
-                 "qwen38: raw q8_0 tensor load not implemented yet for " + std::string(name));
+    if (*fmt == weights::DenseFormat::q8_0) {
+        SEPPIA_CHECK(cols > 0 && (cols % 32) == 0,
+                     "qwen38: q8_0 tensor cols not aligned for " + std::string(name));
+        const std::size_t n_blk = elems / 32;
+        SEPPIA_CHECK(ti.bytes == n_blk * 34, "qwen38: q8_0 tensor size mismatch for " +
+                                                 std::string(name));
+        cuda::DeviceBuffer raw(ti.bytes);
+        CUDA_CHECK(cudaMemcpyAsync(raw.data(), ti.data, ti.bytes, cudaMemcpyHostToDevice, stream));
+        std::byte* dst = static_cast<std::byte*>(alloc_bytes(w, elems + n_blk * sizeof(uint16_t)));
+        kernels::dense::split_q8_0(raw.data(), n_blk, dst, dst + elems, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return weights::Dense{.data = dst,
+                              .scales = dst + elems,
+                              .rows = rows,
+                              .cols = cols,
+                              .format = weights::DenseFormat::q8_0};
+    }
     void* dst = alloc_bytes(w, ti.bytes);
     CUDA_CHECK(cudaMemcpyAsync(dst, ti.data, ti.bytes, cudaMemcpyHostToDevice, stream));
     weights::Dense dense{.data = dst, .rows = rows, .cols = cols, .format = *fmt};
@@ -137,8 +152,8 @@ weights::Dense load_dense(checkpoint::Bundle& bundle, Weights& w, std::string_vi
     }
     const std::optional<weights::DenseFormat> fmt = model::storage_to_dense(ti.storage);
     SEPPIA_CHECK(fmt.has_value(), "qwen38: unsupported dense storage for " + std::string(name));
-    SEPPIA_CHECK(*fmt != weights::DenseFormat::q8_0,
-                 "qwen38: raw q8_0 tensor load not implemented yet for " + std::string(name));
+    if (*fmt == weights::DenseFormat::q8_0)
+        return load_dense_impl(bundle, w, name, rows, cols, false, stream);
     const std::size_t s8_bytes =
         kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols);
     static const bool load_trace = std::getenv("QWEN38_LOAD_TRACE") != nullptr;

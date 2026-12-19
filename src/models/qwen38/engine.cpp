@@ -7,6 +7,7 @@
 #include "core/os.h"
 #include "engine/options.h"
 #include "kernels/blas/blas.h"
+#include "kernels/head/head.h"
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
@@ -157,6 +158,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         if (allow_mtp) {
             native_mtp_ = true;
             mtp_draft_max_ = std::clamp(options.drafter.max_tokens, 1, 7);
+            mtp_draft_limit_ = mtp_draft_max_;
             num_taps_ = 1;
             tap_slot_.fill(-1);
             log::info("qwen38: native MTP drafter loaded (block=1, drafts=" +
@@ -345,6 +347,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
             static_cast<std::size_t>(std::max(prefill_chunk_, 64)) * sizeof(int32_t));
         mtp_argmax_dev_ = cuda::DeviceBuffer(64);
         mtp_argmax_host_ = cuda::PinnedHost(64);
+        mtp_shortlist_init();
     }
     log::info("qwen38: prefill chunk=" + std::to_string(prefill_chunk_) + " arena=" +
               std::to_string(arena_bytes >> 20) + " MiB");
@@ -354,6 +357,13 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     dev_logits_ = cuda::DeviceBuffer(static_cast<std::size_t>(vocab) * sizeof(float));
     dev_out_token_ = cuda::DeviceBuffer(64);
     dev_pos_ = cuda::DeviceBuffer(64);
+    {
+        const auto hb = kernels::head::workspace_bytes(kernels::head::k_fast_max_rows);
+        spec_head_scratch_ = cuda::DeviceBuffer(hb.scratch_bytes);
+        spec_head_counters_ = cuda::DeviceBuffer(hb.counter_bytes);
+        CUDA_CHECK(cudaMemsetAsync(spec_head_counters_.data(), 0, hb.counter_bytes,
+                                   stream_.get()));
+    }
     pos_host_ = cuda::PinnedHost(64);
     tok_feed_host_ = cuda::PinnedHost(64);
     graph_enabled_ = std::getenv("QWEN38_NO_GRAPH") == nullptr &&
@@ -570,6 +580,9 @@ Qwen38Engine::~Qwen38Engine() noexcept {
     }
     if (graph_exec_ != nullptr) (void)cudaGraphExecDestroy(graph_exec_);
     if (graph_ != nullptr) (void)cudaGraphDestroy(graph_);
+    for (cudaGraphExec_t g : spec_verify_graph_) {
+        if (g != nullptr) (void)cudaGraphExecDestroy(g);
+    }
 }
 
 void Qwen38Engine::mtp_forward_batch(const int32_t* token_ids_dev, int tokens, int pos0,
@@ -613,29 +626,38 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
         e.data = inv.data;
     }
 
-    auto en = c.alloc<__nv_bfloat16>(tokens, hidden);
-    if (!c.is_measuring()) {
-        kernels::norm::rms_norm(e.data, weights_->mtp.enorm, tokens, hidden,
-                                model_.rms_norm_eps, en.data, c.stream);
-    }
-    auto hn = c.alloc<__nv_bfloat16>(tokens, hidden);
-    if (!c.is_measuring()) {
-        kernels::norm::rms_norm(hidden_in_dev, weights_->mtp.hnorm, tokens, hidden,
-                                model_.rms_norm_eps, hn.data, c.stream);
-    }
-
     auto cat = c.alloc<__nv_bfloat16>(tokens, 2 * hidden);
-    if (!c.is_measuring()) {
-        CUDA_CHECK(cudaMemcpy2DAsync(
-            cat.data, static_cast<std::size_t>(2 * hidden) * kElementBytes, en.data,
-            static_cast<std::size_t>(hidden) * kElementBytes,
-            static_cast<std::size_t>(hidden) * kElementBytes, static_cast<std::size_t>(tokens),
-            cudaMemcpyDeviceToDevice, c.stream));
-        CUDA_CHECK(cudaMemcpy2DAsync(
-            cat.data + hidden, static_cast<std::size_t>(2 * hidden) * kElementBytes, hn.data,
-            static_cast<std::size_t>(hidden) * kElementBytes,
-            static_cast<std::size_t>(hidden) * kElementBytes, static_cast<std::size_t>(tokens),
-            cudaMemcpyDeviceToDevice, c.stream));
+    const bool mtp_fuse_init =
+        tokens == 1 && hidden > 0 && hidden <= 8192 && (hidden & 7) == 0;
+    if (mtp_fuse_init) {
+        if (!c.is_measuring()) {
+            kernels::norm::mtp_embed_norms_cat(e.data, hidden_in_dev, weights_->mtp.enorm,
+                                               weights_->mtp.hnorm, hidden, model_.rms_norm_eps,
+                                               cat.data, c.stream);
+        }
+    } else {
+        auto en = c.alloc<__nv_bfloat16>(tokens, hidden);
+        if (!c.is_measuring()) {
+            kernels::norm::rms_norm(e.data, weights_->mtp.enorm, tokens, hidden,
+                                    model_.rms_norm_eps, en.data, c.stream);
+        }
+        auto hn = c.alloc<__nv_bfloat16>(tokens, hidden);
+        if (!c.is_measuring()) {
+            kernels::norm::rms_norm(hidden_in_dev, weights_->mtp.hnorm, tokens, hidden,
+                                    model_.rms_norm_eps, hn.data, c.stream);
+        }
+        if (!c.is_measuring()) {
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                cat.data, static_cast<std::size_t>(2 * hidden) * kElementBytes, en.data,
+                static_cast<std::size_t>(hidden) * kElementBytes,
+                static_cast<std::size_t>(hidden) * kElementBytes, static_cast<std::size_t>(tokens),
+                cudaMemcpyDeviceToDevice, c.stream));
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                cat.data + hidden, static_cast<std::size_t>(2 * hidden) * kElementBytes, hn.data,
+                static_cast<std::size_t>(hidden) * kElementBytes,
+                static_cast<std::size_t>(hidden) * kElementBytes, static_cast<std::size_t>(tokens),
+                cudaMemcpyDeviceToDevice, c.stream));
+        }
     }
 
     auto u = c.alloc<__nv_bfloat16>(tokens, hidden);
@@ -646,11 +668,6 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
     lin.forward(c, nn::Tensor<const __nv_bfloat16>{cat.data, tokens, 2 * hidden}, u);
 
     auto xa = c.alloc<__nv_bfloat16>(tokens, hidden);
-    if (!c.is_measuring()) {
-        kernels::norm::rms_norm(u.data, weights_->mtp.attn_norm, tokens, hidden,
-                                model_.rms_norm_eps, xa.data, c.stream);
-    }
-
     auto k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
     auto v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
     nn::Linear lin_k{};
@@ -661,9 +678,31 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
     lin_v.facts = &facts_;
     lin_v.paths = &paths_;
     lin_v.w = weights_->mtp.attn.v;
+    nn::Linear lin_q{};
+    lin_q.facts = &facts_;
+    lin_q.paths = &paths_;
+    lin_q.w = weights_->mtp.attn.q;
+    const bool mtp_share_q8 =
+        tokens >= 1 && tokens <= 8 && lin_k.can_use_preq_gemv(tokens) &&
+        lin_v.can_use_preq_gemv(tokens) &&
+        (pack_only || lin_q.can_use_preq_gemv(tokens));
+    if (!c.is_measuring()) {
+        if (mtp_share_q8) {
+            kernels::dense::norm_q8_1(u.data, weights_->mtp.attn_norm, tokens, hidden,
+                                      model_.rms_norm_eps, xa.data, true, c.stream, 0);
+        } else {
+            kernels::norm::rms_norm(u.data, weights_->mtp.attn_norm, tokens, hidden,
+                                    model_.rms_norm_eps, xa.data, c.stream);
+        }
+    }
     const nn::Tensor<const __nv_bfloat16> xa_t{xa.data, tokens, hidden};
-    lin_k.forward(c, xa_t, k);
-    lin_v.forward(c, xa_t, v);
+    if (mtp_share_q8) {
+        lin_k.forward_preq_gemv(c, xa_t, k, 0);
+        lin_v.forward_preq_gemv(c, xa_t, v, 0);
+    } else {
+        lin_k.forward(c, xa_t, k);
+        lin_v.forward(c, xa_t, v);
+    }
 
     auto qg = c.alloc<__nv_bfloat16>(tokens, pack_only ? q_dim : qg_dim);
     __nv_bfloat16* q_ptr = nullptr;
@@ -675,8 +714,11 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
         }
         q_ptr = qg.data;
     } else {
-        lin.w = weights_->mtp.attn.q;
-        lin.forward(c, xa_t, qg);
+        if (mtp_share_q8) {
+            lin_q.forward_preq_gemv(c, xa_t, qg, 0);
+        } else {
+            lin_q.forward(c, xa_t, qg);
+        }
         auto q = c.alloc<__nv_bfloat16>(tokens, q_dim);
         q_ptr = q.data;
         if (!c.is_measuring()) {
@@ -759,13 +801,7 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
     lin_o.facts = &facts_;
     lin_o.paths = &paths_;
     lin_o.w = weights_->mtp.attn.o;
-    lin_o.add_to(c, nn::Tensor<const __nv_bfloat16>{attn_out.data, tokens, q_dim}, u);
-
     auto x2 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    if (!c.is_measuring()) {
-        kernels::norm::rms_norm(u.data, weights_->mtp.post_norm, tokens, hidden,
-                                model_.rms_norm_eps, x2.data, c.stream);
-    }
     nn::Mlp mlp{};
     mlp.fc1.w = weights_->mtp.mlp.gate;
     mlp.fc1.facts = &facts_;
@@ -777,7 +813,23 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
     mlp.fc2.facts = &facts_;
     mlp.fc2.paths = &paths_;
     mlp.act = nn::Activation::swiglu;
-    mlp.add_to(c, nn::Tensor<const __nv_bfloat16>{x2.data, tokens, hidden}, u);
+    const bool mtp_post_share = tokens >= 1 && tokens <= 8;
+    if (mtp_post_share) {
+        auto mix = c.alloc<__nv_bfloat16>(tokens, hidden);
+        lin_o.forward(c, nn::Tensor<const __nv_bfloat16>{attn_out.data, tokens, q_dim}, mix);
+        if (!c.is_measuring()) {
+            kernels::dense::add_norm_q8_1(u.data, mix.data, weights_->mtp.post_norm, tokens,
+                                          hidden, model_.rms_norm_eps, x2.data, true, c.stream, 0);
+        }
+        mlp.add_to(c, nn::Tensor<const __nv_bfloat16>{x2.data, tokens, hidden}, u, 0);
+    } else {
+        lin_o.add_to(c, nn::Tensor<const __nv_bfloat16>{attn_out.data, tokens, q_dim}, u);
+        if (!c.is_measuring()) {
+            kernels::norm::rms_norm(u.data, weights_->mtp.post_norm, tokens, hidden,
+                                    model_.rms_norm_eps, x2.data, c.stream);
+        }
+        mlp.add_to(c, nn::Tensor<const __nv_bfloat16>{x2.data, tokens, hidden}, u);
+    }
 
     SEPPIA_CHECK(out_last_hidden != nullptr, "qwen38: MTP output hidden missing");
     if (!c.is_measuring()) {
@@ -785,6 +837,58 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
                                 weights_->mtp.shared_head_norm, 1, hidden, model_.rms_norm_eps,
                                 out_last_hidden, c.stream);
     }
+}
+
+void Qwen38Engine::mtp_shortlist_init() {
+    if (!native_mtp_) return;
+    int requested = 16384;
+    if (const char* e = std::getenv("QWEN38_MTP_SHORTLIST"); e != nullptr) {
+        requested = std::atoi(e);
+    }
+    if (requested <= 0) return;
+    const weights::Dense& hw = weights_->lm_head;
+    const auto fmt = hw.format;
+    const bool fmt_ok =
+        hw.layout == weights::DenseLayout::row_major && hw.row_map == nullptr &&
+        (fmt == weights::DenseFormat::q6_k || fmt == weights::DenseFormat::q8_0 ||
+         fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k ||
+         fmt == weights::DenseFormat::q3_k || fmt == weights::DenseFormat::q4_0 ||
+         fmt == weights::DenseFormat::q5_0 || fmt == weights::DenseFormat::iq4_xs);
+    const int total = std::min(requested, hw.rows);
+    if (!fmt_ok || total < 1024 || total >= hw.rows) {
+        log::info("qwen38: MTP draft shortlist disabled (lm_head fmt/layout unsupported or size)");
+        return;
+    }
+    const int hot = std::min(512, total / 8);
+    const int prefix = total - hot;
+    mtp_shortlist_prefix_ = prefix;
+    mtp_shortlist_hot_ = hot;
+    mtp_shortlist_size_ = total;
+    mtp_shortlist_cursor_ = 0;
+    mtp_shortlist_host_.resize(static_cast<std::size_t>(total));
+    for (int i = 0; i < prefix; ++i) mtp_shortlist_host_[static_cast<std::size_t>(i)] = i;
+    for (int i = 0; i < hot; ++i) {
+        mtp_shortlist_host_[static_cast<std::size_t>(prefix + i)] = prefix + i;
+    }
+    mtp_shortlist_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(total) * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpyAsync(mtp_shortlist_dev_.data(), mtp_shortlist_host_.data(),
+                               static_cast<std::size_t>(total) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_.get()));
+    CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+    mtp_shortlist_ok_ = true;
+    mtp_shortlist_active_ = true;
+    log::info("qwen38: MTP draft shortlist enabled (prefix=" + std::to_string(prefix) +
+              ", hot=" + std::to_string(hot) + ", total=" + std::to_string(total) + ")");
+}
+
+void Qwen38Engine::mtp_shortlist_add(int32_t tok) {
+    if (!mtp_shortlist_ok_ || tok < 0 || tok >= weights_->lm_head.rows) return;
+    const int slot = mtp_shortlist_prefix_ + mtp_shortlist_cursor_;
+    mtp_shortlist_host_[static_cast<std::size_t>(slot)] = tok;
+    auto* dev = static_cast<int32_t*>(mtp_shortlist_dev_.data());
+    CUDA_CHECK(cudaMemcpyAsync(dev + slot, &tok, sizeof(int32_t), cudaMemcpyHostToDevice,
+                               stream_.get()));
+    mtp_shortlist_cursor_ = (mtp_shortlist_cursor_ + 1) % mtp_shortlist_hot_;
 }
 
 int32_t Qwen38Engine::mtp_argmax_row(const __nv_bfloat16* hidden_row) {
@@ -799,13 +903,21 @@ int32_t Qwen38Engine::mtp_argmax_row(const __nv_bfloat16* hidden_row) {
                                            false, rot.data, c.stream);
         head_in = rot.data;
     }
-    auto logits = c.alloc<float>(1, vocab);
+    weights::Dense head_w = weights_->lm_head;
+    int out_vocab = vocab;
+    const bool use_shortlist = mtp_shortlist_ok_ && mtp_shortlist_active_;
+    if (use_shortlist) {
+        head_w.rows = mtp_shortlist_size_;
+        head_w.row_map = static_cast<const int32_t*>(mtp_shortlist_dev_.data());
+        out_vocab = mtp_shortlist_size_;
+    }
+    auto logits = c.alloc<float>(1, out_vocab);
     nn::LmHead head{};
-    head.w = weights_->lm_head;
+    head.w = head_w;
     head.facts = &facts_;
     head.paths = &paths_;
     head.forward(c, nn::Tensor<const __nv_bfloat16>{head_in, 1, hidden},
-                 nn::Tensor<float>{logits.data, 1, vocab});
+                 nn::Tensor<float>{logits.data, 1, out_vocab});
     nn::Sampler sampler{};
     sampler.params.temperature = 0.0f;
     sampler.params.top_k = 0;
@@ -813,16 +925,24 @@ int32_t Qwen38Engine::mtp_argmax_row(const __nv_bfloat16* hidden_row) {
     sampler.params.min_p = 0.0f;
     sampler.params.softcap = 0.0f;
     auto* const argmax_dev = reinterpret_cast<int32_t*>(mtp_argmax_dev_.data());
-    sampler.argmax(c, nn::Tensor<const float>{logits.data, 1, vocab}, argmax_dev, vocab, {});
+    sampler.argmax(c, nn::Tensor<const float>{logits.data, 1, out_vocab}, argmax_dev, out_vocab,
+                   {});
     CUDA_CHECK(cudaMemcpyAsync(mtp_argmax_host_.data(), argmax_dev, sizeof(int32_t),
                                cudaMemcpyDeviceToHost, stream_.get()));
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
-    return *reinterpret_cast<const int32_t*>(mtp_argmax_host_.data());
+    const int32_t idx = *reinterpret_cast<const int32_t*>(mtp_argmax_host_.data());
+    return use_shortlist ? mtp_shortlist_host_[static_cast<std::size_t>(idx)] : idx;
 }
 
 void Qwen38Engine::mtp_reset() {
     mtp_committed_pos_ = 0;
     mtp_draft_count_ = 0;
+    mtp_draft_limit_ = mtp_draft_max_;
+    mtp_low_streak_ = 0;
+    mtp_full_streak_ = 0;
+    mtp_rounds_ = 0;
+    mtp_acc_ema_ = 0.0f;
+    mtp_shortlist_active_ = mtp_shortlist_ok_;
 }
 
 void Qwen38Engine::mtp_note_prompt(const int32_t* tokens, int n, const uint16_t* taps,
@@ -842,6 +962,7 @@ void Qwen38Engine::mtp_note_prompt(const int32_t* tokens, int n, const uint16_t*
         }
     };
     const auto* hbase = reinterpret_cast<const __nv_bfloat16*>(taps);
+    for (int i = std::max(0, n - 64); i < n; ++i) mtp_shortlist_add(tokens[i]);
     if (start_pos == 0) {
         if (n >= 2) run_pack(hbase, tokens + 1, n - 1, 0);
         mtp_committed_pos_ = std::max(0, n - 1);
@@ -873,7 +994,8 @@ void Qwen38Engine::mtp_draft_recursive(int32_t first_draft, int start_hidden_slo
                          : reinterpret_cast<__nv_bfloat16*>(mtp_h_buf_b_.data());
     };
     int cur_slot = start_hidden_slot;
-    for (int j = 1; j < mtp_draft_max_; ++j) {
+    const int limit = std::clamp(mtp_draft_limit_, 1, mtp_draft_max_);
+    for (int j = 1; j < limit; ++j) {
         const int32_t prev_tok = mtp_draft_host_[j - 1];
         CUDA_CHECK(cudaMemcpyAsync(mtp_tokens_stage_.data(), &prev_tok, sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_.get()));
@@ -882,6 +1004,7 @@ void Qwen38Engine::mtp_draft_recursive(int32_t first_draft, int start_hidden_slo
                           mtp_committed_pos_ + (j - 1), slot_ptr(cur_slot), false,
                           slot_ptr(next_slot));
         mtp_draft_host_[j] = mtp_argmax_row(slot_ptr(next_slot));
+        mtp_shortlist_add(mtp_draft_host_[j]);
         mtp_draft_count_ = j + 1;
         cur_slot = next_slot;
     }
@@ -890,6 +1013,7 @@ void Qwen38Engine::mtp_draft_recursive(int32_t first_draft, int start_hidden_slo
 void Qwen38Engine::mtp_propose(int32_t anchor_token, int token_pos) {
     SEPPIA_CHECK(mtp_committed_pos_ == token_pos - 1,
                  "qwen38: MTP prefill alignment mismatch at propose");
+    mtp_shortlist_add(anchor_token);
     CUDA_CHECK(cudaMemcpyAsync(mtp_tokens_stage_.data(), &anchor_token, sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_.get()));
     auto* h0 = reinterpret_cast<__nv_bfloat16*>(mtp_h_buf_a_.data());
@@ -903,6 +1027,70 @@ void Qwen38Engine::mtp_propose(int32_t anchor_token, int token_pos) {
 void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
                                const uint16_t* verified_taps) {
     SEPPIA_CHECK(keep_rows >= 1 && keep_rows <= 8, "qwen38: invalid MTP advance rows");
+    const int k_used = mtp_draft_count_;
+    const int accepted = keep_rows - 1;
+    if (std::getenv("QWEN38_MTP_ADAPT") == nullptr) {
+        const int k_probe = std::max(k_used, 1);
+        if (mtp_rounds_ == 0) {
+            mtp_acc_ema_ = static_cast<float>(accepted);
+        } else {
+            mtp_acc_ema_ = 0.85f * mtp_acc_ema_ + 0.15f * static_cast<float>(accepted);
+        }
+        ++mtp_rounds_;
+        if (mtp_rounds_ < 8) {
+            mtp_draft_limit_ = mtp_draft_max_;
+        } else if (mtp_shortlist_active_) {
+            mtp_draft_limit_ = mtp_draft_max_;
+            if (mtp_acc_ema_ < 1.05f) {
+                mtp_shortlist_active_ = false;
+                mtp_draft_limit_ = mtp_draft_max_;
+                mtp_low_streak_ = 0;
+                mtp_full_streak_ = 0;
+            }
+        } else {
+            int limit = mtp_draft_limit_;
+            if (limit > 1) {
+                if (accepted == 0) {
+                    limit = std::max(1, limit / 2);
+                    mtp_low_streak_ = 0;
+                    mtp_full_streak_ = 0;
+                } else if (accepted * 2 < k_probe) {
+                    if (++mtp_low_streak_ >= 2) {
+                        limit = std::max(1, limit - 1);
+                        mtp_low_streak_ = 0;
+                    }
+                    mtp_full_streak_ = 0;
+                } else if (accepted >= k_probe) {
+                    mtp_low_streak_ = 0;
+                    if (++mtp_full_streak_ >= 2) {
+                        limit = std::min(mtp_draft_max_, limit + 1);
+                        mtp_full_streak_ = 0;
+                    }
+                } else {
+                    mtp_low_streak_ = 0;
+                    mtp_full_streak_ = 0;
+                }
+            } else {
+                if (accepted >= 1) {
+                    mtp_low_streak_ = 0;
+                    if (++mtp_full_streak_ >= 4) {
+                        limit = std::min(mtp_draft_max_, 2);
+                        mtp_full_streak_ = 0;
+                    }
+                } else {
+                    mtp_full_streak_ = 0;
+                }
+            }
+            mtp_draft_limit_ = std::clamp(limit, 1, mtp_draft_max_);
+            if (mtp_shortlist_ok_ && mtp_acc_ema_ > 1.8f) {
+                mtp_shortlist_active_ = true;
+                mtp_draft_limit_ = mtp_draft_max_;
+                mtp_low_streak_ = 0;
+                mtp_full_streak_ = 0;
+            }
+        }
+    }
+    for (int i = 0; i < keep_rows; ++i) mtp_shortlist_add(committed_tokens[i]);
     CUDA_CHECK(cudaMemcpyAsync(mtp_tokens_stage_.data(), committed_tokens,
                                static_cast<std::size_t>(keep_rows) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_.get()));
@@ -1177,6 +1365,82 @@ GenerateStats Qwen38Engine::generate(
         auto* const count_host = reinterpret_cast<int32_t*>(spec_count_host_.data());
         auto* const draft_host = reinterpret_cast<int32_t*>(spec_tokens_host_.data());
         auto* const batch_host = reinterpret_cast<int32_t*>(spec_batch_host_.data());
+        auto launch_verify_argmax = [&](int rows) {
+            nn::Ctx c = nn::Ctx::over(prefill_arena_.data(), prefill_arena_.bytes(), stream_.get());
+            auto sc = c.scope();
+            const nn::Tensor<const float> lt{
+                static_cast<const float*>(verify_logits_.data()), rows, vocab};
+            kernels::head::Workspace vws{};
+            vws.scratch = spec_head_scratch_.data();
+            vws.scratch_bytes = spec_head_scratch_.bytes();
+            vws.counters = static_cast<uint32_t*>(spec_head_counters_.data());
+            vws.counter_bytes = spec_head_counters_.bytes();
+            sampler.argmax(c, lt, argmax_dev, vocab, vws);
+            CUDA_CHECK(cudaMemcpyAsync(spec_argmax_host_.data(), argmax_dev,
+                                       static_cast<std::size_t>(rows) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream_.get()));
+        };
+        auto run_verify_round = [&](int m, int round_pos) {
+            auto direct = [&]() {
+                const char* legacy = std::getenv("QWEN38_SPEC_LEGACY_POS");
+                if (legacy != nullptr && legacy[0] == '1') {
+                    forward(static_cast<const int32_t*>(dev_tokens_.data()), m, round_pos, false, -1,
+                            false, static_cast<uint16_t*>(taps_verify_dev_.data()),
+                            static_cast<float*>(verify_logits_.data()), true);
+                } else {
+                    *reinterpret_cast<int64_t*>(pos_host_.data()) = static_cast<int64_t>(round_pos);
+                    CUDA_CHECK(cudaMemcpyAsync(dev_pos_.data(), pos_host_.data(), sizeof(int64_t),
+                                               cudaMemcpyHostToDevice, stream_.get()));
+                    forward(static_cast<const int32_t*>(dev_tokens_.data()), m, 0, false, -1, true,
+                            static_cast<uint16_t*>(taps_verify_dev_.data()),
+                            static_cast<float*>(verify_logits_.data()), true);
+                }
+                launch_verify_argmax(m);
+                CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            };
+            if (!graph_enabled_ || m < 2 || m > 8) {
+                direct();
+                return;
+            }
+            *reinterpret_cast<int64_t*>(pos_host_.data()) = static_cast<int64_t>(round_pos);
+            CUDA_CHECK(cudaMemcpyAsync(dev_pos_.data(), pos_host_.data(), sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, stream_.get()));
+            if (spec_verify_graph_[static_cast<std::size_t>(m)] != nullptr) {
+                CUDA_CHECK(cudaGraphLaunch(spec_verify_graph_[static_cast<std::size_t>(m)],
+                                           stream_.get()));
+                CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+                return;
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            CUDA_CHECK(cudaStreamBeginCapture(stream_.get(), cudaStreamCaptureModeThreadLocal));
+            forward(static_cast<const int32_t*>(dev_tokens_.data()), m, 0, false, -1, true,
+                    static_cast<uint16_t*>(taps_verify_dev_.data()),
+                    static_cast<float*>(verify_logits_.data()), true);
+            launch_verify_argmax(m);
+            cudaGraph_t graph = nullptr;
+            const cudaError_t end_err = cudaStreamEndCapture(stream_.get(), &graph);
+            if (end_err == cudaSuccess) {
+                cudaGraphExec_t exec = nullptr;
+                const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
+                if (inst_err == cudaSuccess) {
+                    (void)cudaGraphDestroy(graph);
+                    spec_verify_graph_[static_cast<std::size_t>(m)] = exec;
+                    log::info("qwen38: spec verify CUDA graph captured m=" + std::to_string(m));
+                    CUDA_CHECK(cudaGraphLaunch(exec, stream_.get()));
+                    CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+                    return;
+                }
+                log::warn("qwen38: spec verify graph instantiate failed m=" + std::to_string(m) +
+                          ": " + std::string(cudaGetErrorString(inst_err)));
+                (void)cudaGetLastError();
+                (void)cudaGraphDestroy(graph);
+            } else {
+                log::warn("qwen38: spec verify graph capture failed m=" + std::to_string(m) +
+                          ": " + std::string(cudaGetErrorString(end_err)));
+                (void)cudaGetLastError();
+            }
+            direct();
+        };
         auto run_argmax = [&](void* arena, std::size_t arena_bytes, const float* logits_dev,
                               int rows) {
             nn::Ctx c = nn::Ctx::over(arena, arena_bytes, stream_.get());
@@ -1364,11 +1628,7 @@ GenerateStats Qwen38Engine::generate(
                 CUDA_CHECK(cudaMemcpyAsync(dev_tokens_.data(), batch_host,
                                            static_cast<std::size_t>(m) * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream_.get()));
-                forward(static_cast<const int32_t*>(dev_tokens_.data()), m, round_pos, false, -1,
-                        false, static_cast<uint16_t*>(taps_verify_dev_.data()),
-                        static_cast<float*>(verify_logits_.data()), true);
-                run_argmax(prefill_arena_.data(), prefill_arena_.bytes(),
-                           static_cast<const float*>(verify_logits_.data()), m);
+                run_verify_round(m, round_pos);
                 int accepted = 0;
                 for (int i = 0; i < k_draft; ++i) {
                     if (argmax_host[i] == draft_host[i]) {

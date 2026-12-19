@@ -310,6 +310,64 @@ add_rms_norm_bf16_f32w_vec8_kernel(__nv_bfloat16* __restrict__ dst,
         store_bf16x8(out + (tid + 512) * 8, h1);
     }
 }
+__global__ void __launch_bounds__(512)
+mtp_embed_norms_cat_kernel(const __nv_bfloat16* __restrict__ e,
+                           const __nv_bfloat16* __restrict__ h,
+                           const float* __restrict__ we, const float* __restrict__ wh, int cols,
+                           float eps, __nv_bfloat16* __restrict__ cat) {
+    __shared__ float smem[16];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nvec = cols >> 3;
+    float e0[8], e1[8], h0[8], h1[8], we0[8], we1[8], wh0[8], wh1[8];
+    float sse = 0.0f, ssh = 0.0f;
+    const bool has0 = tid < nvec;
+    const bool has1 = tid + 512 < nvec;
+    if (has0) {
+        load_bf16x8(e + tid * 8, e0);
+        load_bf16x8(h + tid * 8, h0);
+        load_f32x8(we + tid * 8, we0);
+        load_f32x8(wh + tid * 8, wh0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sse = fmaf(e0[j], e0[j], sse);
+            ssh = fmaf(h0[j], h0[j], ssh);
+        }
+    }
+    if (has1) {
+        load_bf16x8(e + (tid + 512) * 8, e1);
+        load_bf16x8(h + (tid + 512) * 8, h1);
+        load_f32x8(we + (tid + 512) * 8, we1);
+        load_f32x8(wh + (tid + 512) * 8, wh1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sse = fmaf(e1[j], e1[j], sse);
+            ssh = fmaf(h1[j], h1[j], ssh);
+        }
+    }
+    const float inv_e = rsqrtf(block_reduce_sum_512(sse, smem) / static_cast<float>(cols) + eps);
+    const float inv_h = rsqrtf(block_reduce_sum_512(ssh, smem) / static_cast<float>(cols) + eps);
+    __nv_bfloat16* ce = cat;
+    __nv_bfloat16* ch = cat + cols;
+    if (has0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            e0[j] = e0[j] * inv_e * we0[j];
+            h0[j] = h0[j] * inv_h * wh0[j];
+        }
+        store_bf16x8(ce + tid * 8, e0);
+        store_bf16x8(ch + tid * 8, h0);
+    }
+    if (has1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            e1[j] = e1[j] * inv_e * we1[j];
+            h1[j] = h1[j] * inv_h * wh1[j];
+        }
+        store_bf16x8(ce + (tid + 512) * 8, e1);
+        store_bf16x8(ch + (tid + 512) * 8, h1);
+    }
+}
+
 template <bool CenterMean, class ActT, class WeightT>
 void launch_row_norm(const ActT* x, const WeightT* weight, const WeightT* bias, int rows, int cols,
                      float eps, ActT* out, cudaStream_t stream) {
@@ -422,6 +480,17 @@ void add_rms_norm(__nv_bfloat16* dst, const __nv_bfloat16* mix, const float* wei
     }
     add_rms_norm_bf16_kernel<<<static_cast<unsigned>(rows), k_block_threads, 0, stream>>>(
         dst, mix, weight, rows, cols, eps, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mtp_embed_norms_cat(const __nv_bfloat16* e, const __nv_bfloat16* h, const float* w_e,
+                         const float* w_h, int cols, float eps, __nv_bfloat16* cat,
+                         cudaStream_t stream) {
+    SEPPIA_CHECK(e != nullptr && h != nullptr && w_e != nullptr && w_h != nullptr && cat != nullptr,
+                 "norm::mtp_embed_norms_cat: null pointer");
+    SEPPIA_CHECK(cols > 0 && cols <= 8192 && (cols & 7) == 0,
+                 "norm::mtp_embed_norms_cat: unsupported cols");
+    mtp_embed_norms_cat_kernel<<<1, 512, 0, stream>>>(e, h, w_e, w_h, cols, eps, cat);
     CUDA_CHECK(cudaGetLastError());
 }
 
