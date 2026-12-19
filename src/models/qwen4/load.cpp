@@ -2600,30 +2600,41 @@ void build_caches(Weights& w, const gpu::MemoryPlan& mem_plan, int experts, Stre
     std::size_t vram = 0;
     int cached = 0;
     int min_lru_slots = 0;
-    bool has_fetch_scratch = false;
+    int min_required_slots = 0;
     w.moe_cache_planes.reserve(w.layers.size() * 2);
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
         const gpu::LayerExpertPlan lp =
             layer_expert_plan_for(mem_plan, static_cast<int>(il), experts);
         if (!is_layer_spilled(lp, experts)) continue;
         if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
-        const std::size_t b = cache_layer(w, w.layers[il], experts, lp.primary_vram_slots,
-                                          lp.fetch_scratch_slots, stream);
+        // sm86 port: the planner splits tail slots into LRU + dedicated fetch_scratch, but
+        // cache::remap only needs fetch_scratch when live_slots < worst-case active set.
+        // Binding lru + scratch as one LRU pool keeps the same VRAM footprint and turns the
+        // scratch slots into reusable cache capacity (e.g. 87+64 -> 151/256 slots).
+        const int lru_slots = lp.primary_vram_slots + lp.fetch_scratch_slots;
+        const int required_slots =
+            lp.fetch_scratch_slots > 0 ? lp.fetch_scratch_slots : lru_slots;
+        const std::size_t b =
+            cache_layer(w, w.layers[il], experts, lru_slots, /*fetch_scratch_slots=*/0, stream);
         if (b == 0) {
             perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
             continue;
         }
         vram += b;
-        min_lru_slots =
-            (cached == 0) ? lp.primary_vram_slots : std::min(min_lru_slots, lp.primary_vram_slots);
-        if (lp.fetch_scratch_slots > 0) has_fetch_scratch = true;
+        if (cached == 0) {
+            min_lru_slots = lru_slots;
+            min_required_slots = std::min(lru_slots, required_slots);
+        } else {
+            min_lru_slots = std::min(min_lru_slots, lru_slots);
+            min_required_slots = std::min(min_required_slots, required_slots);
+        }
         ++cached;
     }
     cuda::sync_setup(stream);
     if (cached == 0) return;
     w.moe_cache_max_slots = min_lru_slots;
     w.moe_cache_live_slots = min_lru_slots;
-    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(1, min_lru_slots);
+    w.moe_cache_floor_slots = std::min(min_lru_slots, std::max(1, min_required_slots));
     char msg[224];
     std::snprintf(msg, sizeof(msg),
                   "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",
