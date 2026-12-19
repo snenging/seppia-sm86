@@ -1035,6 +1035,16 @@ void test_moe_host_budget_matrix() {
         auto_req.vram_budget_bytes = vram_gib * k_gib;
         const auto p_auto = gpu::plan_memory(devs, host, fp, auto_req);
         assert_plan_conservation(p_auto, devs, fp);
+        if (vram_gib < 24) {
+            bool any_full = false;
+            bool any_spilled = false;
+            for (const auto& lp : p_auto.expert_layers) {
+                if (lp.primary_vram_slots == 256) any_full = true;
+                else any_spilled = true;
+            }
+            SEPPIA_TEST_CHECK(any_full && any_spilled);
+            SEPPIA_TEST_CHECK(p_auto.expert_ram_bytes > 0);
+        }
 
         for (std::size_t moe_budget : {std::size_t{0}, 4 * k_gib, 8 * k_gib, over_pin_cap}) {
             gpu::PlanRequest r = auto_req;
@@ -1056,6 +1066,15 @@ void test_moe_host_budget_matrix() {
                     SEPPIA_TEST_EQ(lp.primary_vram_slots, 256);
                     SEPPIA_TEST_EQ(lp.ram_slots, 0);
                     SEPPIA_TEST_EQ(lp.nvme_slots, 0);
+                }
+            } else if (p_auto.expert_ram_bytes <= moe_budget) {
+                assert_plan_conservation(p, devs, fp);
+                SEPPIA_TEST_EQ(p.expert_ram_bytes, p_auto.expert_ram_bytes);
+                SEPPIA_TEST_EQ(p.cards[0].expert_slots_total,
+                               p_auto.cards[0].expert_slots_total);
+                for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
+                    SEPPIA_TEST_EQ(p.expert_layers[i].primary_vram_slots,
+                                   p_auto.expert_layers[i].primary_vram_slots);
                 }
             } else {
                 SEPPIA_TEST_CHECK(!p.is_feasible);
@@ -1100,7 +1119,9 @@ void test_low_host_ram_fail_closed() {
     req.kv_grow = true;
     req.max_decode_m = 4;
 
-    for (std::size_t ram_gib : {std::size_t{12}, std::size_t{16}, std::size_t{20}}) {
+    // Hybrid residency keeps a full-layer prefix in VRAM, so the host only needs the spilled tail.
+    // Non-Windows default pin limit is 75% of RAM, so use hosts too small to hold that tail.
+    for (std::size_t ram_gib : {std::size_t{4}, std::size_t{6}, std::size_t{8}}) {
         const gpu::HostSnapshot host = make_host(ram_gib, ram_gib - 2, false);
         const auto plan = gpu::plan_memory(devs, host, fp, req);
         SEPPIA_TEST_CHECK(!plan.is_feasible);
@@ -1110,7 +1131,7 @@ void test_low_host_ram_fail_closed() {
 
     gpu::ModelFootprint fp_nvme = fp;
     fp_nvme.supports_nvme_experts = true;
-    const auto ok_nvme = gpu::plan_memory(devs, make_host(16, 14, false), fp_nvme, req);
+    const auto ok_nvme = gpu::plan_memory(devs, make_host(8, 6, false), fp_nvme, req);
     assert_plan_conservation(ok_nvme, devs, fp_nvme);
     int nvme_total = 0;
     for (const auto& lp : ok_nvme.expert_layers) nvme_total += lp.nvme_slots;
@@ -1152,8 +1173,8 @@ void test_extreme_low_vram_decode_m() {
     const auto p8_m1 = gpu::plan_memory(devs, host, fp, make_req(8, 1));
     assert_plan_conservation(p8_m8, devs, fp);
     assert_plan_conservation(p8_m1, devs, fp);
-    SEPPIA_TEST_CHECK(p8_m1.expert_layers[0].primary_vram_slots >
-                      p8_m8.expert_layers[0].primary_vram_slots);
+    SEPPIA_TEST_CHECK(p8_m1.expert_layers.back().primary_vram_slots >
+                      p8_m8.expert_layers.back().primary_vram_slots);
 }
 
 void test_ple_io_modes_planning() {

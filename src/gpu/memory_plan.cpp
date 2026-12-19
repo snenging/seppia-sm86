@@ -262,8 +262,9 @@ bool try_full_resident_moe(std::span<const DeviceSnapshot> devices,
 }
 
 bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const CardBudget> budgets,
-                       std::size_t primary_moe_avail, const ModelFootprint& fp,
-                       const PlanRequest& req, std::vector<LayerExpertPlan>& layers_out,
+                       std::size_t primary_moe_avail, std::size_t kv_growth_reserve,
+                       const ModelFootprint& fp, const PlanRequest& req,
+                       std::vector<LayerExpertPlan>& layers_out,
                        std::vector<CardAllocation>& cards_out, std::string& err_out) {
     const std::size_t n = fp.moe_layers.size();
     layers_out.assign(n, LayerExpertPlan{});
@@ -297,29 +298,88 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
 
     std::vector<std::size_t> unplaced;
     unplaced.reserve(n);
-    std::size_t mandatory_bytes = 0;
     for (std::size_t i = 0; i < n; ++i) {
         if (on_peer[i]) continue;
         unplaced.push_back(i);
-        const int fs = compute_fetch_scratch_slots(fp.moe_layers[i], req.max_decode_m);
-        layers_out[i].fetch_scratch_slots = fs;
-        const std::size_t fs_bytes =
-            vram::mul_div_floor(static_cast<std::size_t>(fs), fp.moe_layers[i].expert_slab_bytes, 1);
-        mandatory_bytes =
-            vram::sat_add(mandatory_bytes, vram::sat_add(fs_bytes, fp.vmm_plane_overhead_per_layer_bytes));
     }
 
+    const std::size_t m = unplaced.size();
+    std::vector<std::size_t> tail_mandatory(m, 0);
+    std::vector<int> fetch_slots(m, 0);
+    for (std::size_t j = 0; j < m; ++j) {
+        const LayerExpertFootprint& l = fp.moe_layers[unplaced[j]];
+        const int fs = compute_fetch_scratch_slots(l, req.max_decode_m);
+        fetch_slots[j] = fs;
+        const std::size_t fs_bytes =
+            vram::mul_div_floor(static_cast<std::size_t>(fs), l.expert_slab_bytes, 1);
+        tail_mandatory[j] =
+            vram::sat_add(fs_bytes, fp.vmm_plane_overhead_per_layer_bytes);
+    }
+
+    // Hybrid layout: keep the longest prefix of remaining layers fully resident in primary VRAM,
+    // then use LRU + fetch_scratch only for the tail layers that do not fit whole. This mirrors the
+    // legacy per-layer residency plan and avoids charging host pin RAM for layers that are fully
+    // resident in VRAM.
     const std::size_t primary_budget = primary_moe_avail;
-    if (mandatory_bytes > primary_budget) {
-        err_out = "insufficient primary VRAM for MoE fetch_scratch + VMM overhead (need " +
-                  format_mib(mandatory_bytes) + " MiB, available " + format_mib(primary_budget) +
-                  " MiB, deficit " + format_mib(mandatory_bytes - primary_budget) + " MiB)";
+    const std::size_t layout_budget = vram::sat_sub(primary_budget, kv_growth_reserve);
+    std::vector<std::size_t> prefix_full(m + 1, 0);
+    for (std::size_t j = 0; j < m; ++j) {
+        prefix_full[j + 1] = vram::sat_add(prefix_full[j], full_bytes[unplaced[j]]);
+    }
+    std::vector<std::size_t> suffix_mandatory(m + 1, 0);
+    for (std::size_t j = m; j > 0; --j) {
+        suffix_mandatory[j - 1] =
+            vram::sat_add(suffix_mandatory[j], tail_mandatory[j - 1]);
+    }
+
+    bool has_split = false;
+    std::size_t best_k = 0;
+    std::size_t min_need = std::numeric_limits<std::size_t>::max();
+    for (std::size_t k = 0; k <= m; ++k) {
+        const std::size_t need = vram::sat_add(prefix_full[k], suffix_mandatory[k]);
+        min_need = std::min(min_need, need);
+        if (need <= layout_budget) {
+            has_split = true;
+            best_k = k;
+        }
+    }
+    if (!has_split) {
+        if (min_need > primary_budget) {
+            err_out = "insufficient primary VRAM for MoE fetch_scratch + VMM overhead (need " +
+                      format_mib(min_need) + " MiB, available " + format_mib(primary_budget) +
+                      " MiB, deficit " + format_mib(vram::sat_sub(min_need, primary_budget)) + " MiB)";
+        } else {
+            const std::size_t need_total = vram::sat_add(min_need, kv_growth_reserve);
+            err_out = "insufficient primary VRAM for MoE residency + requested KV growth (need " +
+                      format_mib(need_total) + " MiB, available " + format_mib(primary_budget) +
+                      " MiB, deficit " + format_mib(vram::sat_sub(need_total, primary_budget)) + " MiB)";
+        }
         return false;
     }
 
-    std::size_t rem_vram = primary_budget - mandatory_bytes;
+    std::vector<std::size_t> tail;
+    tail.reserve(m - best_k);
+    std::size_t mandatory_bytes = 0;
+    for (std::size_t j = 0; j < m; ++j) {
+        const std::size_t idx = unplaced[j];
+        const LayerExpertFootprint& l = fp.moe_layers[idx];
+        if (j < best_k) {
+            layers_out[idx].primary_vram_slots = l.experts;
+            layers_out[idx].fetch_scratch_slots = 0;
+            cards_out[0].expert_vram_bytes =
+                vram::sat_add(cards_out[0].expert_vram_bytes, full_bytes[idx]);
+            cards_out[0].expert_slots_total += l.experts;
+        } else {
+            tail.push_back(idx);
+            layers_out[idx].fetch_scratch_slots = fetch_slots[j];
+            mandatory_bytes = vram::sat_add(mandatory_bytes, tail_mandatory[j]);
+        }
+    }
+
+    std::size_t rem_vram = vram::sat_sub(
+        primary_budget, vram::sat_add(prefix_full[best_k], mandatory_bytes));
     std::map<uint16_t, std::vector<std::size_t>> classes;
-    for (std::size_t idx : unplaced) classes[fp.moe_layers[idx].size_class_id].push_back(idx);
+    for (std::size_t idx : tail) classes[fp.moe_layers[idx].size_class_id].push_back(idx);
 
     for (const auto& [cls, members] : classes) {
         (void)cls;
@@ -343,7 +403,7 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
 
     for (;;) {
         bool progressed = false;
-        for (std::size_t idx : unplaced) {
+        for (std::size_t idx : tail) {
             const LayerExpertFootprint& l = fp.moe_layers[idx];
             LayerExpertPlan& lp = layers_out[idx];
             if (lp.primary_vram_slots == l.experts) continue;
@@ -370,7 +430,7 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
         if (!progressed) break;
     }
 
-    for (std::size_t idx : unplaced) {
+    for (std::size_t idx : tail) {
         const LayerExpertFootprint& l = fp.moe_layers[idx];
         const LayerExpertPlan& lp = layers_out[idx];
         const bool is_spilled = lp.primary_vram_slots < l.experts;
@@ -720,8 +780,16 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             return plan;
         }
         const std::size_t spill_moe_avail = primary_usable_spill - upfront_base_need;
-        if (!place_spilled_moe(active_devices, spill_budgets, spill_moe_avail, fp, req,
-                               plan.expert_layers, plan.cards, plan.reject_reason)) {
+        std::size_t fixed_kv_growth_reserve = 0;
+        if (req.kv_grow && is_fixed_ctx) {
+            const int ctx_pages = static_cast<int>(ceil_div_size(
+                static_cast<std::size_t>(target_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
+            const std::size_t ctx_kv_bytes = kv_bytes_for_pages(kvf, ctx_pages);
+            fixed_kv_growth_reserve = vram::sat_add(
+                vram::sat_sub(ctx_kv_bytes, upfront_kv_bytes), k_vmm_gran_bytes);
+        }
+        if (!place_spilled_moe(active_devices, spill_budgets, spill_moe_avail, fixed_kv_growth_reserve,
+                               fp, req, plan.expert_layers, plan.cards, plan.reject_reason)) {
             return plan;
         }
     }
