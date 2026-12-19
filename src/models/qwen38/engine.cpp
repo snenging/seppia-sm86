@@ -854,7 +854,8 @@ void Qwen38Engine::mtp_shortlist_init() {
          fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k ||
          fmt == weights::DenseFormat::q3_k || fmt == weights::DenseFormat::q4_0 ||
          fmt == weights::DenseFormat::q5_0 || fmt == weights::DenseFormat::iq4_xs ||
-         fmt == weights::DenseFormat::q2_0);
+         fmt == weights::DenseFormat::q2_0 || fmt == weights::DenseFormat::pq2_0 ||
+         fmt == weights::DenseFormat::ptq1_0);
     const int total = std::min(requested, hw.rows);
     if (!fmt_ok || total < 1024 || total >= hw.rows) {
         log::info("qwen38: MTP draft shortlist disabled (lm_head fmt/layout unsupported or size)");
@@ -879,8 +880,7 @@ void Qwen38Engine::mtp_shortlist_init() {
     mtp_shortlist_ok_ = true;
     mtp_shortlist_active_ = true;
     mtp_shortlist_slow_verify_ =
-        (fmt == weights::DenseFormat::q2_0 || fmt == weights::DenseFormat::iq1_s ||
-         fmt == weights::DenseFormat::iq1_m);
+        (fmt == weights::DenseFormat::iq1_s || fmt == weights::DenseFormat::iq1_m);
     if (const char* sa = std::getenv("QWEN38_MTP_SL_ADAPT"); sa != nullptr && sa[0] == '1') {
         mtp_shortlist_slow_verify_ = true;
     }
