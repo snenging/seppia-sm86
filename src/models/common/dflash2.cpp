@@ -1450,11 +1450,21 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                            "unaligned drafter dims; fell back from int4 to int8");
         log::info("dflash2: unaligned dims for int4; falling back to int8");
     }
-    const weights::DenseFormat codebook_fmt =
+    weights::DenseFormat codebook_fmt =
         (weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
             ? weights::DenseFormat::int4
             : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
                                                             : weights::DenseFormat::int8);
+    if (settings.codebook_format.has_value()) {
+        codebook_fmt = *settings.codebook_format;
+        SEPPIA_CHECK(codebook_fmt == weights::DenseFormat::int4 ||
+                         codebook_fmt == weights::DenseFormat::int8 ||
+                         codebook_fmt == weights::DenseFormat::bf16,
+                     "dflash2: codebook format must be int4, int8, or bf16");
+        SEPPIA_CHECK(codebook_fmt != weights::DenseFormat::int4 ||
+                         (cfg_.selector_rank % 128) == 0,
+                     "dflash2: int4 codebooks require selector_rank % 128 == 0");
+    }
 
     const CodebookLayout cb_layout =
         plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);

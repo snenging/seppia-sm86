@@ -107,7 +107,7 @@ const float* Qwen4Runtime::run_step(int m) {
         static_cast<uint8_t>(m), StepHeadKind::dense_logits, StepKind::linear_decode,
         current_step_flags(slot0_block_table() != nullptr, wants_sparse_qsa(state_->cur_pos + m)),
         1};
-    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+    (void)run_step_graph(key, true);
     if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
         state_->ple_dev_in_use[0] = true;
@@ -146,7 +146,7 @@ void Qwen4Runtime::run_greedy_step1() {
         StepKind::linear_decode,
         current_step_flags(slot0_block_table() != nullptr, wants_sparse_qsa(state_->cur_pos + 1)),
         1};
-    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+    (void)run_step_graph(key, true);
     if (!fast_greedy) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream_.get());
@@ -759,7 +759,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                         current_step_flags(paged_slot0, wants_sparse_qsa(round_pos + 1), false),
                         1,
                     };
-                    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+                    (void)run_step_graph(key, true);
                     if (use_fast_greedy) {
                         cuda::sync_download(stream_.get());
                         state_->step_in_in_flight = false;
@@ -876,7 +876,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay = run_step_graph(
                 StepGraphKey{bucket_rows, head_kind, StepKind::solo_verify_only, step_flags, 1},
-                !state_->has_ple || ple_uva);
+                true);
             if (overlap_ctx_proj && drafter_ != nullptr && state_->dev_taps != nullptr) {
                 drafter_->note_context_preprojected(state_->dev_taps, exec_rows);
             }

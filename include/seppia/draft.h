@@ -114,6 +114,7 @@ struct Settings {
     bool max_tokens_explicit = false;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
     std::optional<bool> host_codebooks;
+    std::optional<weights::DenseFormat> codebook_format;
     bool has_dflash2_suffix = true;
     int max_active_experts = 0;
     std::optional<std::filesystem::path> expert_profile_path;

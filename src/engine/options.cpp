@@ -454,6 +454,16 @@ Options options_from_env(Options base) {
             base.drafter.host_codebooks = parse_env_bool("SEPPIA_DFLASH2_HOST_CODEBOOKS");
         }
     }
+    if (const std::string v = env::str("SEPPIA_DFLASH2_CODEBOOK_QUANT"); !v.empty()) {
+        const auto parsed = weights::parse_dense(v);
+        if (!parsed.has_value() ||
+            (*parsed != weights::DenseFormat::int4 && *parsed != weights::DenseFormat::int8 &&
+             *parsed != weights::DenseFormat::bf16)) {
+            parse::fail("SEPPIA_DFLASH2_CODEBOOK_QUANT", v,
+                        "must be one of int4, int8, bf16");
+        }
+        base.drafter.codebook_format = *parsed;
+    }
     if (!env::str("SEPPIA_DFLASH2_SUFFIX").empty()) {
         base.drafter.has_dflash2_suffix = parse_env_bool("SEPPIA_DFLASH2_SUFFIX");
     }
