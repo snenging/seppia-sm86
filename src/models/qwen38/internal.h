@@ -22,6 +22,7 @@
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
+#include "seppia/tier.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -31,6 +32,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -121,6 +123,7 @@ class Qwen38Engine final : public Engine {
         return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
     }
     LiveStats live_stats() const override;
+    void clear_caches(tier::TierMask mask = tier::TierMask::all) override;
 
     GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
                            std::span<const int32_t> stop_ids,
@@ -172,6 +175,15 @@ class Qwen38Engine final : public Engine {
                      const uint16_t* verified_taps);
     void mtp_draft_recursive(int32_t first_draft, int start_hidden_slot);
     void mtp_reset();
+
+    // Host-RAM prefix snapshot cache (KV + GDN state + GDN counters + logits + tokens).
+    void init_prefix_ram_store(const Options& options);
+    std::size_t prefix_snapshot_bytes(int tokens) const noexcept;
+    void append_prefix_snapshot_spans(int tokens, std::vector<ConstDeviceSpan>* out) const;
+    void append_prefix_snapshot_spans(int tokens, std::vector<DeviceSpan>* out) const;
+    void store_prefix_snapshot(std::span<const int32_t> tokens, uint64_t tenant_ns);
+    void remember_live_prefix(std::vector<int32_t>&& tokens, uint64_t tenant_ns,
+                              bool allow_host_snapshot);
     int device_index_ = 0;
     gpu::Facts facts_{};
     gpu::Profile profile_{};
@@ -230,9 +242,14 @@ class Qwen38Engine final : public Engine {
 
     // Request-level prefix reuse: one live GDN/KV state and the tokens/logits at its end.
     std::vector<int32_t> prefix_cache_tokens_;
+    uint64_t prefix_cache_tenant_ns_ = 0;
     bool prefix_cache_valid_ = false;
     bool mtp_cache_valid_ = false;
     bool drafter_cache_valid_ = false;
+    // Host-RAM snapshots of the same state, keyed by longest matching token prefix.
+    std::unique_ptr<tier::Store> prefix_ram_store_;
+    tier::CacheIsolation cache_isolation_ = tier::CacheIsolation::global;
+    int prefix_ram_min_tokens_ = 256;
 
     // Optional DFlash2 speculative decoding state (draft block verification).
     std::unique_ptr<draft::Drafter> drafter_;
