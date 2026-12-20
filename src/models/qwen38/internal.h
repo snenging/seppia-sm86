@@ -90,7 +90,9 @@ struct MtpWeights {
 
 struct Weights {
     std::vector<cuda::DeviceBuffer> bufs;
+    cuda::MappedHost embed_mapped;
     weights::Dense embed{};
+    bool embed_on_host = false;
     weights::Dense lm_head{};
     const float* final_norm = nullptr;
     std::vector<LayerWeights> layers;
@@ -105,7 +107,8 @@ struct Weights {
 };
 
 std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, const ModelConfig& cfg,
-                                      Stream stream, std::span<const LoraAdapterSpec> loras = {});
+                                      Stream stream, std::span<const LoraAdapterSpec> loras = {},
+                                      bool embed_host = false, bool load_mtp = true);
 
 class Qwen38Engine final : public Engine {
   public:

@@ -86,13 +86,12 @@ uint64_t qwen38_model_hash(const std::filesystem::path& model_path) {
 // fit into free VRAM after reserving margin bytes and sealed-KV fixed bytes.
 // v0.8.1 GQA layouts (fp8 carries its per-token float2 scale in a separate aux buffer) size the KV
 // through kernels::attn::gqa_{k,v,aux}_bytes rather than the older kv::{k,v,aux}_bytes helpers.
-std::size_t gqa_kv_bytes(kv::Format fmt, int tokens, const ModelConfig& model, int which) noexcept {
+std::size_t gqa_visit_bytes(kv::Format fmt, int tokens, const ModelConfig& model, int which) noexcept {
     const int kvh = model.kv_heads;
     const int hd = model.head_dim;
-    const std::size_t per = which == 0 ? kernels::attn::gqa_k_bytes(fmt, tokens, kvh, hd)
-                                       : (which == 1 ? kernels::attn::gqa_v_bytes(fmt, tokens, kvh, hd)
-                                                     : kernels::attn::gqa_aux_bytes(fmt, tokens, kvh, hd));
-    return static_cast<std::size_t>(model.effective_full_visits()) * per;
+    return which == 0 ? kernels::attn::gqa_k_bytes(fmt, tokens, kvh, hd)
+                      : (which == 1 ? kernels::attn::gqa_v_bytes(fmt, tokens, kvh, hd)
+                                    : kernels::attn::gqa_aux_bytes(fmt, tokens, kvh, hd));
 }
 
 int fit_ctx_v081(std::size_t free_vram_bytes, std::size_t margin_bytes, kv::Format kv_fmt,
@@ -153,81 +152,89 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         log::info("qwen38: loading " + std::to_string(options.loras.size()) +
                   " folded LoRA adapter(s)");
     }
-    weights_ = load_weights(options.model_path, model_, stream_.get(), options.loras);
+    bool want_drafter = true;
+    if (options.overrides.drafter.has_value() &&
+        *options.overrides.drafter == draft::Kind::none) {
+        want_drafter = false;
+    }
+    std::filesystem::path drafter_path;
+    if (want_drafter && options.drafter.weights_path.has_value()) {
+        if (!dflash2::is_dflash2_checkpoint(*options.drafter.weights_path)) {
+            throw std::runtime_error("qwen38: --drafter-path is not a DFlash2 checkpoint: " +
+                                     os::path_utf8(*options.drafter.weights_path));
+        }
+        drafter_path = *options.drafter.weights_path;
+    } else if (want_drafter &&
+               !(options.overrides.drafter.has_value() &&
+                 *options.overrides.drafter == draft::Kind::mtp)) {
+        if (auto discovered = dflash2::discover_checkpoint(options.model_path)) {
+            drafter_path = *discovered;
+        }
+    }
+    bool allow_native_mtp = true;
+    if (options.overrides.drafter.has_value()) {
+        const draft::Kind req = *options.overrides.drafter;
+        if (req == draft::Kind::none || req == draft::Kind::dflash2 ||
+            req == draft::Kind::suffix || req == draft::Kind::dspark) {
+            allow_native_mtp = false;
+        }
+    }
+    const bool load_native_mtp = drafter_path.empty() && allow_native_mtp;
+    weights_ = load_weights(options.model_path, model_, stream_.get(), options.loras,
+                            profile_.is_embed_host, load_native_mtp);
 
     // Optional DFlash2 speculative drafter. Load it before allocating the KV cache, GDN states
     // and arenas so its staging/final VRAM is accounted for by cudaMemGetInfo below.
-    {
-        bool want_drafter = true;
-        if (options.overrides.drafter.has_value() &&
-            *options.overrides.drafter == draft::Kind::none) {
-            want_drafter = false;
+    if (!drafter_path.empty()) {
+        draft::Settings ds = options.drafter;
+        ds.weights_path = drafter_path;
+        ds.has_dflash2_suffix = false;
+        // Offer the full draft block (block_size - 1) every round instead of pruning by the
+        // generic step-cost heuristic: verification is a single batched weight pass here.
+        ds.min_confidence = 0.0f;
+        ds.min_confidence_explicit = true;
+        if (options.overrides.draft.has_value()) {
+            ds.weight_format = *options.overrides.draft;
+        } else {
+            // int4 keeps the 1.9B drafter under ~1 GiB of VRAM alongside the 16 GiB target.
+            ds.weight_format = weights::DenseFormat::int4;
         }
-        std::filesystem::path drafter_path;
-        if (want_drafter && options.drafter.weights_path.has_value()) {
-            if (!dflash2::is_dflash2_checkpoint(*options.drafter.weights_path)) {
-                throw std::runtime_error("qwen38: --drafter-path is not a DFlash2 checkpoint: " +
-                                         os::path_utf8(*options.drafter.weights_path));
-            }
-            drafter_path = *options.drafter.weights_path;
-        } else if (want_drafter &&
-                   !(options.overrides.drafter.has_value() &&
-                     *options.overrides.drafter == draft::Kind::mtp)) {
-            if (auto discovered = dflash2::discover_checkpoint(options.model_path)) {
-                drafter_path = *discovered;
-            }
+        // Tell the drafter to expect the KV cache, GDN states and arena on top of it: with
+        // tight headroom the selector codebooks are then pinned in host RAM instead of VRAM.
+        ds.vram_reserve_bytes = std::size_t{1100} << 20;
+        draft::SharedWeights shared{};
+        shared.embed = weights_->embed;
+        shared.unembed = weights_->lm_head;
+        shared.valid_vocab_size = model_.vocab_size;
+        shared.embed_on_host = weights_->embed_on_host;
+        int draft_ctx = profile_.ctx.tokens > 0
+                            ? std::min(profile_.ctx.tokens, k_native_ctx)
+                            : 4096;
+        draft_ctx = std::max(draft_ctx, 4096);
+        const bool draft_graphs =
+            options.use_cuda_graphs && std::getenv("QWEN38_NO_DRAFT_GRAPH") == nullptr;
+        drafter_ = dflash2::make_dflash2(ds, facts_, draft_graphs, options.model_path, shared,
+                                         draft_ctx, stream_.get());
+        const std::span<const int> req_layers = drafter_->requested_tap_layers();
+        SEPPIA_CHECK(!req_layers.empty() && req_layers.size() <= 16,
+                     "qwen38: unsupported DFlash2 tap layer list");
+        tap_slot_.fill(-1);
+        num_taps_ = static_cast<int>(req_layers.size());
+        int tap_delta = 0;
+        if (const char* e = std::getenv("QWEN38_TAP_DELTA")) tap_delta = std::atoi(e);
+        for (int i = 0; i < num_taps_; ++i) {
+            const int layer = req_layers[static_cast<std::size_t>(i)] + tap_delta;
+            SEPPIA_CHECK(layer >= 0 && layer < k_layers,
+                         "qwen38: DFlash2 tap layer out of range");
+            tap_slot_[static_cast<std::size_t>(layer)] = i;
         }
-        if (!drafter_path.empty()) {
-            draft::Settings ds = options.drafter;
-            ds.weights_path = drafter_path;
-            ds.has_dflash2_suffix = false;
-            // Offer the full draft block (block_size - 1) every round instead of pruning by the
-            // generic step-cost heuristic: verification is a single batched weight pass here.
-            ds.min_confidence = 0.0f;
-            ds.min_confidence_explicit = true;
-            if (options.overrides.draft.has_value()) {
-                ds.weight_format = *options.overrides.draft;
-            } else {
-                // int4 keeps the 1.9B drafter under ~1 GiB of VRAM alongside the 16 GiB target.
-                ds.weight_format = weights::DenseFormat::int4;
-            }
-            // Tell the drafter to expect the KV cache, GDN states and arena on top of it: with
-            // tight headroom the selector codebooks are then pinned in host RAM instead of VRAM.
-            ds.vram_reserve_bytes = std::size_t{1100} << 20;
-            draft::SharedWeights shared{};
-            shared.embed = weights_->embed;
-            shared.unembed = weights_->lm_head;
-            shared.valid_vocab_size = model_.vocab_size;
-            shared.embed_on_host = false;
-            int draft_ctx = profile_.ctx.tokens > 0
-                                ? std::min(profile_.ctx.tokens, k_native_ctx)
-                                : 4096;
-            draft_ctx = std::max(draft_ctx, 4096);
-            const bool draft_graphs =
-                options.use_cuda_graphs && std::getenv("QWEN38_NO_DRAFT_GRAPH") == nullptr;
-            drafter_ = dflash2::make_dflash2(ds, facts_, draft_graphs, options.model_path, shared,
-                                             draft_ctx, stream_.get());
-            const std::span<const int> req_layers = drafter_->requested_tap_layers();
-            SEPPIA_CHECK(!req_layers.empty() && req_layers.size() <= 16,
-                         "qwen38: unsupported DFlash2 tap layer list");
-            tap_slot_.fill(-1);
-            num_taps_ = static_cast<int>(req_layers.size());
-            int tap_delta = 0;
-            if (const char* e = std::getenv("QWEN38_TAP_DELTA")) tap_delta = std::atoi(e);
-            for (int i = 0; i < num_taps_; ++i) {
-                const int layer = req_layers[static_cast<std::size_t>(i)] + tap_delta;
-                SEPPIA_CHECK(layer >= 0 && layer < k_layers,
-                             "qwen38: DFlash2 tap layer out of range");
-                tap_slot_[static_cast<std::size_t>(layer)] = i;
-            }
-            {
-                std::string tl;
-                for (int i = 0; i < num_taps_; ++i)
-                    tl += std::to_string(req_layers[static_cast<std::size_t>(i)]) + " ";
-                log::info("qwen38: DFlash2 drafter loaded (" + std::to_string(num_taps_) +
-                          " tap layers [" + tl + "], block=" +
-                          std::to_string(drafter_->max_tokens() + 1) + ")");
-            }
+        {
+            std::string tl;
+            for (int i = 0; i < num_taps_; ++i)
+                tl += std::to_string(req_layers[static_cast<std::size_t>(i)]) + " ";
+            log::info("qwen38: DFlash2 drafter loaded (" + std::to_string(num_taps_) +
+                      " tap layers [" + tl + "], block=" +
+                      std::to_string(drafter_->max_tokens() + 1) + ")");
         }
     }
 
@@ -324,8 +331,8 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     const int cap = profile_.ctx.tokens > 0 ? std::min(profile_.ctx.tokens, k_native_ctx) : k_native_ctx;
     std::size_t mtp_kv_reserve = 0;
     if (native_mtp_) {
-        mtp_kv_reserve = gqa_kv_bytes(kv::Format::bf16, cap + 16, model_, 0) +
-                         gqa_kv_bytes(kv::Format::bf16, cap + 16, model_, 1);
+        mtp_kv_reserve = gqa_visit_bytes(kv::Format::bf16, cap + 16, model_, 0) +
+                         gqa_visit_bytes(kv::Format::bf16, cap + 16, model_, 1);
     }
     const std::size_t margin_bytes = (std::size_t{32} << 20) + arena_need(desired_chunk, cap) +
                                      taps_need(desired_chunk) + spec_extra + mtp_kv_reserve;
@@ -342,9 +349,9 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     SEPPIA_CHECK(max_ctx_ >= 64, "qwen38: insufficient free VRAM for KV cache (fit " +
                                      std::to_string(max_ctx_) + " tokens)");
 
-    const std::size_t k_bytes = gqa_kv_bytes(kv_fmt_, max_ctx_, model_, 0);
-    const std::size_t v_bytes = gqa_kv_bytes(kv_fmt_, max_ctx_, model_, 1);
-    const std::size_t aux_bytes = gqa_kv_bytes(kv_fmt_, max_ctx_, model_, 2);
+    const std::size_t k_bytes = gqa_visit_bytes(kv_fmt_, max_ctx_, model_, 0);
+    const std::size_t v_bytes = gqa_visit_bytes(kv_fmt_, max_ctx_, model_, 1);
+    const std::size_t aux_bytes = gqa_visit_bytes(kv_fmt_, max_ctx_, model_, 2);
     const int full_visits = model_.full_visits;
     kv_k_.assign(static_cast<std::size_t>(full_visits), nullptr);
     kv_v_.assign(static_cast<std::size_t>(full_visits), nullptr);
@@ -383,8 +390,8 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         static_cast<std::size_t>(full_visits) * (k_bytes + v_bytes + aux_bytes) +
         kv::fixed_bytes(kv_fmt_, model_);
     if (native_mtp_) {
-        const auto mkb = gqa_kv_bytes(kv::Format::bf16, max_ctx_ + 16, model_, 0);
-        const auto mvb = gqa_kv_bytes(kv::Format::bf16, max_ctx_ + 16, model_, 1);
+        const auto mkb = gqa_visit_bytes(kv::Format::bf16, max_ctx_ + 16, model_, 0);
+        const auto mvb = gqa_visit_bytes(kv::Format::bf16, max_ctx_ + 16, model_, 1);
         mtp_k_buf_ = cuda::DeviceBuffer(std::max<std::size_t>(mkb, 256));
         mtp_v_buf_ = cuda::DeviceBuffer(std::max<std::size_t>(mvb, 256));
         CUDA_CHECK(cudaMemsetAsync(mtp_k_buf_.data(), 0, mtp_k_buf_.bytes(), stream_.get()));

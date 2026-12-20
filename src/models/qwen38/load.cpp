@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/perf.h"
 #include "core/uploader.h"
 #include "lora/lora.h"
 #include "models/common/weight_layout.h"
@@ -540,10 +541,54 @@ const float* load_f32(checkpoint::Bundle& bundle, Weights& w, WeightLoader& load
     return static_cast<const float*>(dst);
 }
 
+bool try_load_embed_host(checkpoint::Bundle& bundle, Weights& w, std::string_view name,
+                         int rows, int cols) {
+    const checkpoint::TensorInfo& ti = bundle.require(name);
+    const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    weights::DenseFormat fmt = weights::DenseFormat::bf16;
+    std::size_t host_bytes = elems * sizeof(__nv_bfloat16);
+    if (ti.storage == weights::Storage::bf16) {
+        SEPPIA_CHECK(ti.bytes == host_bytes, "qwen38: bf16 embed size mismatch");
+    } else if (ti.storage == weights::Storage::f16 || ti.storage == weights::Storage::f32) {
+        return false;  // conversion to bf16 goes through the VRAM load path
+    } else {
+        const std::optional<weights::DenseFormat> fmt_opt = model::storage_to_dense(ti.storage);
+        if (!fmt_opt.has_value()) return false;
+        const std::optional<std::size_t> expect = weights::storage_bytes(ti.storage, cols, rows);
+        SEPPIA_CHECK(expect.has_value() && *expect == ti.bytes,
+                     "qwen38: quantized embed size mismatch");
+        fmt = *fmt_opt;
+        host_bytes = ti.bytes;
+    }
+    const std::size_t headroom = os::host_pin_headroom_bytes();
+    if (!os::has_ram_headroom(host_bytes, headroom)) {
+        perf::state().note("embed_host_fallback",
+                           "qwen38 load: embedding stays in VRAM (host RAM headroom)");
+        return false;
+    }
+    std::optional<cuda::MappedHost> mapped = cuda::try_map(host_bytes, headroom);
+    if (!mapped.has_value()) {
+        perf::state().note("embed_host_fallback",
+                           "qwen38 load: embedding stays in VRAM (UVA mapping unavailable)");
+        return false;
+    }
+    bundle.read_bytes(name, mapped->data(), host_bytes);
+    w.embed = weights::Dense{.data = mapped->device_ptr(),
+                             .rows = rows,
+                             .cols = cols,
+                             .format = fmt};
+    w.embed_mapped = std::move(*mapped);
+    log::info("qwen38: token embedding mapped in host pinned memory: " +
+              std::to_string(w.embed_mapped.bytes() >> 20) + " MiB, format=" +
+              std::string(weights::name_of(fmt)));
+    return true;
+}
+
 }  // namespace
 
 std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, const ModelConfig& cfg,
-                                      Stream stream, std::span<const LoraAdapterSpec> loras) {
+                                      Stream stream, std::span<const LoraAdapterSpec> loras,
+                                      bool embed_host, bool load_mtp) {
     const std::filesystem::path file = resolve_model_file(model_path);
     checkpoint::Bundle bundle(file);
     SEPPIA_CHECK(bundle.container() == weights::Container::gguf,
@@ -655,7 +700,14 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, c
 
     w->final_norm = load_f32(bundle, *w, loader, "output_norm.weight", static_cast<std::size_t>(hidden),
                              false, stream);
-    w->embed = load_dense(bundle, *w, loader, "token_embd.weight", vocab, hidden, stream, false, false);
+    bool host_embed = embed_host;
+    if (host_embed && !loras.empty()) {
+        log::info("qwen38: token embedding stays in VRAM (folded LoRA present)");
+        host_embed = false;
+    }
+    if (!host_embed || !try_load_embed_host(bundle, *w, "token_embd.weight", vocab, hidden)) {
+        w->embed = load_dense(bundle, *w, loader, "token_embd.weight", vocab, hidden, stream, false, false);
+    }
     w->lm_head = load_dense(bundle, *w, loader, "output.weight", vocab, hidden, stream);
     loader.flush();
 
@@ -709,7 +761,7 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, c
     }
 
     // Optional embedded MTP block appended after the 64 decoder layers.
-    {
+    if (has_mtp && load_mtp) {
         const std::string mp = "blk." + std::to_string(layers) + ".";
         if (bundle.contains(mp + "nextn.eh_proj.weight")) {
             MtpWeights& m = w->mtp;
@@ -747,6 +799,8 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, c
             log::info("qwen38: native MTP weights loaded (blk." + std::to_string(layers) + ")");
             loader.flush();
         }
+    } else if (has_mtp) {
+        log::info("qwen38: native MTP block skipped (selected drafter does not use MTP)");
     }
     loader.flush();
     CUDA_CHECK(cudaStreamSynchronize(stream));
