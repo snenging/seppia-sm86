@@ -1267,6 +1267,20 @@ void launch_dp4a_gemv_wpr(const weights::Dense& w, const Q8ScratchDev& q8, bool 
 template <int M, class Epi, bool Gather, l2::Evict Evict>
 void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                             cudaStream_t stream, Epi epi) {
+    if constexpr (M == 1 && Epi::k_inputs == 1 && Epi::k_scatter) {
+        if (vec_weight_aligned(w.format, w.data) &&
+            std::getenv("QWEN38_WPR_GEMV") == nullptr) {
+            bool launched = false;
+            dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
+                constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+                if constexpr (k_vec_dp4a_format<k_fmt>) {
+                    launch_gemv_vec_m1<k_fmt, Epi, Gather>(w, q8, sms, use_pdl, stream, epi);
+                    launched = true;
+                }
+            });
+            if (launched) return;
+        }
+    }
     if constexpr (Epi::k_inputs == 1 && Epi::k_scatter) {
         if (q8_smallk_eligible(w)) {
             const int nblocks = w.cols >> 5;
