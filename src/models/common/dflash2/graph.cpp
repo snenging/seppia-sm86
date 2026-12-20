@@ -59,7 +59,8 @@ struct CommitView {
     nn::Linear fc{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm{};
     std::span<const LayerWeights> layers;
-    BatchCommitRings* commit_rings_dev = nullptr;
+BatchCommitRings* commit_rings_dev = nullptr;
+    DeviceParams* params = nullptr;
 };
 
 bool can_fp8_a16_forward(const nn::Linear& lin, int rows) noexcept {
@@ -1023,7 +1024,10 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
                 kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
                                                   rows, cfg.num_kv_heads, cfg.head_dim,
                                                   cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
-                                                  start_pos, layer_ring, c.stream, layer_rope);
+start_pos, layer_ring, c.stream, layer_rope,
+                                                  v.params != nullptr
+                                                      ? &v.params->rope_pos_offset
+                                                      : nullptr);
             }
         }
     }
@@ -1230,8 +1234,8 @@ bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream)
                     kernels::fused_kv_norm_rope_store(
                         kv, ly.k_norm.weight, ly.k_ring, ly.v_ring, io.max_rows, cfg_.num_kv_heads,
                         cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta, io.commit_start_pos_dev,
-                        0, layer_ring_slots_[static_cast<std::size_t>(l)], stream,
-                        cfg_.uses_rope(l));
+0, layer_ring_slots_[static_cast<std::size_t>(l)], stream,
+                        cfg_.uses_rope(l), &params_dev_->rope_pos_offset);
                 }
             } else {
                 run_commit(c, reinterpret_cast<const __nv_bfloat16*>(io.taps_bf16_dev), io.max_rows,
@@ -1302,21 +1306,22 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                          const int64_t* start_pos_dev, int64_t start_pos) const {
-    const CommitView cv{&cfg_,   ring_slots_, layer_ring_slots_, fc_, hidden_norm_,
-                        layers_, nullptr};
+const CommitView cv{&cfg_,   ring_slots_, layer_ring_slots_, fc_, hidden_norm_,
+                        layers_, nullptr, params_dev_};
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
                      [](int, BatchCommitRings&) {});
 }
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
                          const BatchCommitSegment* segments, int segment_count) const {
-    const CommitView cv{&cfg_,
+const CommitView cv{&cfg_,
                         ring_slots_,
                         layer_ring_slots_,
                         fc_,
                         hidden_norm_,
                         layers_,
-                        batch_params_dev_ ? batch_params_dev_->commit_rings : nullptr};
+                        batch_params_dev_ ? batch_params_dev_->commit_rings : nullptr,
+                        params_dev_};
     run_commit_graph(cv, c, taps_bf16_dev, total_rows, nullptr, 0, segments, segment_count,
                      [this, segments, segment_count](int layer, BatchCommitRings& rings) {
                          for (int i = 0; i < segment_count; ++i) {
@@ -1336,7 +1341,7 @@ void DFlash2::ensure_graph(Stream stream) {
                                     sizeof(__nv_bfloat16);
     CUDA_CHECK(cudaMemsetAsync(commit_taps_stage_dev_, 0, stage_bytes, stream));
     kernels::set_advance_params(params_dev_, 0, nullptr, cfg_.mask_token_id, cfg_.block_size, 0, 0,
-                                0.0f, stream);
+                                0.0f, stream, 0, 1.0f, 0ULL, 0.0f, 0.95f, 4, {}, 0, 0);
     for (int r = 1; r <= cfg_.block_size; ++r) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);

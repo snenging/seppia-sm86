@@ -211,7 +211,9 @@ class Qwen38Engine final : public Engine {
     cuda::DeviceBuffer dev_logits_;
     cuda::DeviceBuffer dev_out_token_;
     cuda::DeviceBuffer dev_pos_;
+    cuda::DeviceBuffer dev_rope_pos_;
     cuda::PinnedHost pos_host_;
+    cuda::PinnedHost rope_pos_host_;
     cuda::PinnedHost tok_feed_host_;
     cudaGraphExec_t graph_exec_ = nullptr;
     cudaGraph_t graph_ = nullptr;

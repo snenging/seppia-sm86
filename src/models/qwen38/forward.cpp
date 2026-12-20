@@ -1,4 +1,5 @@
 #include "models/qwen38/internal.h"
+#include "models/qwen38/vision_scatter.h"
 
 #include "core/cuda_check.h"
 #include "core/check.h"
@@ -445,6 +446,8 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
     prof_begin(c.stream);
     const int64_t* const pos_dev_ptr =
         pos_dev_mode ? static_cast<const int64_t*>(dev_pos_.data()) : nullptr;
+    const int64_t* const rope_pos_dev_ptr =
+        pos_dev_mode ? static_cast<const int64_t*>(dev_rope_pos_.data()) : nullptr;
     if (mrope_thw_dev != nullptr) {
         if (!c.is_measuring()) {
             hybrid_ops::apply_imrope_neox_bf16(q.data, k.data, mrope_thw_dev, tokens, q_heads,
@@ -460,10 +463,12 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
         ra.kv_heads = kv_heads;
         ra.q_row_stride = q_dim;
         ra.k_row_stride = kv_dim;
-        ra.pos_offset = (pos_dev_mode ? int64_t{0} : static_cast<int64_t>(pos0)) +
-                        rope_pos_delta_;
-        ra.positions = pos_dev_ptr;
-        ra.pos_stride = 1;
+        // CUDA-graph capture cannot bake the per-request image M-RoPE delta. In device-position
+        // mode the token index stays in dev_pos_ (KV-cache indexing), while dev_rope_pos_ holds
+        // the first logical RoPE position and the kernel advances it per row (pos_stride = 0).
+        ra.pos_offset = pos_dev_mode ? int64_t{0} : static_cast<int64_t>(pos0) + rope_pos_delta_;
+        ra.positions = rope_pos_dev_ptr;
+        ra.pos_stride = 0;
         ra.params.theta = model_.rope_theta;
         ra.params.head_dim = head_dim;
         ra.params.rotary_dim = rotary_dim;
@@ -764,20 +769,9 @@ void Qwen38Engine::forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tok
     prof_end(kProfEmbed, c.stream);
 
     if (vis_embeds_dev != nullptr && vis_rows != nullptr && vis_count > 0 && !c.is_measuring()) {
-        const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-        int i = 0;
-        while (i < vis_count) {
-            const int dst_start = vis_rows[i];
-            int run = 1;
-            while (i + run < vis_count && vis_rows[i + run] == dst_start + run) ++run;
-            if (dst_start >= 0 && dst_start + run <= tokens) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    h.data + static_cast<std::size_t>(dst_start) * hidden,
-                    vis_embeds_dev + static_cast<std::size_t>(i) * hidden,
-                    static_cast<std::size_t>(run) * row_b, cudaMemcpyDeviceToDevice, c.stream));
-            }
-            i += run;
-        }
+        scatter_vision_embeddings(reinterpret_cast<uint16_t*>(h.data), hidden,
+                                  reinterpret_cast<const uint16_t*>(vis_embeds_dev), vis_rows,
+                                  vis_count, tokens, c.stream);
     }
 
     const bool hidden_q8_ok = tokens >= 1 && tokens <= 8 && (hidden & 255) == 0;

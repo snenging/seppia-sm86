@@ -315,6 +315,7 @@ target_link_libraries(seppia_model_qwen4_host PRIVATE seppia_models_common_host 
 seppia_static_library(seppia_model_qwen38_host
   src/models/qwen38/probe.cpp
   src/models/qwen38/prompt.cpp
+  src/models/qwen38/vision_prompt.cpp
 )
 target_link_libraries(seppia_model_qwen38_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text seppia_model_qwen4_host)
 target_link_libraries(seppia_model_qwen38_host PRIVATE nlohmann_json::nlohmann_json)
@@ -1308,6 +1309,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_draft_block tests/l0/kernels_draft_block.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_vision_vit tests/l0/kernels_vision_vit.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_qwen4_vision tests/l0/kernels_qwen4_vision.cpp seppia_model_qwen4 seppia_gpu_cuda)
+    seppia_add_test(l0 models_qwen38_vision tests/l0/models_qwen38_vision.cpp seppia_model_qwen38 seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_deferred_gdn_tree_and_slot_lifecycle tests/l0/qwen4_deferred_gdn_tree_and_slot_lifecycle.cpp seppia_kernels_gdn seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_step_graph_key_and_mapped_fallback tests/l0/qwen4_step_graph_key_and_mapped_fallback.cpp seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_bitlock tests/l0/kernels_bitlock.cpp seppia_kernels_dense seppia_kernels_moe seppia_kernels_attn seppia_gpu_cuda seppia_models_common_host)

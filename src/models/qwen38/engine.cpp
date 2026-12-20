@@ -1,4 +1,5 @@
 #include "models/qwen38/internal.h"
+#include "models/qwen38/vision_prompt.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -407,6 +408,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     dev_logits_ = cuda::DeviceBuffer(static_cast<std::size_t>(vocab) * sizeof(float));
     dev_out_token_ = cuda::DeviceBuffer(64);
     dev_pos_ = cuda::DeviceBuffer(64);
+    dev_rope_pos_ = cuda::DeviceBuffer(64);
     {
         const auto hb = kernels::head::workspace_bytes(kernels::head::k_fast_max_rows);
         spec_head_scratch_ = cuda::DeviceBuffer(hb.scratch_bytes);
@@ -415,6 +417,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
                                    stream_.get()));
     }
     pos_host_ = cuda::PinnedHost(64);
+    rope_pos_host_ = cuda::PinnedHost(64);
     tok_feed_host_ = cuda::PinnedHost(64);
     graph_enabled_ = std::getenv("QWEN38_NO_GRAPH") == nullptr &&
                      std::getenv("QWEN38_PROFILE") == nullptr;
@@ -789,7 +792,7 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
     ra.kv_heads = kv_heads;
     ra.q_row_stride = q_dim;
     ra.k_row_stride = kv_dim;
-    ra.pos_offset = pos0;
+    ra.pos_offset = static_cast<int64_t>(pos0) + rope_pos_delta_;
     ra.positions = nullptr;
     ra.pos_stride = 1;
     ra.params.theta = model_.rope_theta;
@@ -1245,45 +1248,24 @@ GenerateStats Qwen38Engine::generate(
     };
     std::vector<EncodedImage> encoded_imgs;
     if (has_images) {
-        mrope_thw.resize(static_cast<std::size_t>(prompt_tokens) * 3u);
-        std::size_t img_idx = 0;
-        int p = 0;
-        int image_tokens_total = 0;
-        for (int c_pos = 0; c_pos < prompt_tokens;) {
-            if (img_idx < prompt.images.size() && c_pos == prompt.images[img_idx].token_pos) {
-                const PromptImage& im = prompt.images[img_idx++];
-                const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
-                const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
-                const int n_im = ny * nx;
-                if (im.height_px <= 0 || im.width_px <= 0 || n_im <= 0 ||
-                    c_pos + n_im > prompt_tokens || !im.rgb || im.rgb->empty()) {
-                    throw std::invalid_argument(
-                        "Qwen38Engine::generate: invalid image span or image data");
-                }
-                for (int j = 0; j < n_im; ++j) {
-                    const std::size_t o = static_cast<std::size_t>(c_pos + j) * 3u;
-                    mrope_thw[o + 0] = p;
-                    mrope_thw[o + 1] = p + j / nx;
-                    mrope_thw[o + 2] = p + j % nx;
-                }
-                encoded_imgs.push_back(EncodedImage{
-                    c_pos, c_pos + n_im,
-                    vision_->encode(im.rgb->data(), im.height_px, im.width_px)});
-                image_tokens_total += n_im;
-                c_pos += n_im;
-                p += std::max(nx, ny);
-            } else {
-                const std::size_t o = static_cast<std::size_t>(c_pos) * 3u;
-                mrope_thw[o + 0] = p;
-                mrope_thw[o + 1] = p;
-                mrope_thw[o + 2] = p;
-                ++p;
-                ++c_pos;
+        std::vector<VisionPromptImageInput> vision_inputs;
+        vision_inputs.reserve(prompt.images.size());
+        for (const PromptImage& im : prompt.images) {
+            if (!im.rgb || im.rgb->empty()) {
+                throw std::invalid_argument(
+                    "Qwen38Engine::generate: invalid image span or image data");
             }
+            vision_inputs.push_back(
+                VisionPromptImageInput{im.token_pos, im.width_px, im.height_px});
         }
-        if (img_idx != prompt.images.size()) {
-            throw std::invalid_argument(
-                "Qwen38Engine::generate: image token positions are overlapping or out of range");
+        const VisionPromptPlan plan = plan_vision_prompt(prompt_tokens, vision_inputs);
+        mrope_thw = plan.mrope_thw;
+        for (std::size_t i = 0; i < plan.images.size(); ++i) {
+            const VisionPromptImageSpan& span = plan.images[i];
+            const PromptImage& im = prompt.images[i];
+            encoded_imgs.push_back(EncodedImage{
+                span.token_pos, span.token_end,
+                vision_->encode(im.rgb->data(), im.height_px, im.width_px)});
         }
         if (draft::has_negative_tokens(prompt.ids)) {
             const int32_t img_pad =
@@ -1291,15 +1273,18 @@ GenerateStats Qwen38Engine::generate(
             draft::sanitize_tokens(prompt.ids, sanitized_ids, img_pad);
             prompt_ids = sanitized_ids.data();
         }
-        rope_pos_delta_ = static_cast<int64_t>(p) - static_cast<int64_t>(prompt_tokens);
+        rope_pos_delta_ = plan.rope_pos_delta;
         log::info("qwen38: vision prompt images=" + std::to_string(prompt.images.size()) +
-                  " image_tokens=" + std::to_string(image_tokens_total) +
+                  " image_tokens=" + std::to_string(plan.image_tokens) +
                   " mrope_delta=" + std::to_string(rope_pos_delta_));
+    }
+    if (auto* d2 = dynamic_cast<dflash2::DFlash2*>(drafter_.get())) {
+        d2->set_rope_pos_offset(rope_pos_delta_, stream_.get());
     }
 
     const bool constraint_active =
         sampling.constraint != nullptr && sampling.constraint->is_active();
-    const bool want_spec = (drafter_ != nullptr || native_mtp_) && prompt.images.empty() &&
+    const bool want_spec = (drafter_ != nullptr || native_mtp_) &&
                            sampling.temperature <= 0.0f && sampling.forced.empty() &&
                            !constraint_active && !sampling.has_logit_modifiers() &&
                            std::getenv("QWEN38_NO_SPEC") == nullptr;
@@ -1497,9 +1482,21 @@ GenerateStats Qwen38Engine::generate(
                                        cudaMemcpyHostToDevice, stream_.get()));
             mrope_dev = static_cast<const int32_t*>(mrope_dev_buf.data());
             if (row_out > 0) vis_ptr = static_cast<const __nv_bfloat16*>(vis_stage.data());
+            uint16_t* const tap_ptr =
+                want_spec ? static_cast<uint16_t*>(taps_prompt_dev_.data()) : nullptr;
             forward(static_cast<const int32_t*>(dev_tokens_.data()), n, off,
-                    off + n == prompt_tokens, n - 1, false, nullptr, nullptr, false, mrope_dev,
+                    off + n == prompt_tokens, n - 1, false, tap_ptr, nullptr, false, mrope_dev,
                     vis_ptr, vis_rows_host.data(), static_cast<int>(vis_rows_host.size()));
+            if (want_spec) {
+                if (drafter_ != nullptr) {
+                    if (std::getenv("QWEN38_SKIP_TAPS") == nullptr) {
+                        drafter_->note_prompt(std::span<const int32_t>(prompt_ids + off, n),
+                                              tap_ptr, off, stream_.get());
+                    }
+                } else {
+                    mtp_note_prompt(prompt_ids + off, n, tap_ptr, off);
+                }
+            }
             if (vis_ptr != nullptr) cuda::sync_setup(stream_.get());
             trace("prefill vision chunk done");
         } else if (want_spec) {
@@ -1577,8 +1574,13 @@ GenerateStats Qwen38Engine::generate(
                             static_cast<float*>(verify_logits_.data()), true);
                 } else {
                     *reinterpret_cast<int64_t*>(pos_host_.data()) = static_cast<int64_t>(round_pos);
+                    *reinterpret_cast<int64_t*>(rope_pos_host_.data()) =
+                        static_cast<int64_t>(round_pos) + rope_pos_delta_;
                     CUDA_CHECK(cudaMemcpyAsync(dev_pos_.data(), pos_host_.data(), sizeof(int64_t),
                                                cudaMemcpyHostToDevice, stream_.get()));
+                    CUDA_CHECK(cudaMemcpyAsync(dev_rope_pos_.data(), rope_pos_host_.data(),
+                                               sizeof(int64_t), cudaMemcpyHostToDevice,
+                                               stream_.get()));
                     forward(static_cast<const int32_t*>(dev_tokens_.data()), m, 0, false, -1, true,
                             static_cast<uint16_t*>(taps_verify_dev_.data()),
                             static_cast<float*>(verify_logits_.data()), true);
@@ -1591,7 +1593,11 @@ GenerateStats Qwen38Engine::generate(
                 return;
             }
             *reinterpret_cast<int64_t*>(pos_host_.data()) = static_cast<int64_t>(round_pos);
+            *reinterpret_cast<int64_t*>(rope_pos_host_.data()) =
+                static_cast<int64_t>(round_pos) + rope_pos_delta_;
             CUDA_CHECK(cudaMemcpyAsync(dev_pos_.data(), pos_host_.data(), sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, stream_.get()));
+            CUDA_CHECK(cudaMemcpyAsync(dev_rope_pos_.data(), rope_pos_host_.data(), sizeof(int64_t),
                                        cudaMemcpyHostToDevice, stream_.get()));
             if (spec_verify_graph_[static_cast<std::size_t>(m)] != nullptr) {
                 CUDA_CHECK(cudaGraphLaunch(spec_verify_graph_[static_cast<std::size_t>(m)],
@@ -2081,16 +2087,20 @@ GenerateStats Qwen38Engine::generate(
         }
         *reinterpret_cast<int32_t*>(tok_feed_host_.data()) = tok;
         *reinterpret_cast<int64_t*>(pos_host_.data()) = pos;
+        *reinterpret_cast<int64_t*>(rope_pos_host_.data()) =
+            static_cast<int64_t>(pos) + rope_pos_delta_;
         CUDA_CHECK(cudaMemcpyAsync(dev_tokens_.data(), tok_feed_host_.data(), sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_.get()));
         CUDA_CHECK(cudaMemcpyAsync(dev_pos_.data(), pos_host_.data(), sizeof(int64_t),
+                                   cudaMemcpyHostToDevice, stream_.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dev_rope_pos_.data(), rope_pos_host_.data(), sizeof(int64_t),
                                    cudaMemcpyHostToDevice, stream_.get()));
         if (tt.on && !tt.armed) {
             tt.armed = true;
             tt.last = std::chrono::steady_clock::now();
             (void)cudaEventRecord(tt.a, stream_.get());
         }
-        const bool graph_usable = graph_enabled_ && rope_pos_delta_ == 0;
+        const bool graph_usable = graph_enabled_;
         if (graph_usable && graph_ready_) {
             CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream_.get()));
         } else if (graph_usable && decode_warm_) {

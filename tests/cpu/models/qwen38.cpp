@@ -1,4 +1,5 @@
 #include "models/qwen38/prompt.h"
+#include "models/qwen38/vision_prompt.h"
 #include "test_chat_format.h"
 #include "test_support.h"
 
@@ -108,10 +109,85 @@ void test_fallback_template_accepts_policy_outputs() {
     SEPPIA_TEST_CHECK(text.find("Reasoning effort is set to xhigh.") != std::string::npos);
 }
 
+void test_vision_prompt_mrope_single_and_two_images() {
+    // Single 64x64 image (2x2 merged grid = 4 tokens) at token 3 of a 10-token prompt.
+    {
+        const auto plan = models::qwen38::plan_vision_prompt(
+            10, {{3, 64, 64}});
+        SEPPIA_TEST_CHECK(plan.images.size() == 1);
+        SEPPIA_TEST_CHECK(plan.images[0].nx == 2 && plan.images[0].ny == 2);
+        SEPPIA_TEST_CHECK(plan.images[0].n_tokens == 4);
+        SEPPIA_TEST_CHECK(plan.image_tokens == 4);
+        SEPPIA_TEST_CHECK(plan.rope_pos_delta == -2);
+        const std::vector<int32_t> expected = {
+            // text tokens 0..2
+            0, 0, 0, 1, 1, 1, 2, 2, 2,
+            // image tokens 3..6: [p, p + j/nx, p + j%nx] with p=3
+            3, 3, 3, 3, 3, 4, 3, 4, 3, 3, 4, 4,
+            // text tokens 7..9 continue from p=5
+            5, 5, 5, 6, 6, 6, 7, 7, 7,
+        };
+        SEPPIA_TEST_CHECK(plan.mrope_thw == expected);
+
+        // Chunk boundaries split the image and the trailing text.
+        const auto c0 = models::qwen38::vision_chunk_rows(plan, 0, 4);  // tokens 0..3
+        const auto c1 = models::qwen38::vision_chunk_rows(plan, 4, 3);  // tokens 4..6
+        const auto c2 = models::qwen38::vision_chunk_rows(plan, 7, 3);  // tokens 7..9
+        SEPPIA_TEST_CHECK(c0 == std::vector<int32_t>({3}));
+        SEPPIA_TEST_CHECK(c1 == std::vector<int32_t>({0, 1, 2}));
+        SEPPIA_TEST_CHECK(c2.empty());
+    }
+
+    // Two images: 64x64 at token 2 (4 tokens) and 32x64 at token 8 (nx=1, ny=2 -> 2 tokens).
+    {
+        const auto plan = models::qwen38::plan_vision_prompt(
+            14, {{2, 64, 64}, {8, 32, 64}});
+        SEPPIA_TEST_CHECK(plan.images.size() == 2);
+        SEPPIA_TEST_CHECK(plan.images[0].token_pos == 2 && plan.images[0].token_end == 6);
+        SEPPIA_TEST_CHECK(plan.images[1].token_pos == 8 && plan.images[1].token_end == 10);
+        SEPPIA_TEST_CHECK(plan.images[1].nx == 1 && plan.images[1].ny == 2);
+        SEPPIA_TEST_CHECK(plan.image_tokens == 6);
+        const std::vector<int32_t> expected = {
+            0, 0, 0, 1, 1, 1,
+            // image 1 at p=2, nx=2
+            2, 2, 2, 2, 2, 3, 2, 3, 2, 2, 3, 3,
+            // text tokens 6..7 after cursor += max(2,2) -> p=4,5
+            4, 4, 4, 5, 5, 5,
+            // image 2 at p=6, nx=1, ny=2; cursor += 2 -> 8
+            6, 6, 6, 6, 7, 6,
+            // text tokens 10..13
+            8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 11,
+        };
+        SEPPIA_TEST_CHECK(plan.mrope_thw == expected);
+        SEPPIA_TEST_CHECK(plan.rope_pos_delta == -2);
+        SEPPIA_TEST_CHECK(models::qwen38::vision_chunk_rows(plan, 0, 5) ==
+                           std::vector<int32_t>({2, 3, 4}));
+        SEPPIA_TEST_CHECK(models::qwen38::vision_chunk_rows(plan, 5, 7) ==
+                           std::vector<int32_t>({0, 3, 4}));
+        SEPPIA_TEST_CHECK(models::qwen38::vision_chunk_rows(plan, 12, 2).empty());
+    }
+
+    bool threw = false;
+    try {
+        (void)models::qwen38::plan_vision_prompt(10, {{3, 64, 64}, {5, 64, 64}});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    SEPPIA_TEST_CHECK(threw);
+    threw = false;
+    try {
+        (void)models::qwen38::plan_vision_prompt(10, {{8, 64, 64}});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    SEPPIA_TEST_CHECK(threw);
+}
+
 }  // namespace
 
 int main() {
     test_effort_policy_and_strict_template();
     test_fallback_template_accepts_policy_outputs();
+    test_vision_prompt_mrope_single_and_two_images();
     return 0;
 }
