@@ -58,6 +58,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         inner_.set_sampling(top_k, top_p);
     }
 
+    void set_rope_pos_offset(int64_t offset, Stream stream) override {
+        inner_.set_rope_pos_offset(offset, stream);
+    }
+
     std::optional<draft::SuffixMatch> lookup_override(float temperature) const noexcept {
         if (temperature <= 0.0f) return strong_suffix_match(0.0f);
         const draft::SuffixMatch m =

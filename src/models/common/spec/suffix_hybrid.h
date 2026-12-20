@@ -45,6 +45,10 @@ class SuffixHybridMixin : public Base {
         inner_.set_suffix_hint(match_len, tokens);
     }
 
+    void append_suffix_tokens(int start_pos, std::span<const int32_t> tokens) override {
+        if (!tokens.empty()) solo_suffix().append(start_pos, tokens);
+    }
+
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
         return draft::lookup_wide_suffix(solo_suffix(), aimd_, wide_max_tokens_, out_tokens,

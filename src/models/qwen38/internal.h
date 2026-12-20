@@ -10,6 +10,7 @@
 #include "models/common/model.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/draft_io.h"
+#include "models/common/spec/suffix.h"
 #include "models/common/vision/vit_merger.h"
 #include "models/qwen38/arch.h"
 #include "models/qwen38/dense_linear.h"
@@ -37,6 +38,8 @@
 #include <vector>
 
 namespace seppia::models::qwen38 {
+
+inline constexpr int k_wide_verify_rows = 128;
 
 struct GdnWeights {
     weights::Dense qkv{};
@@ -145,12 +148,13 @@ class Qwen38Engine final : public Engine {
                  float* all_logits = nullptr, bool spec_verify = false,
                  const int32_t* mrope_thw_dev = nullptr,
                  const __nv_bfloat16* vis_embeds_dev = nullptr,
-                 const int32_t* vis_rows = nullptr, int vis_count = 0);
+                 const int32_t* vis_rows = nullptr, int vis_count = 0,
+                 uint16_t* final_hidden_dev = nullptr);
     void forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tokens, int pos0,
                      bool want_logits, int logits_row, bool pos_dev_mode, uint16_t* taps,
                      float* all_logits, bool spec_verify, const int32_t* mrope_thw_dev = nullptr,
                      const __nv_bfloat16* vis_embeds_dev = nullptr, const int32_t* vis_rows = nullptr,
-                     int vis_count = 0);
+                     int vis_count = 0, uint16_t* final_hidden_dev = nullptr);
     std::size_t measure_prefill_arena_bytes(int chunk_tokens, int kv_limit);
     void gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int tokens,
                    nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> out,
@@ -177,7 +181,7 @@ class Qwen38Engine final : public Engine {
     void mtp_note_prompt(const int32_t* tokens, int n, const uint16_t* taps, int start_pos);
     void mtp_propose(int32_t anchor_token, int token_pos);
     void mtp_advance(const int32_t* committed_tokens, int keep_rows,
-                     const uint16_t* verified_taps);
+                     const uint16_t* verified_taps, bool adapt);
     void mtp_draft_recursive(int32_t first_draft, int start_hidden_slot);
     void mtp_reset();
 
@@ -270,14 +274,20 @@ class Qwen38Engine final : public Engine {
 
     // Optional DFlash2 speculative decoding state (draft block verification).
     std::unique_ptr<draft::Drafter> drafter_;
+    bool wide_suffix_enabled_ = false;
     int num_taps_ = 0;
     std::array<int, k_layers> tap_slot_{};
     cuda::DeviceBuffer taps_prompt_dev_;
     cuda::DeviceBuffer taps_verify_dev_;
     cuda::DeviceBuffer verify_logits_;
+    cuda::DeviceBuffer verify_hidden_dev_;
     cuda::DeviceBuffer gdn_stash_qkv_;
     cuda::DeviceBuffer gdn_stash_a_;
     cuda::DeviceBuffer gdn_stash_b_;
+    cuda::PinnedHost wide_gdn_stash_qkv_;
+    cuda::PinnedHost wide_gdn_stash_a_;
+    cuda::PinnedHost wide_gdn_stash_b_;
+    cuda::DeviceBuffer wide_gdn_commit_stash_;
     cuda::DeviceBuffer gdn_commit_tmp_;
     cuda::PinnedHost spec_count_host_;
     cuda::PinnedHost spec_tokens_host_;
@@ -315,6 +325,11 @@ class Qwen38Engine final : public Engine {
     int mtp_shortlist_cursor_ = 0;
     std::vector<int32_t> mtp_shortlist_host_;
     cuda::DeviceBuffer mtp_shortlist_dev_;
+    bool mtp_suffix_enabled_ = false;
+    int mtp_suffix_max_tokens_ = 7;
+    int mtp_suffix_wide_max_tokens_ = 0;
+    std::unique_ptr<draft::SuffixIndex> mtp_suffix_;
+    draft::SuffixAimd mtp_suffix_aimd_{};
 };
 
 std::unique_ptr<Engine> open_engine(const Options& options);

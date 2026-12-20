@@ -187,20 +187,45 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
         // Stash raw projections so the accepted prefix can be replayed into the GDN state
         // after verification without touching the live state during the batched pass.
         const int gi = gdn_i;
-        const std::size_t qkv_stride = static_cast<std::size_t>(8) * qkv_dim;
-        const std::size_t ba_stride = static_cast<std::size_t>(8) * v_heads;
-        auto* stash_q = static_cast<__nv_bfloat16*>(gdn_stash_qkv_.data()) + gi * qkv_stride;
-        auto* stash_a = static_cast<__nv_bfloat16*>(gdn_stash_a_.data()) + gi * ba_stride;
-        auto* stash_b = static_cast<__nv_bfloat16*>(gdn_stash_b_.data()) + gi * ba_stride;
-        CUDA_CHECK(cudaMemcpyAsync(stash_q, qkv.data,
-                                   static_cast<std::size_t>(tokens) * qkv_dim * sizeof(uint16_t),
-                                   cudaMemcpyDeviceToDevice, c.stream));
-        CUDA_CHECK(cudaMemcpyAsync(stash_a, a.data,
-                                   static_cast<std::size_t>(tokens) * v_heads * sizeof(uint16_t),
-                                   cudaMemcpyDeviceToDevice, c.stream));
-        CUDA_CHECK(cudaMemcpyAsync(stash_b, b.data,
-                                   static_cast<std::size_t>(tokens) * v_heads * sizeof(uint16_t),
-                                   cudaMemcpyDeviceToDevice, c.stream));
+        if (tokens <= 8) {
+            const std::size_t qkv_stride = static_cast<std::size_t>(8) * qkv_dim;
+            const std::size_t ba_stride = static_cast<std::size_t>(8) * v_heads;
+            auto* stash_q =
+                static_cast<__nv_bfloat16*>(gdn_stash_qkv_.data()) + gi * qkv_stride;
+            auto* stash_a = static_cast<__nv_bfloat16*>(gdn_stash_a_.data()) + gi * ba_stride;
+            auto* stash_b = static_cast<__nv_bfloat16*>(gdn_stash_b_.data()) + gi * ba_stride;
+            CUDA_CHECK(cudaMemcpyAsync(stash_q, qkv.data,
+                                       static_cast<std::size_t>(tokens) * qkv_dim * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToDevice, c.stream));
+            CUDA_CHECK(cudaMemcpyAsync(stash_a, a.data,
+                                       static_cast<std::size_t>(tokens) * v_heads * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToDevice, c.stream));
+            CUDA_CHECK(cudaMemcpyAsync(stash_b, b.data,
+                                       static_cast<std::size_t>(tokens) * v_heads * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToDevice, c.stream));
+        } else {
+            SEPPIA_CHECK(wide_suffix_enabled_ && wide_gdn_stash_qkv_.data() != nullptr,
+                         "qwen38: wide verify requires host GDN stash");
+            const std::size_t qkv_stride =
+                static_cast<std::size_t>(k_wide_verify_rows) * qkv_dim;
+            const std::size_t ba_stride =
+                static_cast<std::size_t>(k_wide_verify_rows) * v_heads;
+            auto* stash_q =
+                reinterpret_cast<__nv_bfloat16*>(wide_gdn_stash_qkv_.data()) + gi * qkv_stride;
+            auto* stash_a =
+                reinterpret_cast<__nv_bfloat16*>(wide_gdn_stash_a_.data()) + gi * ba_stride;
+            auto* stash_b =
+                reinterpret_cast<__nv_bfloat16*>(wide_gdn_stash_b_.data()) + gi * ba_stride;
+            CUDA_CHECK(cudaMemcpyAsync(stash_q, qkv.data,
+                                       static_cast<std::size_t>(tokens) * qkv_dim * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost, c.stream));
+            CUDA_CHECK(cudaMemcpyAsync(stash_a, a.data,
+                                       static_cast<std::size_t>(tokens) * v_heads * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost, c.stream));
+            CUDA_CHECK(cudaMemcpyAsync(stash_b, b.data,
+                                       static_cast<std::size_t>(tokens) * v_heads * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost, c.stream));
+        }
     }
 
     auto core = c.alloc<__nv_bfloat16>(tokens, val_dim);
@@ -284,8 +309,8 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
             auto ws = ws_bytes > 0 ? c.alloc_ws(ws_bytes) : nn::Workspace{};
             if (!c.is_measuring()) {
                 kernels::gdn::prefill(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, g.data,
-                                      beta.data, rec_state, rec_state, core.data, tokens, c.stream,
-                                      ws.data, ws.bytes);
+                                      beta.data, rec_state, verify ? nullptr : rec_state, core.data,
+                                      tokens, c.stream, ws.data, ws.bytes);
             }
             prof_end(kProfGdnScan, c.stream);
         }
@@ -733,19 +758,20 @@ void Qwen38Engine::forward(const int32_t* token_ids_dev, int tokens, int pos0, b
                            int logits_row, bool pos_dev_mode, uint16_t* taps, float* all_logits,
                            bool spec_verify, const int32_t* mrope_thw_dev,
                            const __nv_bfloat16* vis_embeds_dev, const int32_t* vis_rows,
-                           int vis_count) {
+                           int vis_count, uint16_t* final_hidden_dev) {
     nn::Ctx c = nn::Ctx::over(tokens == 1 ? decode_arena_.data() : prefill_arena_.data(),
                               tokens == 1 ? decode_arena_.bytes() : prefill_arena_.bytes(),
                               stream_.get());
     forward_ctx(c, token_ids_dev, tokens, pos0, want_logits, logits_row, pos_dev_mode, taps,
-                all_logits, spec_verify, mrope_thw_dev, vis_embeds_dev, vis_rows, vis_count);
+                all_logits, spec_verify, mrope_thw_dev, vis_embeds_dev, vis_rows, vis_count,
+                final_hidden_dev);
 }
 
 void Qwen38Engine::forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tokens, int pos0,
                                bool want_logits, int logits_row, bool pos_dev_mode, uint16_t* taps,
                                float* all_logits, bool spec_verify, const int32_t* mrope_thw_dev,
                                const __nv_bfloat16* vis_embeds_dev, const int32_t* vis_rows,
-                               int vis_count) {
+                               int vis_count, uint16_t* final_hidden_dev) {
     const int hidden = model_.hidden;
     const int layers = model_.num_layers;
     auto s0 = c.scope();
@@ -838,7 +864,7 @@ void Qwen38Engine::forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tok
         }
     }
 
-    if (pos_dev_mode && kv::is_sealed(kv_fmt_) && !c.is_measuring()) {
+    if (pos_dev_mode && kv::is_sealed(kv_fmt_) && !c.is_measuring() && tokens <= 8) {
         // Device-position decode (CUDA graph replay): pack only refreshed the tail ring; seal the
         // newly matured block rows here using the device-side position buffer.
         seal_step_all_layers(tokens, c.stream);
@@ -864,6 +890,11 @@ void Qwen38Engine::forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tok
         hn.data = hn_rot.data;
     }
 
+    if (final_hidden_dev != nullptr && !c.is_measuring()) {
+        CUDA_CHECK(cudaMemcpyAsync(final_hidden_dev, hn.data,
+                                   static_cast<std::size_t>(tokens) * hidden * sizeof(uint16_t),
+                                   cudaMemcpyDeviceToDevice, c.stream));
+    }
     if (all_logits != nullptr) {
         nn::Tensor<const __nv_bfloat16> xa{hn.data, tokens, hidden};
         nn::Tensor<float> logits{all_logits, tokens, model_.vocab_size};
@@ -947,7 +978,7 @@ void Qwen38Engine::seal_step_all_layers(int m, cudaStream_t stream) const {
 
 void Qwen38Engine::commit_gdn_state(int keep_rows) {
     if (keep_rows <= 0) return;
-    SEPPIA_CHECK(keep_rows <= 8, "qwen38: invalid GDN commit row count");
+    SEPPIA_CHECK(keep_rows <= k_wide_verify_rows, "qwen38: invalid GDN commit row count");
     const int v_heads = model_.gdn_v_heads;
     const int head_dim = model_.gdn_head_dim;
     const int conv_k = model_.gdn_conv_k;
@@ -957,13 +988,30 @@ void Qwen38Engine::commit_gdn_state(int keep_rows) {
     const int qkv_dim = 2 * key_dim + val_dim;
     auto* tmp = static_cast<std::uint8_t*>(gdn_commit_tmp_.data());
     auto* conv_tmp = reinterpret_cast<__nv_bfloat16*>(tmp);
-    auto* core_tmp = conv_tmp + static_cast<std::size_t>(8) * static_cast<std::size_t>(qkv_dim);
-    auto* g_tmp = reinterpret_cast<float*>(core_tmp +
-                                           static_cast<std::size_t>(8) * static_cast<std::size_t>(val_dim));
-    auto* beta_tmp = g_tmp + static_cast<std::size_t>(8) * static_cast<std::size_t>(v_heads);
+    auto* core_tmp =
+        conv_tmp + static_cast<std::size_t>(k_wide_verify_rows) * static_cast<std::size_t>(qkv_dim);
+    auto* g_tmp = reinterpret_cast<float*>(
+        core_tmp +
+        static_cast<std::size_t>(k_wide_verify_rows) * static_cast<std::size_t>(val_dim));
+    auto* beta_tmp =
+        g_tmp + static_cast<std::size_t>(k_wide_verify_rows) * static_cast<std::size_t>(v_heads);
     const auto* stash_qkv = static_cast<const __nv_bfloat16*>(gdn_stash_qkv_.data());
     const auto* stash_a = static_cast<const __nv_bfloat16*>(gdn_stash_a_.data());
     const auto* stash_b = static_cast<const __nv_bfloat16*>(gdn_stash_b_.data());
+    const auto* host_qkv =
+        reinterpret_cast<const __nv_bfloat16*>(wide_gdn_stash_qkv_.data());
+    const auto* host_a = reinterpret_cast<const __nv_bfloat16*>(wide_gdn_stash_a_.data());
+    const auto* host_b = reinterpret_cast<const __nv_bfloat16*>(wide_gdn_stash_b_.data());
+    __nv_bfloat16* dev_wide_qkv = nullptr;
+    __nv_bfloat16* dev_wide_a = nullptr;
+    __nv_bfloat16* dev_wide_b = nullptr;
+    if (keep_rows > 8) {
+        SEPPIA_CHECK(wide_gdn_commit_stash_.data() != nullptr,
+                     "qwen38: wide GDN commit scratch missing");
+        dev_wide_qkv = static_cast<__nv_bfloat16*>(wide_gdn_commit_stash_.data());
+        dev_wide_a = dev_wide_qkv + static_cast<std::size_t>(k_wide_verify_rows) * qkv_dim;
+        dev_wide_b = dev_wide_a + static_cast<std::size_t>(k_wide_verify_rows) * v_heads;
+    }
     const kernels::gdn::Shape shape{
         .k_heads = k_heads,
         .v_heads = v_heads,
@@ -980,12 +1028,32 @@ void Qwen38Engine::commit_gdn_state(int keep_rows) {
         const int gi = gdn_idx(il);
         kernels::gdn::Shape sh = shape;
         sh.head_map = lw.gdn.head_map;
-        const __nv_bfloat16* raw_qkv =
-            stash_qkv + static_cast<std::size_t>(gi) * 8u * static_cast<std::size_t>(qkv_dim);
-        const __nv_bfloat16* raw_a =
-            stash_a + static_cast<std::size_t>(gi) * 8u * static_cast<std::size_t>(v_heads);
-        const __nv_bfloat16* raw_b =
-            stash_b + static_cast<std::size_t>(gi) * 8u * static_cast<std::size_t>(v_heads);
+        const __nv_bfloat16* raw_qkv = nullptr;
+        const __nv_bfloat16* raw_a = nullptr;
+        const __nv_bfloat16* raw_b = nullptr;
+        if (keep_rows <= 8) {
+            raw_qkv = stash_qkv + static_cast<std::size_t>(gi) * 8u * qkv_dim;
+            raw_a = stash_a + static_cast<std::size_t>(gi) * 8u * v_heads;
+            raw_b = stash_b + static_cast<std::size_t>(gi) * 8u * v_heads;
+        } else {
+            const std::size_t qkv_stride = static_cast<std::size_t>(k_wide_verify_rows) * qkv_dim;
+            const std::size_t ba_stride = static_cast<std::size_t>(k_wide_verify_rows) * v_heads;
+            CUDA_CHECK(cudaMemcpyAsync(dev_wide_qkv, host_qkv + gi * qkv_stride,
+                                       static_cast<std::size_t>(keep_rows) * qkv_dim *
+                                           sizeof(uint16_t),
+                                       cudaMemcpyHostToDevice, stream_.get()));
+            CUDA_CHECK(cudaMemcpyAsync(dev_wide_a, host_a + gi * ba_stride,
+                                       static_cast<std::size_t>(keep_rows) * v_heads *
+                                           sizeof(uint16_t),
+                                       cudaMemcpyHostToDevice, stream_.get()));
+            CUDA_CHECK(cudaMemcpyAsync(dev_wide_b, host_b + gi * ba_stride,
+                                       static_cast<std::size_t>(keep_rows) * v_heads *
+                                           sizeof(uint16_t),
+                                       cudaMemcpyHostToDevice, stream_.get()));
+            raw_qkv = dev_wide_qkv;
+            raw_a = dev_wide_a;
+            raw_b = dev_wide_b;
+        }
         float* const conv_state = gdn_conv_[static_cast<std::size_t>(gi)];
         float* const rec_state = gdn_rec_[static_cast<std::size_t>(gi)];
         kernels::gdn::conv1d_silu_strided(raw_qkv, qkv_dim, lw.gdn.conv_w, conv_state, conv_state,

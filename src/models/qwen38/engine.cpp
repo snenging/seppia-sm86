@@ -188,11 +188,12 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     if (!drafter_path.empty()) {
         draft::Settings ds = options.drafter;
         ds.weights_path = drafter_path;
-        ds.has_dflash2_suffix = false;
+        ds.has_dflash2_suffix = options.drafter.has_dflash2_suffix;
         // Offer the full draft block (block_size - 1) every round instead of pruning by the
         // generic step-cost heuristic: verification is a single batched weight pass here.
         ds.min_confidence = 0.0f;
         ds.min_confidence_explicit = true;
+        if (ds.has_dflash2_suffix && ds.max_tokens == 7) ds.max_tokens_explicit = false;
         if (options.overrides.draft.has_value()) {
             ds.weight_format = *options.overrides.draft;
         } else {
@@ -213,8 +214,12 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         draft_ctx = std::max(draft_ctx, 4096);
         const bool draft_graphs =
             options.use_cuda_graphs && std::getenv("QWEN38_NO_DRAFT_GRAPH") == nullptr;
-        drafter_ = dflash2::make_dflash2(ds, facts_, draft_graphs, options.model_path, shared,
-                                         draft_ctx, stream_.get());
+        drafter_ = ds.has_dflash2_suffix
+                       ? dflash2::make_hybrid_dflash2(ds, facts_, draft_graphs, options.model_path,
+                                                      shared, draft_ctx, stream_.get())
+                       : dflash2::make_dflash2(ds, facts_, draft_graphs, options.model_path,
+                                               shared, draft_ctx, stream_.get());
+        wide_suffix_enabled_ = ds.has_dflash2_suffix;
         const std::span<const int> req_layers = drafter_->requested_tap_layers();
         SEPPIA_CHECK(!req_layers.empty() && req_layers.size() <= 16,
                      "qwen38: unsupported DFlash2 tap layer list");
@@ -234,7 +239,8 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
                 tl += std::to_string(req_layers[static_cast<std::size_t>(i)]) + " ";
             log::info("qwen38: DFlash2 drafter loaded (" + std::to_string(num_taps_) +
                       " tap layers [" + tl + "], block=" +
-                      std::to_string(drafter_->max_tokens() + 1) + ")");
+                      std::to_string(drafter_->max_tokens() + 1) +
+                      (wide_suffix_enabled_ ? ", suffix=hybrid" : ", suffix=off") + ")");
         }
     }
 
@@ -255,8 +261,27 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
             mtp_draft_limit_ = mtp_draft_max_;
             num_taps_ = 1;
             tap_slot_.fill(-1);
+            bool mtp_suffix = true;
+            if (const char* e = std::getenv("SEPPIA_MTP_SUFFIX");
+                e != nullptr && e[0] != '\0') {
+                mtp_suffix = !(e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' ||
+                               e[0] == 'F');
+            }
+            mtp_suffix_enabled_ = mtp_suffix;
+            if (mtp_suffix_enabled_) {
+                mtp_suffix_max_tokens_ = mtp_draft_max_;
+                const bool narrow_only =
+                    options.drafter.max_tokens_explicit && mtp_draft_max_ < 7;
+                mtp_suffix_wide_max_tokens_ =
+                    narrow_only ? mtp_draft_max_ : draft::k_suffix_wide_max_tokens;
+                if (mtp_suffix_wide_max_tokens_ >= 15) wide_suffix_enabled_ = true;
+            }
             log::info("qwen38: native MTP drafter loaded (block=1, drafts=" +
-                      std::to_string(mtp_draft_max_) + ")");
+                      std::to_string(mtp_draft_max_) +
+                      (mtp_suffix_enabled_
+                           ? (wide_suffix_enabled_ ? ", suffix=hybrid" : ", suffix=narrow")
+                           : ", suffix=off") +
+                      ")");
         }
     }
 
@@ -322,7 +347,10 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         return static_cast<std::size_t>(chunk) * static_cast<std::size_t>(num_taps_) *
                static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
     };
-    const std::size_t spec_extra = (drafter_ || native_mtp_) ? (std::size_t{20} << 20) : 0;
+    const std::size_t spec_extra =
+        (drafter_ || native_mtp_)
+            ? (wide_suffix_enabled_ ? (std::size_t{32} << 20) : (std::size_t{20} << 20))
+            : 0;
 
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -348,6 +376,14 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     }
     SEPPIA_CHECK(max_ctx_ >= 64, "qwen38: insufficient free VRAM for KV cache (fit " +
                                      std::to_string(max_ctx_) + " tokens)");
+    if (mtp_suffix_enabled_) {
+        const int suffix_cap = std::max(max_ctx_, draft::k_suffix_hist_cap);
+        mtp_suffix_ = std::make_unique<draft::SuffixIndex>(suffix_cap);
+        if (options.drafter.suffix_corpus_path.has_value()) {
+            mtp_suffix_->load_corpus(*options.drafter.suffix_corpus_path);
+        }
+        mtp_suffix_aimd_.reset();
+    }
 
     const std::size_t k_bytes = gqa_visit_bytes(kv_fmt_, max_ctx_, model_, 0);
     const std::size_t v_bytes = gqa_visit_bytes(kv_fmt_, max_ctx_, model_, 1);
@@ -420,12 +456,14 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         const std::size_t tap_row_bytes = static_cast<std::size_t>(num_taps_) *
                                           static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
         taps_prompt_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(prefill_chunk_) * tap_row_bytes);
-        taps_verify_dev_ = cuda::DeviceBuffer(8 * tap_row_bytes);
+        const int verify_rows = wide_suffix_enabled_ ? k_wide_verify_rows : 8;
+        taps_verify_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(verify_rows) * tap_row_bytes);
         verify_logits_ =
             cuda::DeviceBuffer(static_cast<std::size_t>(8) * model_.vocab_size * sizeof(float));
-        const std::size_t qkv_stride = static_cast<std::size_t>(8) * model_.gdn_k_heads *
-                                       model_.gdn_head_dim * 2;
-        (void)qkv_stride;
+        if (wide_suffix_enabled_) {
+            verify_hidden_dev_ = cuda::DeviceBuffer(
+                static_cast<std::size_t>(k_wide_verify_rows) * model_.hidden * sizeof(uint16_t));
+        }
         const std::size_t gdn_qkv_dim = static_cast<std::size_t>(2 * model_.gdn_k_heads +
                                                                  model_.gdn_v_heads) *
                                          static_cast<std::size_t>(model_.gdn_head_dim);
@@ -436,14 +474,29 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         gdn_stash_b_ = cuda::DeviceBuffer(static_cast<std::size_t>(k_gdn_layers) * 8 *
                                           model_.gdn_v_heads * sizeof(uint16_t));
         gdn_commit_tmp_ = cuda::DeviceBuffer(
-            static_cast<std::size_t>(8) * gdn_qkv_dim * sizeof(uint16_t) +
-            static_cast<std::size_t>(8) * model_.gdn_v_heads * model_.gdn_head_dim *
-                sizeof(uint16_t) +
-            static_cast<std::size_t>(8) * model_.gdn_v_heads * sizeof(float) * 2 + 4096);
-        spec_count_host_ = cuda::PinnedHost(64);
-        spec_tokens_host_ = cuda::PinnedHost(64);
-        spec_argmax_host_ = cuda::PinnedHost(64);
-        spec_batch_host_ = cuda::PinnedHost(64);
+            static_cast<std::size_t>(k_wide_verify_rows) * gdn_qkv_dim * sizeof(uint16_t) +
+            static_cast<std::size_t>(k_wide_verify_rows) * model_.gdn_v_heads *
+                model_.gdn_head_dim * sizeof(uint16_t) +
+            static_cast<std::size_t>(k_wide_verify_rows) * model_.gdn_v_heads * sizeof(float) * 2 +
+            4096);
+        if (wide_suffix_enabled_) {
+            const std::size_t qkv_layer_bytes =
+                static_cast<std::size_t>(k_wide_verify_rows) * gdn_qkv_dim * sizeof(uint16_t);
+            const std::size_t ba_layer_bytes =
+                static_cast<std::size_t>(k_wide_verify_rows) * model_.gdn_v_heads * sizeof(uint16_t);
+            wide_gdn_stash_qkv_ =
+                cuda::PinnedHost(static_cast<std::size_t>(k_gdn_layers) * qkv_layer_bytes);
+            wide_gdn_stash_a_ =
+                cuda::PinnedHost(static_cast<std::size_t>(k_gdn_layers) * ba_layer_bytes);
+            wide_gdn_stash_b_ =
+                cuda::PinnedHost(static_cast<std::size_t>(k_gdn_layers) * ba_layer_bytes);
+            wide_gdn_commit_stash_ =
+                cuda::DeviceBuffer(qkv_layer_bytes + 2 * ba_layer_bytes);
+        }
+        spec_count_host_ = cuda::PinnedHost(1024);
+        spec_tokens_host_ = cuda::PinnedHost(1024);
+        spec_argmax_host_ = cuda::PinnedHost(1024);
+        spec_batch_host_ = cuda::PinnedHost(1024);
     }
     if (native_mtp_) {
         const std::size_t hbytes = static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
@@ -453,7 +506,8 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         mtp_h_buf_a_ = cuda::DeviceBuffer(hbytes);
         mtp_h_buf_b_ = cuda::DeviceBuffer(hbytes);
         mtp_tokens_stage_ = cuda::DeviceBuffer(
-            static_cast<std::size_t>(std::max(prefill_chunk_, 64)) * sizeof(int32_t));
+            static_cast<std::size_t>(std::max({prefill_chunk_, 64, k_wide_verify_rows})) *
+            sizeof(int32_t));
         mtp_argmax_dev_ = cuda::DeviceBuffer(64);
         mtp_argmax_host_ = cuda::PinnedHost(64);
         mtp_shortlist_init();
@@ -1081,11 +1135,18 @@ void Qwen38Engine::mtp_reset() {
     mtp_rounds_ = 0;
     mtp_acc_ema_ = 0.0f;
     mtp_shortlist_active_ = mtp_shortlist_ok_;
+    if (mtp_suffix_) {
+        mtp_suffix_->reset();
+        mtp_suffix_aimd_.reset();
+    }
 }
 
 void Qwen38Engine::mtp_note_prompt(const int32_t* tokens, int n, const uint16_t* taps,
                                    int start_pos) {
     const int hidden = model_.hidden;
+    if (mtp_suffix_ && n > 0) {
+        mtp_suffix_->append(start_pos, std::span<const int32_t>(tokens, static_cast<std::size_t>(n)));
+    }
     auto run_pack = [&](const __nv_bfloat16* hidden_base, const int32_t* token_host, int count,
                         int pos0) {
         constexpr int kMtpChunk = 64;
@@ -1163,11 +1224,12 @@ void Qwen38Engine::mtp_propose(int32_t anchor_token, int token_pos) {
 }
 
 void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
-                               const uint16_t* verified_taps) {
-    SEPPIA_CHECK(keep_rows >= 1 && keep_rows <= 8, "qwen38: invalid MTP advance rows");
+                               const uint16_t* verified_taps, bool adapt) {
+    SEPPIA_CHECK(keep_rows >= 1 && keep_rows <= k_wide_verify_rows,
+                 "qwen38: invalid MTP advance rows");
     const int k_used = mtp_draft_count_;
     const int accepted = keep_rows - 1;
-    if (std::getenv("QWEN38_MTP_ADAPT") == nullptr) {
+    if (adapt && std::getenv("QWEN38_MTP_ADAPT") == nullptr) {
         const int k_probe = std::max(k_used, 1);
         if (mtp_rounds_ == 0) {
             mtp_acc_ema_ = static_cast<float>(accepted);
@@ -1243,10 +1305,20 @@ void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
     CUDA_CHECK(cudaMemcpyAsync(mtp_tokens_stage_.data(), committed_tokens,
                                static_cast<std::size_t>(keep_rows) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_.get()));
+    const int hidden = model_.hidden;
     auto* h0 = reinterpret_cast<__nv_bfloat16*>(mtp_h_buf_a_.data());
-    mtp_forward_batch(reinterpret_cast<const int32_t*>(mtp_tokens_stage_.data()), keep_rows,
-                      mtp_committed_pos_,
-                      reinterpret_cast<const __nv_bfloat16*>(verified_taps), false, h0);
+    auto* htmp = reinterpret_cast<__nv_bfloat16*>(mtp_h_buf_b_.data());
+    const auto* stage = static_cast<const int32_t*>(mtp_tokens_stage_.data());
+    const auto* taps = reinterpret_cast<const __nv_bfloat16*>(verified_taps);
+    // MTP attention decode supports at most 8 rows per call; wide suffix rounds can commit up
+    // to 128 rows, so replay them in sequential chunks of 8 against the MTP KV ring.
+    for (int off = 0; off < keep_rows; off += 8) {
+        const int len = std::min(8, keep_rows - off);
+        __nv_bfloat16* const out =
+            (off + len >= keep_rows) ? h0 : htmp;
+        mtp_forward_batch(stage + off, len, mtp_committed_pos_ + off,
+                          taps + static_cast<std::size_t>(off) * hidden, false, out);
+    }
     mtp_committed_pos_ += keep_rows;
     // Keep the hidden of the last target-processed token for prefix-cache resumes.
     CUDA_CHECK(cudaMemcpyAsync(
@@ -1760,8 +1832,13 @@ GenerateStats Qwen38Engine::generate(
                   " image_tokens=" + std::to_string(plan.image_tokens) +
                   " mrope_delta=" + std::to_string(rope_pos_delta_));
     }
-    if (auto* d2 = dynamic_cast<dflash2::DFlash2*>(drafter_.get())) {
-        d2->set_rope_pos_offset(rope_pos_delta_, stream_.get());
+    if (drafter_) drafter_->set_rope_pos_offset(rope_pos_delta_, stream_.get());
+    if (want_spec && reuse_tokens > 0 && mtp_suffix_) {
+        // Live prefix reuse keeps MTP state, but suffix history may contain the previous
+        // request's uncommitted anchor; rebuild it from the exact cached prefix.
+        mtp_suffix_->reset();
+        mtp_suffix_aimd_.reset();
+        mtp_suffix_->append(0, std::span<const int32_t>(prompt_ids, reuse_tokens));
     }
 
     if (!want_spec && !spec_disabled_for_ram && (drafter_ || native_mtp_)) {
@@ -2119,7 +2196,7 @@ GenerateStats Qwen38Engine::generate(
         auto* const count_host = reinterpret_cast<int32_t*>(spec_count_host_.data());
         auto* const draft_host = reinterpret_cast<int32_t*>(spec_tokens_host_.data());
         auto* const batch_host = reinterpret_cast<int32_t*>(spec_batch_host_.data());
-        auto launch_verify_argmax = [&](int rows) {
+        auto launch_verify_argmax = [&](int rows, int host_offset = 0) {
             nn::Ctx c = nn::Ctx::over(prefill_arena_.data(), prefill_arena_.bytes(), stream_.get());
             auto sc = c.scope();
             const nn::Tensor<const float> lt{
@@ -2130,11 +2207,61 @@ GenerateStats Qwen38Engine::generate(
             vws.counters = static_cast<uint32_t*>(spec_head_counters_.data());
             vws.counter_bytes = spec_head_counters_.bytes();
             sampler.argmax(c, lt, argmax_dev, vocab, vws);
-            CUDA_CHECK(cudaMemcpyAsync(spec_argmax_host_.data(), argmax_dev,
+            CUDA_CHECK(cudaMemcpyAsync(argmax_host + host_offset, argmax_dev,
                                        static_cast<std::size_t>(rows) * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, stream_.get()));
         };
+        auto run_wide_head = [&](int rows) {
+            const int hidden = model_.hidden;
+            const auto* hidden_dev = static_cast<const uint16_t*>(verify_hidden_dev_.data());
+            for (int off = 0; off < rows; off += 8) {
+                const int chunk = std::min(8, rows - off);
+                nn::Ctx c =
+                    nn::Ctx::over(prefill_arena_.data(), prefill_arena_.bytes(), stream_.get());
+                auto sc = c.scope();
+                nn::Tensor<const __nv_bfloat16> xh{
+                    reinterpret_cast<const __nv_bfloat16*>(hidden_dev +
+                                                            static_cast<std::size_t>(off) * hidden),
+                    chunk, hidden};
+                nn::Tensor<float> logits{static_cast<float*>(verify_logits_.data()), chunk, vocab};
+                nn::LmHead head{};
+                head.w = weights_->lm_head;
+                head.facts = &facts_;
+                head.paths = &paths_;
+                head.forward(c, xh, logits);
+                launch_verify_argmax(chunk, off);
+            }
+        };
+        auto run_verify_wide = [&](int m, int round_pos) {
+            SEPPIA_CHECK(wide_suffix_enabled_ && verify_hidden_dev_.data() != nullptr,
+                         "qwen38: wide verify requested without suffix hybrid");
+            forward(static_cast<const int32_t*>(dev_tokens_.data()), m, round_pos, false, -1, false,
+                    static_cast<uint16_t*>(taps_verify_dev_.data()), nullptr, true, nullptr, nullptr,
+                    nullptr, 0, static_cast<uint16_t*>(verify_hidden_dev_.data()));
+            run_wide_head(m);
+            CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+        };
+        auto save_wide_prefix_logits = [&](int row) {
+            const int hidden = model_.hidden;
+            const auto* hidden_dev = static_cast<const uint16_t*>(verify_hidden_dev_.data());
+            nn::Ctx c = nn::Ctx::over(prefill_arena_.data(), prefill_arena_.bytes(), stream_.get());
+            auto sc = c.scope();
+            nn::Tensor<const __nv_bfloat16> xh{
+                reinterpret_cast<const __nv_bfloat16*>(
+                    hidden_dev + static_cast<std::size_t>(row) * hidden),
+                1, hidden};
+            nn::Tensor<float> logits{static_cast<float*>(prefix_logits_.data()), 1, vocab};
+            nn::LmHead head{};
+            head.w = weights_->lm_head;
+            head.facts = &facts_;
+            head.paths = &paths_;
+            head.forward(c, xh, logits);
+        };
         auto run_verify_round = [&](int m, int round_pos) {
+            if (m > 8) {
+                run_verify_wide(m, round_pos);
+                return;
+            }
             auto direct = [&]() {
                 const char* legacy = std::getenv("QWEN38_SPEC_LEGACY_POS");
                 if (legacy != nullptr && legacy[0] == '1') {
@@ -2259,6 +2386,13 @@ GenerateStats Qwen38Engine::generate(
         int64_t dbg_rows_n = 0, dbg_u1 = 0, dbg_in16 = 0, dbg_sel = 0, dbg_u1_j0 = 0,
                 dbg_in16_j0 = 0, dbg_j0_n = 0;
         if (!stop) {
+            if (!native_mtp_ && drafter_) {
+                const int32_t seed_tok = anchor;
+                drafter_->append_suffix_tokens(pos, std::span<const int32_t>(&seed_tok, 1));
+            } else if (native_mtp_ && mtp_suffix_) {
+                const int32_t seed_tok = anchor;
+                mtp_suffix_->append(pos, std::span<const int32_t>(&seed_tok, 1));
+            }
             if (std::getenv("QWEN38_SPEC_DEBUG") != nullptr) {
                 CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
                 std::vector<uint16_t> tv(static_cast<std::size_t>(num_taps_) * 4);
@@ -2344,20 +2478,71 @@ GenerateStats Qwen38Engine::generate(
                     break;
                 }
                 const int round_pos = pos;
-                const int max_k = std::min(
-                    {native_mtp_ ? mtp_draft_count_ : prop.max_tokens,
-                     native_mtp_ ? mtp_draft_max_ : drafter_->max_tokens(), budget - generated - 1,
-                     max_ctx_ - pos - 1});
-                int k_draft = 0;
-                if (max_k > 0) {
-                    if (native_mtp_) {
-                        k_draft = std::min(max_k, mtp_draft_count_);
-                        for (int i = 0; i < k_draft; ++i) {
-                            draft_host[i] = mtp_draft_host_[static_cast<std::size_t>(i)];
+                bool wide_round = false;
+                bool mtp_suffix_used = false;
+                int wide_proposed = 0;
+                int wide_k = 0;
+                const bool dflash_hybrid =
+                    !native_mtp_ && drafter_ && drafter_->kind() == draft::Kind::hybrid;
+                const bool mtp_hybrid = native_mtp_ && mtp_suffix_ != nullptr;
+                if (wide_suffix_enabled_ && (dflash_hybrid || mtp_hybrid)) {
+                    const int rem = std::min({budget - generated - 1, max_ctx_ - pos - 1,
+                                              k_wide_verify_rows - 1});
+                    if (rem >= 15) {
+                        const int n =
+                            mtp_hybrid
+                                ? draft::lookup_wide_suffix(
+                                      *mtp_suffix_, mtp_suffix_aimd_, mtp_suffix_wide_max_tokens_,
+                                      std::span<int32_t>(draft_host, static_cast<std::size_t>(rem)),
+                                      0.0f)
+                                : drafter_->wide_draft_tokens(
+                                      std::span<int32_t>(draft_host, static_cast<std::size_t>(rem)),
+                                      0.0f);
+                        if (std::getenv("QWEN38_SPEC_DEBUG") != nullptr) {
+                            log::info("wide probe pos=" + std::to_string(pos) +
+                                      " n=" + std::to_string(n));
                         }
+                        if (n >= 15) {
+                            wide_proposed = n;
+                            wide_k = std::min(n, rem);
+                            wide_round = true;
+                        }
+                    }
+                }
+                int k_draft = 0;
+                if (wide_round) {
+                    k_draft = wide_k;
+                    if (native_mtp_ && mtp_suffix_) mtp_suffix_used = true;
+                } else {
+                    int suffix_narrow_n = 0;
+                    draft::SuffixMatch suffix_match{};
+                    if (mtp_suffix_) {
+                        suffix_match = mtp_suffix_->lookup(mtp_suffix_max_tokens_);
+                        if (suffix_match.is_strong()) suffix_narrow_n = suffix_match.count;
+                    }
+                    const int cap_rem = std::min(budget - generated - 1, max_ctx_ - pos - 1);
+                    if (suffix_narrow_n > 0 && cap_rem > 0) {
+                        k_draft = std::min(suffix_narrow_n, cap_rem);
+                        for (int i = 0; i < k_draft; ++i) {
+                            draft_host[i] = suffix_match.tokens[static_cast<std::size_t>(i)];
+                        }
+                        mtp_suffix_used = true;
                     } else {
-                        k_draft = models::download_draft_tokens(prop, max_k, count_host, draft_host,
-                                                                stream_.get());
+                        const int max_k = std::min(
+                            {native_mtp_ ? mtp_draft_count_ : prop.max_tokens,
+                             native_mtp_ ? mtp_draft_max_ : drafter_->max_tokens(),
+                             budget - generated - 1, max_ctx_ - pos - 1});
+                        if (max_k > 0) {
+                            if (native_mtp_) {
+                                k_draft = std::min(max_k, mtp_draft_count_);
+                                for (int i = 0; i < k_draft; ++i) {
+                                    draft_host[i] = mtp_draft_host_[static_cast<std::size_t>(i)];
+                                }
+                            } else {
+                                k_draft = models::download_draft_tokens(
+                                    prop, max_k, count_host, draft_host, stream_.get());
+                            }
+                        }
                     }
                 }
                 if (k_draft <= 0) {
@@ -2383,7 +2568,12 @@ GenerateStats Qwen38Engine::generate(
                         const int32_t vt[1] = {next_tok};
                         if (native_mtp_) {
                             mtp_advance(vt, 1,
-                                        static_cast<const uint16_t*>(taps_verify_dev_.data()));
+                                        static_cast<const uint16_t*>(taps_verify_dev_.data()),
+                                        !mtp_suffix_used);
+                            if (mtp_suffix_) {
+                                mtp_suffix_->append(
+                                    round_pos + 1, std::span<const int32_t>(vt, 1));
+                            }
                         } else {
                             prop = drafter_->advance(
                                 std::span<const int32_t>(vt, 1), nullptr,
@@ -2484,33 +2674,41 @@ GenerateStats Qwen38Engine::generate(
                 const bool spec_pair_was_synced = spec_cache_synced;
                 spec_cache_synced = false;
                 for (int i = 0; i < keep_rows; ++i) state_tokens.push_back(batch_host[i]);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    prefix_logits_.data(),
-                    static_cast<const float*>(verify_logits_.data()) +
-                        static_cast<std::size_t>(keep_rows - 1) * static_cast<std::size_t>(vocab),
-                    static_cast<std::size_t>(vocab) * sizeof(float),
-                    cudaMemcpyDeviceToDevice, stream_.get()));
-                const int32_t committed[8] = {
-                    accepted > 0 ? draft_host[0] : next_tok,
-                    accepted > 1 ? draft_host[1] : next_tok,
-                    accepted > 2 ? draft_host[2] : next_tok,
-                    accepted > 3 ? draft_host[3] : next_tok,
-                    accepted > 4 ? draft_host[4] : next_tok,
-                    accepted > 5 ? draft_host[5] : next_tok,
-                    accepted > 6 ? draft_host[6] : next_tok,
-                    next_tok,
-                };
+                if (wide_round) {
+                    save_wide_prefix_logits(accepted);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        prefix_logits_.data(),
+                        static_cast<const float*>(verify_logits_.data()) +
+                            static_cast<std::size_t>(keep_rows - 1) * static_cast<std::size_t>(vocab),
+                        static_cast<std::size_t>(vocab) * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream_.get()));
+                }
+                std::array<int32_t, k_wide_verify_rows> committed{};
+                for (int i = 0; i < accepted; ++i) committed[static_cast<std::size_t>(i)] = draft_host[i];
+                committed[static_cast<std::size_t>(accepted)] = next_tok;
                 pos = round_pos + keep_rows;
                 anchor = next_tok;
                 if (!cancel.is_requested()) {
                     if (native_mtp_) {
-                        mtp_advance(committed, accepted + 1,
-                                    static_cast<const uint16_t*>(taps_verify_dev_.data()));
+                        mtp_advance(committed.data(), accepted + 1,
+                                    static_cast<const uint16_t*>(taps_verify_dev_.data()),
+                                    !mtp_suffix_used);
+                        if (mtp_suffix_) {
+                            mtp_suffix_->append(
+                                round_pos + 1,
+                                std::span<const int32_t>(committed.data(),
+                                                         static_cast<std::size_t>(accepted + 1)));
+                            if (wide_round) {
+                                mtp_suffix_aimd_.on_round(wide_proposed, accepted);
+                            }
+                        }
                     } else {
                         prop = drafter_->advance(
-                            std::span<const int32_t>(committed, accepted + 1), nullptr,
+                            std::span<const int32_t>(committed.data(), accepted + 1), nullptr,
                             static_cast<const uint16_t*>(taps_verify_dev_.data()), round_pos + 1,
                             0.0f, draft_seed++, stream_.get());
+                        if (wide_round) drafter_->on_wide_round(wide_proposed, accepted);
                         capture_dbg();
                     }
                     spec_cache_synced = spec_pair_was_synced;

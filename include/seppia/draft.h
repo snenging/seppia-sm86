@@ -235,6 +235,8 @@ class Drafter {
     virtual Proposal proposal_buffers() const noexcept = 0;
 
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
+    virtual void set_rope_pos_offset(int64_t /*offset*/, Stream /*stream*/) {}
+    virtual void append_suffix_tokens(int /*start_pos*/, std::span<const int32_t> /*tokens*/) {}
     virtual bool supports_tree_mode() const noexcept { return false; }
     virtual void set_tree_config(const TreeConfig& /*cfg*/) noexcept {}
     virtual void set_max_verify_nodes(int /*max_nodes*/) noexcept {}
