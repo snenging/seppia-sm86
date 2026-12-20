@@ -40,6 +40,7 @@
 namespace seppia::models::qwen38 {
 
 inline constexpr int k_wide_verify_rows = 128;
+inline constexpr int k_wide_head_rows = 32;
 
 struct GdnWeights {
     weights::Dense qkv{};
@@ -183,6 +184,7 @@ class Qwen38Engine final : public Engine {
     void mtp_advance(const int32_t* committed_tokens, int keep_rows,
                      const uint16_t* verified_taps, bool adapt);
     void mtp_draft_recursive(int32_t first_draft, int start_hidden_slot);
+    void mtp_ensure_drafts();
     void mtp_reset();
 
     // Prefix snapshots (KV + GDN state + GDN counters + logits + tokens) in host RAM / NVMe.
@@ -328,6 +330,7 @@ class Qwen38Engine final : public Engine {
     bool mtp_suffix_enabled_ = false;
     int mtp_suffix_max_tokens_ = 7;
     int mtp_suffix_wide_max_tokens_ = 0;
+    bool mtp_drafts_ready_ = false;
     std::unique_ptr<draft::SuffixIndex> mtp_suffix_;
     draft::SuffixAimd mtp_suffix_aimd_{};
 };

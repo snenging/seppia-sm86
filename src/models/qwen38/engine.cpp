@@ -347,9 +347,14 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         return static_cast<std::size_t>(chunk) * static_cast<std::size_t>(num_taps_) *
                static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
     };
+    const std::size_t logits_extra_bytes =
+        wide_suffix_enabled_
+            ? static_cast<std::size_t>(k_wide_head_rows - 8) * model_.vocab_size * sizeof(float)
+            : 0;
     const std::size_t spec_extra =
         (drafter_ || native_mtp_)
-            ? (wide_suffix_enabled_ ? (std::size_t{32} << 20) : (std::size_t{20} << 20))
+            ? (wide_suffix_enabled_ ? (std::size_t{32} << 20) + logits_extra_bytes
+                                    : (std::size_t{20} << 20))
             : 0;
 
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
@@ -458,8 +463,10 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         taps_prompt_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(prefill_chunk_) * tap_row_bytes);
         const int verify_rows = wide_suffix_enabled_ ? k_wide_verify_rows : 8;
         taps_verify_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(verify_rows) * tap_row_bytes);
+        const int logits_rows = wide_suffix_enabled_ ? k_wide_head_rows : 8;
         verify_logits_ =
-            cuda::DeviceBuffer(static_cast<std::size_t>(8) * model_.vocab_size * sizeof(float));
+            cuda::DeviceBuffer(static_cast<std::size_t>(logits_rows) * model_.vocab_size *
+                               sizeof(float));
         if (wide_suffix_enabled_) {
             verify_hidden_dev_ = cuda::DeviceBuffer(
                 static_cast<std::size_t>(k_wide_verify_rows) * model_.hidden * sizeof(uint16_t));
@@ -1126,6 +1133,7 @@ int32_t Qwen38Engine::mtp_argmax_row(const __nv_bfloat16* hidden_row) {
 void Qwen38Engine::mtp_reset() {
     mtp_committed_pos_ = 0;
     mtp_draft_count_ = 0;
+    mtp_drafts_ready_ = false;
     mtp_draft_limit_ =
         (mtp_shortlist_ok_ && mtp_shortlist_slow_verify_)
             ? std::min(2, mtp_draft_max_)
@@ -1220,7 +1228,20 @@ void Qwen38Engine::mtp_propose(int32_t anchor_token, int token_pos) {
                       mtp_committed_pos_,
                       reinterpret_cast<const __nv_bfloat16*>(mtp_pending_h_.data()), false, h0);
     ++mtp_committed_pos_;
+    if (mtp_suffix_) {
+        // Suffix mode can cover the round; delay neural draft scoring until a suffix miss.
+        mtp_drafts_ready_ = false;
+    } else {
+        mtp_draft_recursive(mtp_argmax_row(h0), 0);
+        mtp_drafts_ready_ = true;
+    }
+}
+
+void Qwen38Engine::mtp_ensure_drafts() {
+    if (mtp_drafts_ready_) return;
+    auto* h0 = reinterpret_cast<__nv_bfloat16*>(mtp_h_buf_a_.data());
     mtp_draft_recursive(mtp_argmax_row(h0), 0);
+    mtp_drafts_ready_ = true;
 }
 
 void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
@@ -1327,7 +1348,12 @@ void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
             static_cast<std::size_t>(keep_rows - 1) * static_cast<std::size_t>(model_.hidden),
         static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t), cudaMemcpyDeviceToDevice,
         stream_.get()));
-    mtp_draft_recursive(mtp_argmax_row(h0), 0);
+    if (mtp_suffix_) {
+        mtp_drafts_ready_ = false;
+    } else {
+        mtp_draft_recursive(mtp_argmax_row(h0), 0);
+        mtp_drafts_ready_ = true;
+    }
 }
 
 void Qwen38Engine::init_prefix_ram_store(const Options& options) {
@@ -2196,11 +2222,13 @@ GenerateStats Qwen38Engine::generate(
         auto* const count_host = reinterpret_cast<int32_t*>(spec_count_host_.data());
         auto* const draft_host = reinterpret_cast<int32_t*>(spec_tokens_host_.data());
         auto* const batch_host = reinterpret_cast<int32_t*>(spec_batch_host_.data());
-        auto launch_verify_argmax = [&](int rows, int host_offset = 0) {
+        auto launch_verify_argmax = [&](int rows, int host_offset = 0, int logits_row = 0) {
             nn::Ctx c = nn::Ctx::over(prefill_arena_.data(), prefill_arena_.bytes(), stream_.get());
             auto sc = c.scope();
             const nn::Tensor<const float> lt{
-                static_cast<const float*>(verify_logits_.data()), rows, vocab};
+                static_cast<const float*>(verify_logits_.data()) +
+                    static_cast<std::size_t>(logits_row) * static_cast<std::size_t>(vocab),
+                rows, vocab};
             kernels::head::Workspace vws{};
             vws.scratch = spec_head_scratch_.data();
             vws.scratch_bytes = spec_head_scratch_.bytes();
@@ -2214,8 +2242,8 @@ GenerateStats Qwen38Engine::generate(
         auto run_wide_head = [&](int rows) {
             const int hidden = model_.hidden;
             const auto* hidden_dev = static_cast<const uint16_t*>(verify_hidden_dev_.data());
-            for (int off = 0; off < rows; off += 8) {
-                const int chunk = std::min(8, rows - off);
+            for (int off = 0; off < rows; off += k_wide_head_rows) {
+                const int chunk = std::min(k_wide_head_rows, rows - off);
                 nn::Ctx c =
                     nn::Ctx::over(prefill_arena_.data(), prefill_arena_.bytes(), stream_.get());
                 auto sc = c.scope();
@@ -2229,7 +2257,11 @@ GenerateStats Qwen38Engine::generate(
                 head.facts = &facts_;
                 head.paths = &paths_;
                 head.forward(c, xh, logits);
-                launch_verify_argmax(chunk, off);
+                // The fast argmax kernel handles up to 8 rows; slice the wider logits buffer.
+                for (int sub = 0; sub < chunk; sub += 8) {
+                    const int sub_rows = std::min(8, chunk - sub);
+                    launch_verify_argmax(sub_rows, off + sub, sub);
+                }
             }
         };
         auto run_verify_wide = [&](int m, int round_pos) {
@@ -2528,6 +2560,9 @@ GenerateStats Qwen38Engine::generate(
                         }
                         mtp_suffix_used = true;
                     } else {
+                        if (native_mtp_ && mtp_suffix_ && !mtp_drafts_ready_ && cap_rem > 0) {
+                            mtp_ensure_drafts();
+                        }
                         const int max_k = std::min(
                             {native_mtp_ ? mtp_draft_count_ : prop.max_tokens,
                              native_mtp_ ? mtp_draft_max_ : drafter_->max_tokens(),
