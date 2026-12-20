@@ -57,8 +57,8 @@ void validate_config(const VitMergerConfig& cfg) {
                      cfg.heads == vk::k_heads && cfg.head_dim == vk::k_head_dim &&
                      cfg.patch_px == vk::k_patch_px &&
                      cfg.merge_size * cfg.patch_px == vk::k_tile_px &&
-                     cfg.mlp_dim == vk::k_mlp_dim && cfg.llm_hidden == vk::k_llm_hidden &&
-                     cfg.pos_grid == vk::k_pos_grid,
+                     cfg.mlp_dim == vk::k_mlp_dim && cfg.llm_hidden > 0 &&
+                     (cfg.llm_hidden % 128) == 0 && cfg.pos_grid == vk::k_pos_grid,
                  "vit_merger: unsupported vision geometry");
 }
 
@@ -140,6 +140,7 @@ void plan_weight_offsets(VitMergerWeights& w) noexcept {
         w.layer_stride_bytes = b.used_bytes(vh::k_align_bytes);
     }
     {
+        const std::size_t llm_hidden = static_cast<std::size_t>(w.config.llm_hidden);
         Bump b = Bump::measure();
         auto f32 = [&](std::size_t n) { return vh::alloc_off(b, n * sizeof(float)); };
         w.epilogue.post_ln_w = f32(k_h);
@@ -147,10 +148,10 @@ void plan_weight_offsets(VitMergerWeights& w) noexcept {
         plan_mat_fields(b, vk::k_merged, vk::k_merged, w.epilogue.proj_in, w.epilogue.proj_in_scale,
                         w.epilogue.proj_in_row_scale, w.epilogue.proj_in_inv_row_scale);
         w.epilogue.proj_in_bias = f32(vk::k_merged);
-        plan_mat_fields(b, vk::k_llm_hidden, vk::k_merged, w.epilogue.proj_out,
+        plan_mat_fields(b, llm_hidden, vk::k_merged, w.epilogue.proj_out,
                         w.epilogue.proj_out_scale, w.epilogue.proj_out_row_scale,
                         w.epilogue.proj_out_inv_row_scale);
-        w.epilogue.proj_out_bias = f32(vk::k_llm_hidden);
+        w.epilogue.proj_out_bias = f32(llm_hidden);
         w.epilogue_bytes = b.used_bytes(vh::k_align_bytes);
     }
 
@@ -256,12 +257,13 @@ VitMergerWeights load_vision_weights(const std::filesystem::path& path, gpu::Vis
                 w.epilogue.proj_in_row_scale, w.epilogue.proj_in_inv_row_scale);
         put_vec(eb, w.epilogue.proj_in_bias, {vp + "merger.linear_fc1.bias", "mm.0.bias"},
                 vk::k_merged, vk::k_merged);
-        put_mat(eb, {vp + "merger.linear_fc2.weight", "mm.2.weight"}, vk::k_llm_hidden,
-                vk::k_merged, vk::k_llm_hidden, vk::k_merged, w.epilogue.proj_out,
+        const std::size_t llm_hidden = static_cast<std::size_t>(cfg.llm_hidden);
+        put_mat(eb, {vp + "merger.linear_fc2.weight", "mm.2.weight"}, llm_hidden,
+                vk::k_merged, llm_hidden, vk::k_merged, w.epilogue.proj_out,
                 w.epilogue.proj_out_scale, w.epilogue.proj_out_row_scale,
                 w.epilogue.proj_out_inv_row_scale);
         put_vec(eb, w.epilogue.proj_out_bias, {vp + "merger.linear_fc2.bias", "mm.2.bias"},
-                vk::k_llm_hidden, vk::k_llm_hidden);
+                llm_hidden, llm_hidden);
     };
 
     vh::run_parallel_load(vk::k_layers, load_layer, load_epilogue);
@@ -379,8 +381,9 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
         rgb_src = reinterpret_cast<const uint8_t*>(rgb_stage_.data());
     }
 
-    cuda::DeviceBuffer out(static_cast<std::size_t>(tiles_padded) * vk::k_llm_hidden *
-                           sizeof(uint16_t));
+    const int llm_hidden = w.config.llm_hidden;
+    cuda::DeviceBuffer out(static_cast<std::size_t>(tiles_padded) *
+                           static_cast<std::size_t>(llm_hidden) * sizeof(uint16_t));
 
     auto run_pass = [&](nn::Ctx& c) {
         auto inv_freq_buf = resident ? nn::Tensor<float>{} : c.alloc<float>(1, vk::k_rope_freqs);
@@ -396,10 +399,12 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
             static_cast<std::size_t>(ck) * vk::k_mlp_dim_pad,
             static_cast<std::size_t>(sp) * vk::k_hidden,
             static_cast<std::size_t>(merge_ck) * vk::k_merged,
+            static_cast<std::size_t>(merge_ck) * static_cast<std::size_t>(llm_hidden),
         });
         auto gemm_f32 = c.alloc<float>(1, static_cast<int>(gemm_elems));
+        const int w_scratch_rows = std::max(vk::k_merged, llm_hidden);
         auto w_bf16 = need_w_scratch
-                          ? c.alloc<uint16_t>(vk::k_merged, vk::k_merged)
+                          ? c.alloc<uint16_t>(w_scratch_rows, vk::k_merged)
                           : nn::Tensor<uint16_t>{};
 
         const vh::StageBuffer stage{
@@ -538,7 +543,7 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
                 vk::MergeScratch mgs{in_bf16.data, x_fp8.data, x_scale.data, w_bf16.data,
                                      gemm_f32.data, mid_bf16.data};
                 vk::merge_project(h.data, n_tiles, tiles_padded, w.format, mgw, mgs,
-                                  static_cast<uint16_t*>(out.data()), blas, c.stream);
+static_cast<uint16_t*>(out.data()), blas, c.stream, llm_hidden);
             }
         }
     };

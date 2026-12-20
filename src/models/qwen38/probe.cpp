@@ -2,7 +2,7 @@
 
 #include "models/common/probe.h"
 #include "models/qwen38/arch.h"
-#include "models/qwen4/prompt.h"
+#include "models/qwen38/prompt.h"
 
 #include <string>
 #include <string_view>
@@ -28,7 +28,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg.hc_lowrank = 0;
     cfg.ple_layer_idx = -1;
     cfg.ple_embed_dim = 0;
-    cfg.has_vision = false;
+    cfg.has_vision = true;
     cfg.has_mtp = false;
     cfg.inter_size = json_int(text, "intermediate_size", cfg.inter_size);
     cfg.full_attn_interval = json_int(text, "full_attention_interval", cfg.full_attn_interval);
@@ -63,7 +63,7 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.hc_lowrank = 0;
     cfg.ple_layer_idx = -1;
     cfg.ple_embed_dim = 0;
-    cfg.has_vision = false;
+    cfg.has_vision = true;
     cfg.has_mtp = false;
     cfg.inter_size = gguf_int(file, pfx, "feed_forward_length", cfg.inter_size);
     cfg.full_attn_interval = gguf_int(file, pfx, "full_attention_interval", cfg.full_attn_interval);
@@ -88,7 +88,7 @@ const Family& family() noexcept {
         .default_config = &default_cfg,
         .parse_json = &parse_json,
         .parse_gguf = &parse_gguf,
-        .chat_dialect = &qwen4::chat_dialect,
+        .chat_dialect = &chat_dialect,
     };
     return k_family;
 }

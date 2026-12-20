@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "kernels/dense/dense.h"
+#include "models/common/hybrid.h"
 #include "models/qwen38/kernels.h"
 #include "models/qwen38/prof.h"
 
@@ -351,7 +352,7 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
                                    int pos0, bool pos_dev_mode,
                                    nn::Tensor<const __nv_bfloat16> x,
                                    nn::Tensor<__nv_bfloat16> out, bool spec_verify,
-                                   int x_q8_slot) {
+                                   int x_q8_slot, const int32_t* mrope_thw_dev) {
     const int q_heads = model_.q_heads;
     const int kv_heads = model_.kv_heads;
     const int head_dim = model_.head_dim;
@@ -442,23 +443,32 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
     prof_end(kProfAttnNorm, c.stream);
 
     prof_begin(c.stream);
-    kernels::rope::Args ra{};
-    ra.q = q.data;
-    ra.k = k.data;
-    ra.tokens = tokens;
-    ra.q_heads = q_heads;
-    ra.kv_heads = kv_heads;
-    ra.q_row_stride = q_dim;
-    ra.k_row_stride = kv_dim;
     const int64_t* const pos_dev_ptr =
         pos_dev_mode ? static_cast<const int64_t*>(dev_pos_.data()) : nullptr;
-    ra.pos_offset = pos_dev_mode ? 0 : pos0;
-    ra.positions = pos_dev_ptr;
-    ra.pos_stride = 1;
-    ra.params.theta = model_.rope_theta;
-    ra.params.head_dim = head_dim;
-    ra.params.rotary_dim = rotary_dim;
-    if (!c.is_measuring()) kernels::rope::apply_neox(ra, c.stream);
+    if (mrope_thw_dev != nullptr) {
+        if (!c.is_measuring()) {
+            hybrid_ops::apply_imrope_neox_bf16(q.data, k.data, mrope_thw_dev, tokens, q_heads,
+                                               kv_heads, head_dim, rotary_dim, model_.rope_theta,
+                                               c.stream);
+        }
+    } else {
+        kernels::rope::Args ra{};
+        ra.q = q.data;
+        ra.k = k.data;
+        ra.tokens = tokens;
+        ra.q_heads = q_heads;
+        ra.kv_heads = kv_heads;
+        ra.q_row_stride = q_dim;
+        ra.k_row_stride = kv_dim;
+        ra.pos_offset = (pos_dev_mode ? int64_t{0} : static_cast<int64_t>(pos0)) +
+                        rope_pos_delta_;
+        ra.positions = pos_dev_ptr;
+        ra.pos_stride = 1;
+        ra.params.theta = model_.rope_theta;
+        ra.params.head_dim = head_dim;
+        ra.params.rotary_dim = rotary_dim;
+        if (!c.is_measuring()) kernels::rope::apply_neox(ra, c.stream);
+    }
     prof_end(kProfAttnPos, c.stream);
 
     void* k_cache = nullptr;
@@ -716,17 +726,21 @@ void Qwen38Engine::mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<cons
 
 void Qwen38Engine::forward(const int32_t* token_ids_dev, int tokens, int pos0, bool want_logits,
                            int logits_row, bool pos_dev_mode, uint16_t* taps, float* all_logits,
-                           bool spec_verify) {
+                           bool spec_verify, const int32_t* mrope_thw_dev,
+                           const __nv_bfloat16* vis_embeds_dev, const int32_t* vis_rows,
+                           int vis_count) {
     nn::Ctx c = nn::Ctx::over(tokens == 1 ? decode_arena_.data() : prefill_arena_.data(),
                               tokens == 1 ? decode_arena_.bytes() : prefill_arena_.bytes(),
                               stream_.get());
     forward_ctx(c, token_ids_dev, tokens, pos0, want_logits, logits_row, pos_dev_mode, taps,
-                all_logits, spec_verify);
+                all_logits, spec_verify, mrope_thw_dev, vis_embeds_dev, vis_rows, vis_count);
 }
 
 void Qwen38Engine::forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tokens, int pos0,
                                bool want_logits, int logits_row, bool pos_dev_mode, uint16_t* taps,
-                               float* all_logits, bool spec_verify) {
+                               float* all_logits, bool spec_verify, const int32_t* mrope_thw_dev,
+                               const __nv_bfloat16* vis_embeds_dev, const int32_t* vis_rows,
+                               int vis_count) {
     const int hidden = model_.hidden;
     const int layers = model_.num_layers;
     auto s0 = c.scope();
@@ -748,6 +762,23 @@ void Qwen38Engine::forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tok
         }
     }
     prof_end(kProfEmbed, c.stream);
+
+    if (vis_embeds_dev != nullptr && vis_rows != nullptr && vis_count > 0 && !c.is_measuring()) {
+        const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+        int i = 0;
+        while (i < vis_count) {
+            const int dst_start = vis_rows[i];
+            int run = 1;
+            while (i + run < vis_count && vis_rows[i + run] == dst_start + run) ++run;
+            if (dst_start >= 0 && dst_start + run <= tokens) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    h.data + static_cast<std::size_t>(dst_start) * hidden,
+                    vis_embeds_dev + static_cast<std::size_t>(i) * hidden,
+                    static_cast<std::size_t>(run) * row_b, cudaMemcpyDeviceToDevice, c.stream));
+            }
+            i += run;
+        }
+    }
 
     const bool hidden_q8_ok = tokens >= 1 && tokens <= 8 && (hidden & 255) == 0;
     const bool use_share_q8 =
@@ -776,7 +807,7 @@ void Qwen38Engine::forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tok
         if (lw.full) {
             full_attn_layer(c, lw, full_idx(il), tokens, pos0, pos_dev_mode,
                             nn::Tensor<const __nv_bfloat16>{x.data, tokens, hidden}, mix,
-                            spec_verify, x_q8_slot);
+                            spec_verify, x_q8_slot, mrope_thw_dev);
         } else {
             const int gi = gdn_idx(il);
             gdn_layer(c, lw, gi, tokens, nn::Tensor<const __nv_bfloat16>{x.data, tokens, hidden},

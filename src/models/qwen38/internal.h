@@ -10,6 +10,7 @@
 #include "models/common/model.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/draft_io.h"
+#include "models/common/vision/vit_merger.h"
 #include "models/qwen38/arch.h"
 #include "models/qwen38/dense_linear.h"
 #include "nn/ctx.h"
@@ -114,9 +115,11 @@ class Qwen38Engine final : public Engine {
 
     std::string_view model_id() const noexcept override { return model_id_; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
-    bool has_vision() const noexcept override { return false; }
+    bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool supports_logprobs() const noexcept override { return false; }
-    int vision_tile_px() const noexcept override { return 40; }
+    image::GridSpec vision_grid() const noexcept override {
+        return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
+    }
     LiveStats live_stats() const override;
 
     GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
@@ -131,10 +134,15 @@ class Qwen38Engine final : public Engine {
   private:
     void forward(const int32_t* token_ids_dev, int tokens, int pos0, bool want_logits,
                  int logits_row, bool pos_dev_mode = false, uint16_t* taps = nullptr,
-                 float* all_logits = nullptr, bool spec_verify = false);
+                 float* all_logits = nullptr, bool spec_verify = false,
+                 const int32_t* mrope_thw_dev = nullptr,
+                 const __nv_bfloat16* vis_embeds_dev = nullptr,
+                 const int32_t* vis_rows = nullptr, int vis_count = 0);
     void forward_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tokens, int pos0,
                      bool want_logits, int logits_row, bool pos_dev_mode, uint16_t* taps,
-                     float* all_logits, bool spec_verify);
+                     float* all_logits, bool spec_verify, const int32_t* mrope_thw_dev = nullptr,
+                     const __nv_bfloat16* vis_embeds_dev = nullptr, const int32_t* vis_rows = nullptr,
+                     int vis_count = 0);
     std::size_t measure_prefill_arena_bytes(int chunk_tokens, int kv_limit);
     void gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int tokens,
                    nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> out,
@@ -142,7 +150,7 @@ class Qwen38Engine final : public Engine {
     void full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_i, int tokens, int pos0,
                          bool pos_dev_mode, nn::Tensor<const __nv_bfloat16> x,
                          nn::Tensor<__nv_bfloat16> out, bool spec_verify = false,
-                         int x_q8_slot = -1);
+                         int x_q8_slot = -1, const int32_t* mrope_thw_dev = nullptr);
     void commit_gdn_state(int keep_rows);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
     void mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
@@ -173,6 +181,9 @@ class Qwen38Engine final : public Engine {
     kv::Format kv_fmt_ = kv::Format::fp8;
     int prefill_chunk_ = 256;
     std::string model_id_ = "qwen3.8-27b";
+    int64_t rope_pos_delta_ = 0;
+
+    std::unique_ptr<vision::VitMergerEncoder> vision_;
 
     std::unique_ptr<Weights> weights_;
     cuda::OwnedStream stream_;

@@ -314,6 +314,7 @@ target_link_libraries(seppia_model_qwen4_host PRIVATE seppia_models_common_host 
 
 seppia_static_library(seppia_model_qwen38_host
   src/models/qwen38/probe.cpp
+  src/models/qwen38/prompt.cpp
 )
 target_link_libraries(seppia_model_qwen38_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text seppia_model_qwen4_host)
 target_link_libraries(seppia_model_qwen38_host PRIVATE nlohmann_json::nlohmann_json)
@@ -1052,6 +1053,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_deepseek_probe tests/cpu/models/deepseek_probe.cpp seppia_model_deepseek_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_engram tests/cpu/models/deepseek_engram.cpp seppia_model_deepseek_host seppia_models_common_host seppia_text)
   seppia_add_test(cpu models_logprob_capture tests/cpu/models/logprob_capture.cpp seppia_models_common_host)
+  seppia_add_test(cpu models_qwen38 tests/cpu/models/qwen38.cpp seppia_model_qwen38_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(l0 models_logprob_capture_gpu tests/l0/models_logprob_capture_gpu.cpp seppia_models_common seppia_gpu_cuda)
   endif()

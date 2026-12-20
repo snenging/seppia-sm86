@@ -1395,9 +1395,11 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
 
 void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
                    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
-                   const BlasScratch& blas, Stream stream) {
+                   const BlasScratch& blas, Stream stream, int llm_hidden) {
     SEPPIA_CHECK(tiles > 0 && tiles_padded >= tiles && (tiles_padded % 16) == 0,
                  "vision_kernels::merge_project: invalid tile counts");
+    SEPPIA_CHECK(llm_hidden > 0 && (llm_hidden % 16) == 0,
+                 "vision_kernels::merge_project: invalid llm_hidden");
     SEPPIA_CHECK(h_f32 != nullptr && weights.post_ln_w != nullptr && weights.post_ln_b != nullptr &&
                      weights.proj_in != nullptr && weights.proj_in_bias != nullptr &&
                      weights.proj_out != nullptr && weights.proj_out_bias != nullptr &&
@@ -1434,7 +1436,7 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
                          ActKind::gelu_exact, mid_fp8, scratch.x_scale, stream);
             gemm_n_chunked(nullptr, mid_fp8, weights.proj_out, weights.proj_out_scale,
                            weights.proj_out_row_scale, weights.proj_out_inv_row_scale, fmt,
-                           scratch.w_bf16, scratch.gemm_f32, k_llm_hidden, c, k_llm_hidden,
+                           scratch.w_bf16, scratch.gemm_f32, llm_hidden, c, llm_hidden,
                            k_merged, blas, stream);
         } else {
             bias_act(scratch.gemm_f32, weights.proj_in_bias, fp8_in ? scratch.x_scale : nullptr,
@@ -1442,12 +1444,12 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
                      ActKind::gelu_exact, scratch.mid_bf16, stream);
             gemm_n_chunked(scratch.mid_bf16, nullptr, weights.proj_out, weights.proj_out_scale,
                            weights.proj_out_row_scale, nullptr, fmt, scratch.w_bf16,
-                           scratch.gemm_f32, k_llm_hidden, c, k_llm_hidden, k_merged, blas, stream);
+                           scratch.gemm_f32, llm_hidden, c, llm_hidden, k_merged, blas, stream);
         }
 
-        uint16_t* out_slice = out_bf16 + static_cast<std::size_t>(t0) * k_llm_hidden;
+        uint16_t* out_slice = out_bf16 + static_cast<std::size_t>(t0) * llm_hidden;
         bias_act(scratch.gemm_f32, weights.proj_out_bias, fp8_out ? scratch.x_scale : nullptr,
-                 fp8_out ? weights.proj_out_row_scale : nullptr, c, k_llm_hidden, k_llm_hidden,
+                 fp8_out ? weights.proj_out_row_scale : nullptr, c, llm_hidden, llm_hidden,
                  ActKind::none, out_slice, stream);
     }
 }

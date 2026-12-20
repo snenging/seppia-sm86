@@ -71,7 +71,7 @@ constexpr ModelConfig default_config() noexcept {
         .rope_theta = k_rope_theta,
         .rms_norm_eps = k_eps,
         .rope_kind = RopeKind::neox,
-        .has_vision = false,
+        .has_vision = true,
         .has_mtp = false,
     };
 }

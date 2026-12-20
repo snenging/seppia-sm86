@@ -201,6 +201,21 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         }
     }
 
+    if (profile_.vision_mode != gpu::VisionMode::off) {
+        std::optional<std::filesystem::path> vpath = options.vision_path;
+        if (!vpath.has_value()) vpath = vision::find_vision_weights(options.model_path);
+        if (vpath.has_value()) {
+            const bool allow_resident = (profile_.vision_mode == gpu::VisionMode::resident);
+            vision_ = std::make_unique<vision::VitMergerEncoder>(
+                *vpath, facts_, profile_.precision.paths, profile_.precision.vision,
+                stream_.get(), allow_resident,
+                vision::VitMergerConfig::for_llm_hidden(k_hidden));
+            log::info("qwen38: vision encoder loaded (" + os::path_utf8(*vpath) +
+                      ", format=" + std::string(gpu::name_of(vision_->format())) +
+                      (vision_->is_resident() ? ", resident)" : ", streaming)"));
+        }
+    }
+
     decode_arena_ = cuda::DeviceBuffer(std::size_t{64} << 20);
 
     // GDN recurrent/conv states, allocated once and zeroed.
@@ -1180,7 +1195,7 @@ LiveStats Qwen38Engine::live_stats() const {
     st.prefill_chunk_tokens = prefill_chunk_;
     st.drafter = native_mtp_ ? draft::Kind::mtp
                              : (drafter_ ? drafter_->kind() : draft::Kind::none);
-    st.has_vision = false;
+    st.has_vision = vision_ != nullptr;
     return st;
 }
 
@@ -1195,8 +1210,11 @@ GenerateStats Qwen38Engine::generate(
     if (prompt.ids.empty()) {
         throw std::invalid_argument("Qwen38Engine::generate: prompt is empty");
     }
-    if (!prompt.images.empty()) {
-        throw std::invalid_argument("Qwen38Engine::generate: vision input is not supported yet");
+    const bool has_images = !prompt.images.empty();
+    if (has_images && vision_ == nullptr) {
+        throw std::invalid_argument(
+            "Qwen38Engine::generate: prompt contains images but vision is disabled or mmproj "
+            "was not found");
     }
     if (max_new_tokens < 0) {
         throw std::invalid_argument("Qwen38Engine::generate: max_new_tokens must be non-negative");
@@ -1215,11 +1233,75 @@ GenerateStats Qwen38Engine::generate(
                                stream_.get()));
     if (native_mtp_) mtp_reset();
     if (drafter_) drafter_->reset(stream_.get());
+
+    rope_pos_delta_ = 0;
+    std::vector<int32_t> mrope_thw;
+    std::vector<int32_t> sanitized_ids;
+    const int32_t* prompt_ids = prompt.ids.data();
+    struct EncodedImage {
+        int begin;
+        int end;
+        cuda::DeviceBuffer emb;
+    };
+    std::vector<EncodedImage> encoded_imgs;
+    if (has_images) {
+        mrope_thw.resize(static_cast<std::size_t>(prompt_tokens) * 3u);
+        std::size_t img_idx = 0;
+        int p = 0;
+        int image_tokens_total = 0;
+        for (int c_pos = 0; c_pos < prompt_tokens;) {
+            if (img_idx < prompt.images.size() && c_pos == prompt.images[img_idx].token_pos) {
+                const PromptImage& im = prompt.images[img_idx++];
+                const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
+                const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
+                const int n_im = ny * nx;
+                if (im.height_px <= 0 || im.width_px <= 0 || n_im <= 0 ||
+                    c_pos + n_im > prompt_tokens || !im.rgb || im.rgb->empty()) {
+                    throw std::invalid_argument(
+                        "Qwen38Engine::generate: invalid image span or image data");
+                }
+                for (int j = 0; j < n_im; ++j) {
+                    const std::size_t o = static_cast<std::size_t>(c_pos + j) * 3u;
+                    mrope_thw[o + 0] = p;
+                    mrope_thw[o + 1] = p + j / nx;
+                    mrope_thw[o + 2] = p + j % nx;
+                }
+                encoded_imgs.push_back(EncodedImage{
+                    c_pos, c_pos + n_im,
+                    vision_->encode(im.rgb->data(), im.height_px, im.width_px)});
+                image_tokens_total += n_im;
+                c_pos += n_im;
+                p += std::max(nx, ny);
+            } else {
+                const std::size_t o = static_cast<std::size_t>(c_pos) * 3u;
+                mrope_thw[o + 0] = p;
+                mrope_thw[o + 1] = p;
+                mrope_thw[o + 2] = p;
+                ++p;
+                ++c_pos;
+            }
+        }
+        if (img_idx != prompt.images.size()) {
+            throw std::invalid_argument(
+                "Qwen38Engine::generate: image token positions are overlapping or out of range");
+        }
+        if (draft::has_negative_tokens(prompt.ids)) {
+            const int32_t img_pad =
+                model_.ple_image_token_id > 0 ? model_.ple_image_token_id : int32_t{248056};
+            draft::sanitize_tokens(prompt.ids, sanitized_ids, img_pad);
+            prompt_ids = sanitized_ids.data();
+        }
+        rope_pos_delta_ = static_cast<int64_t>(p) - static_cast<int64_t>(prompt_tokens);
+        log::info("qwen38: vision prompt images=" + std::to_string(prompt.images.size()) +
+                  " image_tokens=" + std::to_string(image_tokens_total) +
+                  " mrope_delta=" + std::to_string(rope_pos_delta_));
+    }
+
     const bool constraint_active =
         sampling.constraint != nullptr && sampling.constraint->is_active();
-    const bool want_spec = (drafter_ != nullptr || native_mtp_) && sampling.temperature <= 0.0f &&
-                           sampling.forced.empty() && !constraint_active &&
-                           !sampling.has_logit_modifiers() &&
+    const bool want_spec = (drafter_ != nullptr || native_mtp_) && prompt.images.empty() &&
+                           sampling.temperature <= 0.0f && sampling.forced.empty() &&
+                           !constraint_active && !sampling.has_logit_modifiers() &&
                            std::getenv("QWEN38_NO_SPEC") == nullptr;
 
     if (!want_spec && (drafter_ || native_mtp_)) {
@@ -1227,6 +1309,7 @@ GenerateStats Qwen38Engine::generate(
                   " forced=" + std::to_string(sampling.forced.size()) +
                   " constraint=" + std::to_string(sampling.constraint ? 1 : 0) +
                   " modifiers=" + std::to_string(sampling.has_logit_modifiers() ? 1 : 0) +
+                  " images=" + std::to_string(prompt.images.size()) +
                   " nospec=" + std::to_string(std::getenv("QWEN38_NO_SPEC") != nullptr));
     }
     GenerateStats stats{};
@@ -1242,7 +1325,7 @@ GenerateStats Qwen38Engine::generate(
     if (hit_ctx_cap) budget = std::max(0, ctx_budget);
     if (on_prefill) on_prefill(0, 0);
 
-    if (drafter_ != nullptr && std::getenv("QWEN38_SPEC_SELFTEST") != nullptr) {
+    if (drafter_ != nullptr && !has_images && std::getenv("QWEN38_SPEC_SELFTEST") != nullptr) {
         // Compare three paths on the same 8 tokens from a zero state, row by row:
         //   seq  : n sequential m=1 decode steps (true greedy reference)
         //   pref : single batched m=n forward, verify=false (normal prefill kernels)
@@ -1364,6 +1447,15 @@ GenerateStats Qwen38Engine::generate(
             (void)cudaGetLastError();
         }
     }
+    cuda::DeviceBuffer mrope_dev_buf;
+    cuda::DeviceBuffer vis_stage;
+    std::vector<int32_t> vis_rows_host;
+    if (has_images) {
+        const std::size_t cap = static_cast<std::size_t>(std::max(prefill_step, 1));
+        mrope_dev_buf = cuda::DeviceBuffer(cap * 3u * sizeof(int32_t));
+        vis_stage = cuda::DeviceBuffer(cap * static_cast<std::size_t>(model_.hidden) *
+                                       sizeof(__nv_bfloat16));
+    }
     for (int off = 0; off < prompt_tokens; off += prefill_step) {
         trace("prefill chunk forward");
         if (cancel.is_requested()) {
@@ -1375,20 +1467,52 @@ GenerateStats Qwen38Engine::generate(
             return stats;
         }
         const int n = std::min(prefill_step, prompt_tokens - off);
-        CUDA_CHECK(cudaMemcpy(dev_tokens_.data(), prompt.ids.data() + off,
-                              static_cast<std::size_t>(n) * sizeof(int32_t),
-                              cudaMemcpyHostToDevice));
-        if (want_spec) {
+        CUDA_CHECK(cudaMemcpyAsync(dev_tokens_.data(), prompt_ids + off,
+                                   static_cast<std::size_t>(n) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_.get()));
+        if (has_images) {
+            const int32_t* mrope_dev = nullptr;
+            const __nv_bfloat16* vis_ptr = nullptr;
+            vis_rows_host.clear();
+            uint16_t* const vis_dst = static_cast<uint16_t*>(vis_stage.data());
+            int row_out = 0;
+            const std::size_t row_bytes =
+                static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16);
+            for (const EncodedImage& ei : encoded_imgs) {
+                const int lo = std::max(off, ei.begin);
+                const int hi = std::min(off + n, ei.end);
+                if (lo >= hi) continue;
+                const int rows = hi - lo;
+                const auto* src = static_cast<const uint16_t*>(ei.emb.data()) +
+                                  static_cast<std::size_t>(lo - ei.begin) * model_.hidden;
+                CUDA_CHECK(cudaMemcpyAsync(vis_dst + static_cast<std::size_t>(row_out) * model_.hidden,
+                                           src, static_cast<std::size_t>(rows) * row_bytes,
+                                           cudaMemcpyDeviceToDevice, stream_.get()));
+                for (int t = lo; t < hi; ++t) vis_rows_host.push_back(t - off);
+                row_out += rows;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(mrope_dev_buf.data(),
+                                       mrope_thw.data() + static_cast<std::size_t>(off) * 3u,
+                                       static_cast<std::size_t>(n) * 3u * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream_.get()));
+            mrope_dev = static_cast<const int32_t*>(mrope_dev_buf.data());
+            if (row_out > 0) vis_ptr = static_cast<const __nv_bfloat16*>(vis_stage.data());
+            forward(static_cast<const int32_t*>(dev_tokens_.data()), n, off,
+                    off + n == prompt_tokens, n - 1, false, nullptr, nullptr, false, mrope_dev,
+                    vis_ptr, vis_rows_host.data(), static_cast<int>(vis_rows_host.size()));
+            if (vis_ptr != nullptr) cuda::sync_setup(stream_.get());
+            trace("prefill vision chunk done");
+        } else if (want_spec) {
             uint16_t* const tap_ptr = static_cast<uint16_t*>(taps_prompt_dev_.data());
             forward(static_cast<const int32_t*>(dev_tokens_.data()), n, off,
                     off + n == prompt_tokens, n - 1, false, tap_ptr, nullptr, false);
             if (drafter_ != nullptr) {
                 if (std::getenv("QWEN38_SKIP_TAPS") == nullptr) {
-                    drafter_->note_prompt(std::span<const int32_t>(prompt.ids.data() + off, n),
+                    drafter_->note_prompt(std::span<const int32_t>(prompt_ids + off, n),
                                           tap_ptr, off, stream_.get());
                 }
             } else {
-                mtp_note_prompt(prompt.ids.data() + off, n, tap_ptr, off);
+                mtp_note_prompt(prompt_ids + off, n, tap_ptr, off);
             }
             trace("prefill chunk done");
         } else {
@@ -1399,6 +1523,12 @@ GenerateStats Qwen38Engine::generate(
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
     prefill_unpack_cache_.reset();
     prefill_unpack_tokens_ = 0;
+    if (has_images) {
+        encoded_imgs.clear();
+        mrope_thw.clear();
+        vis_stage.reset();
+        mrope_dev_buf.reset();
+    }
     trace("prefill sync done");
     prof_flush("prefill", stream_.get());
     const auto t_prefill = std::chrono::steady_clock::now();
@@ -1848,7 +1978,8 @@ GenerateStats Qwen38Engine::generate(
     }
 
     models::LogitModifier modifier;
-    modifier.begin(penalty_buf_, sampling, prompt.ids, stream_.get());
+    modifier.begin(penalty_buf_, sampling,
+                   std::span<const int32_t>(prompt_ids, prompt_tokens), stream_.get());
     kernels::head::SamplerRng rng{models::resolve_seed(sampling.seed), 0};
     nn::Sampler sampler{};
     sampler.params.temperature = sampling.temperature;
@@ -1959,9 +2090,10 @@ GenerateStats Qwen38Engine::generate(
             tt.last = std::chrono::steady_clock::now();
             (void)cudaEventRecord(tt.a, stream_.get());
         }
-        if (graph_enabled_ && graph_ready_) {
+        const bool graph_usable = graph_enabled_ && rope_pos_delta_ == 0;
+        if (graph_usable && graph_ready_) {
             CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream_.get()));
-        } else if (graph_enabled_ && decode_warm_) {
+        } else if (graph_usable && decode_warm_) {
             CUDA_CHECK(cudaStreamBeginCapture(stream_.get(), cudaStreamCaptureModeThreadLocal));
             forward(static_cast<const int32_t*>(dev_tokens_.data()), 1, 0, true, 0, true);
             cudaGraph_t graph = nullptr;
