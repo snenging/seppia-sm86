@@ -267,38 +267,6 @@ void Mlp::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h)
     run_mlp(*this, c, {}, x, detail::OutKind::add_h, h);
 }
 
-// Qwen3.8 dense fork compatibility: decode-time fused gate+up+SwiGLU GEMV. When a prepared q8
-// input slot is supplied (q8_slot >= 0) the caller has already quantized x into that slot.
-void Mlp::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
-                 int q8_slot) const {
-    const int rows = x.rows;
-    const int hidden = hidden_features();
-    const bool split = is_split_gate();
-    if (split && act == Activation::swiglu && rows >= 1 && rows <= 8 && !fc1.has_bias() &&
-        !up.has_bias() && !c.is_measuring() &&
-        kernels::dense::can_prepare_q8_1(fc1.w, rows) &&
-        kernels::dense::supports_gemv_swiglu(fc1.w, up.w, rows)) {
-        auto sc = c.scope();
-        auto act_buf = c.alloc<__nv_bfloat16>(rows, hidden);
-        const int slot = (q8_slot >= 0) ? q8_slot : 0;
-        if (q8_slot < 0) {
-            kernels::dense::prepare_q8_1(x.data, rows, in_features(),
-                                         kernels::dense::q8_1_needs_sum(fc1.w.format), c.stream,
-                                         slot);
-        }
-        const gpu::Facts& facts = detail::resolve_facts(fc1.facts);
-        const gpu::Paths& paths = detail::resolve_paths(fc1.paths);
-        // NOTE: the bool result reports whether the fused kernel also emitted a Q8_1 copy of
-        // act_buf (q8_out_slot >= 0); with q8_out_slot = -1 it is false even on success.
-        (void)kernels::dense::gemv_swiglu_bf16_prepared(x.data, rows, in_features(), fc1.w,
-                                                       up.w, act_buf.data, facts, paths, c.stream,
-                                                       slot, -1);
-        fc2.add_to(c, act_buf, h);
-        return;
-    }
-    run_mlp(*this, c, {}, x, detail::OutKind::add_h, h);
-}
-
 void Mlp::add_to(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<__nv_bfloat16> h) const {
     run_mlp(*this, c, detail::NormSpec::from(norm), Tensor<const __nv_bfloat16>(h),
             detail::OutKind::add_h, h);

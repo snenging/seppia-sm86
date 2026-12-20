@@ -68,16 +68,14 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
     auto a = c.alloc<__nv_bfloat16>(tokens, v_heads);
     auto b = c.alloc<__nv_bfloat16>(tokens, v_heads);
 
-    nn::Linear lin{};
+    DenseLinear lin{};
     lin.facts = &facts_;
     lin.paths = &paths_;
     lin.w = lw.gdn.qkv;
-    nn::Linear lin_z{};
+    DenseLinear lin_z{};
     lin_z.facts = &facts_;
     lin_z.paths = &paths_;
     lin_z.w = lw.gdn.z;
-    const bool share_gdn_act =
-        !weights_->hadamard && lin.can_share_act8(tokens) && lin_z.can_share_act8(tokens);
     nn::Tensor<const __nv_bfloat16> xf = x;
     if (weights_->hadamard) {
         const bool preq8 = (tokens == 1);
@@ -172,14 +170,11 @@ void Qwen38Engine::gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_i, int 
         }
         prof_end(kProfGdnAb, c.stream);
     } else {
-        if (share_gdn_act) {
-            auto shared = nn::quantize_shared_act8(c, x);
-            lin.forward_preq(c, x, shared.view, qkv);
-            lin_z.forward_preq(c, x, shared.view, z);
-        } else {
-            lin.forward(c, x, qkv);
-            lin_z.forward(c, x, z);
-        }
+        const nn::QuantAct qa =
+            nn::prepare_quant_act(c, x, {&lw.gdn.qkv, &lw.gdn.z}, facts_, paths_);
+        const nn::QuantAct* prefill_act = qa.valid() ? &qa : nullptr;
+        lin.forward(c, x, qkv, prefill_act);
+        lin_z.forward(c, x, z, prefill_act);
         lin.w = lw.gdn.a;
         lin.forward(c, x, a);
         lin.w = lw.gdn.b;
@@ -370,15 +365,15 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
     auto k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
     auto v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
 
-    nn::Linear lin{};
+    DenseLinear lin{};
     lin.facts = &facts_;
     lin.paths = &paths_;
     lin.w = lw.attn.q;
-    nn::Linear lin_k{};
+    DenseLinear lin_k{};
     lin_k.facts = &facts_;
     lin_k.paths = &paths_;
     lin_k.w = lw.attn.k;
-    nn::Linear lin_v{};
+    DenseLinear lin_v{};
     lin_v.facts = &facts_;
     lin_v.paths = &paths_;
     lin_v.w = lw.attn.v;
@@ -426,18 +421,13 @@ void Qwen38Engine::full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_
         lin.forward_preq_gemv(c, x, qg, x_q8_slot);
         lin_k.forward_preq_gemv(c, x, k, x_q8_slot);
         lin_v.forward_preq_gemv(c, x, v, x_q8_slot);
-    } else if (lin.can_share_act8(tokens) && lin_k.can_share_act8(tokens) &&
-               lin_v.can_share_act8(tokens)) {
-        auto shared = nn::quantize_shared_act8(c, x);
-        lin.forward_preq(c, x, shared.view, qg);
-        lin_k.forward_preq(c, x, shared.view, k);
-        lin_v.forward_preq(c, x, shared.view, v);
     } else {
-        lin.forward(c, x, qg);
-        lin.w = lw.attn.k;
-        lin.forward(c, x, k);
-        lin.w = lw.attn.v;
-        lin.forward(c, x, v);
+        const nn::QuantAct qa =
+            nn::prepare_quant_act(c, x, {&lw.attn.q, &lw.attn.k, &lw.attn.v}, facts_, paths_);
+        const nn::QuantAct* prefill_act = qa.valid() ? &qa : nullptr;
+        lin.forward(c, x, qg, prefill_act);
+        lin_k.forward(c, x, k, prefill_act);
+        lin_v.forward(c, x, v, prefill_act);
     }
     prof_end(kProfAttnProj, c.stream);
 
@@ -648,7 +638,7 @@ void Qwen38Engine::mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<cons
         }
         prof_end(kProfMlpH, c.stream);
         auto gate_buf = c.alloc<__nv_bfloat16>(rows, inter);
-        nn::Linear fc1{};
+        DenseLinear fc1{};
         fc1.facts = &facts_;
         fc1.paths = &paths_;
         const auto xrot_t = nn::Tensor<const __nv_bfloat16>{xrot.data, rows, in_cols};
@@ -668,7 +658,7 @@ void Qwen38Engine::mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<cons
             fc1.w = lw.mlp.gate;
             if (preq8) fc1.forward_preq_gemv(c, xrot_t, gate_buf, 2);
             else fc1.forward(c, xrot_t, gate_buf);
-            nn::Linear up{};
+            DenseLinear up{};
             up.facts = &facts_;
             up.paths = &paths_;
             up.w = lw.mlp.up;
@@ -696,7 +686,7 @@ void Qwen38Engine::mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<cons
             }
         }
         prof_end(kProfMlpActH, c.stream);
-        nn::Linear fc2{};
+        DenseLinear fc2{};
         fc2.facts = &facts_;
         fc2.paths = &paths_;
         fc2.w = lw.mlp.down;
@@ -721,7 +711,7 @@ void Qwen38Engine::mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<cons
     mlp.fc2.facts = &facts_;
     mlp.fc2.paths = &paths_;
     mlp.act = nn::Activation::swiglu;
-    mlp.add_to(c, x, h, x_q8_slot);
+    mlp_add_to_preq(c, mlp, x, h, x_q8_slot);
 }
 
 void Qwen38Engine::forward(const int32_t* token_ids_dev, int tokens, int pos0, bool want_logits,

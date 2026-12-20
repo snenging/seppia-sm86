@@ -654,7 +654,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/nn/embedding.cpp
     src/nn/head.cpp
     src/nn/linear.cpp
-    src/nn/linear_compat.cpp
     src/nn/mla.cpp
     src/nn/mlp.cpp
     src/nn/moe.cpp
@@ -876,6 +875,7 @@ seppia_static_library(seppia_model_muse_glimmer
   )
 
   seppia_static_library(seppia_model_qwen38
+    src/models/qwen38/dense_linear.cpp
     src/models/qwen38/engine.cpp
     src/models/qwen38/forward.cpp
     src/models/qwen38/kernels.cu

@@ -696,7 +696,7 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
     }
 
     auto u = c.alloc<__nv_bfloat16>(tokens, hidden);
-    nn::Linear lin{};
+    DenseLinear lin{};
     lin.facts = &facts_;
     lin.paths = &paths_;
     lin.w = weights_->mtp.eh_proj;
@@ -705,15 +705,15 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
     auto xa = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
     auto v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-    nn::Linear lin_k{};
+    DenseLinear lin_k{};
     lin_k.facts = &facts_;
     lin_k.paths = &paths_;
     lin_k.w = weights_->mtp.attn.k;
-    nn::Linear lin_v{};
+    DenseLinear lin_v{};
     lin_v.facts = &facts_;
     lin_v.paths = &paths_;
     lin_v.w = weights_->mtp.attn.v;
-    nn::Linear lin_q{};
+    DenseLinear lin_q{};
     lin_q.facts = &facts_;
     lin_q.paths = &paths_;
     lin_q.w = weights_->mtp.attn.q;
@@ -832,7 +832,7 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
     dec.sms = facts_.sms;
     if (!c.is_measuring()) kernels::attn::gqa_decode(dec, c.stream);
 
-    nn::Linear lin_o{};
+    DenseLinear lin_o{};
     lin_o.facts = &facts_;
     lin_o.paths = &paths_;
     lin_o.w = weights_->mtp.attn.o;
@@ -856,7 +856,7 @@ void Qwen38Engine::mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_de
             kernels::dense::add_norm_q8_1(u.data, mix.data, weights_->mtp.post_norm, tokens,
                                           hidden, model_.rms_norm_eps, x2.data, true, c.stream, 0);
         }
-        mlp.add_to(c, nn::Tensor<const __nv_bfloat16>{x2.data, tokens, hidden}, u, 0);
+        mlp_add_to_preq(c, mlp, nn::Tensor<const __nv_bfloat16>{x2.data, tokens, hidden}, u, 0);
     } else {
         lin_o.add_to(c, nn::Tensor<const __nv_bfloat16>{attn_out.data, tokens, q_dim}, u);
         if (!c.is_measuring()) {

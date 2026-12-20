@@ -11,6 +11,7 @@
 #include "models/common/sampler.h"
 #include "models/common/spec/draft_io.h"
 #include "models/qwen38/arch.h"
+#include "models/qwen38/dense_linear.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
