@@ -1,4 +1,5 @@
 #include "models/qwen38/internal.h"
+#include "models/qwen38/prefix_cache.h"
 #include "models/qwen38/vision_prompt.h"
 
 #include "core/check.h"
@@ -10,6 +11,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/head/head.h"
 #include "models/common/dflash2.h"
+#include "models/common/logprob_math.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/qwen38/kernels.h"
@@ -28,6 +30,7 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -406,6 +409,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     const int vocab = model_.vocab_size;
     dev_tokens_ = cuda::DeviceBuffer(static_cast<std::size_t>(prefill_chunk_) * sizeof(int32_t));
     dev_logits_ = cuda::DeviceBuffer(static_cast<std::size_t>(vocab) * sizeof(float));
+    prefix_logits_ = cuda::DeviceBuffer(static_cast<std::size_t>(vocab) * sizeof(float));
     dev_out_token_ = cuda::DeviceBuffer(64);
     dev_pos_ = cuda::DeviceBuffer(64);
     dev_rope_pos_ = cuda::DeviceBuffer(64);
@@ -1173,6 +1177,13 @@ void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
                       mtp_committed_pos_,
                       reinterpret_cast<const __nv_bfloat16*>(verified_taps), false, h0);
     mtp_committed_pos_ += keep_rows;
+    // Keep the hidden of the last target-processed token for prefix-cache resumes.
+    CUDA_CHECK(cudaMemcpyAsync(
+        mtp_pending_h_.data(),
+        reinterpret_cast<const uint16_t*>(verified_taps) +
+            static_cast<std::size_t>(keep_rows - 1) * static_cast<std::size_t>(model_.hidden),
+        static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t), cudaMemcpyDeviceToDevice,
+        stream_.get()));
     mtp_draft_recursive(mtp_argmax_row(h0), 0);
 }
 
@@ -1194,7 +1205,8 @@ LiveStats Qwen38Engine::live_stats() const {
     st.kv_format = kv_fmt_;
     st.kv_bytes = kv_bytes_total_;
     st.max_ctx_tokens = max_ctx_;
-    st.used_ctx_tokens = 0;
+    st.used_ctx_tokens =
+        prefix_cache_valid_ ? static_cast<int>(prefix_cache_tokens_.size()) : 0;
     st.prefill_chunk_tokens = prefill_chunk_;
     st.drafter = native_mtp_ ? draft::Kind::mtp
                              : (drafter_ ? drafter_->kind() : draft::Kind::none);
@@ -1222,9 +1234,7 @@ GenerateStats Qwen38Engine::generate(
     if (max_new_tokens < 0) {
         throw std::invalid_argument("Qwen38Engine::generate: max_new_tokens must be non-negative");
     }
-    if (sampling.logprobs || on_token_logprobs) {
-        throw std::invalid_argument("Qwen38Engine::generate: logprobs not supported yet");
-    }
+    const bool want_logprobs = sampling.logprobs || static_cast<bool>(on_token_logprobs);
     const int prompt_tokens = static_cast<int>(prompt.ids.size());
     if (prompt_tokens >= max_ctx_) {
         throw std::invalid_argument("Qwen38Engine::generate: prompt of " +
@@ -1232,10 +1242,51 @@ GenerateStats Qwen38Engine::generate(
                                     std::to_string(max_ctx_));
     }
     CUDA_CHECK(cudaSetDevice(device_index_));
-    CUDA_CHECK(cudaMemsetAsync(state_bufs_.back().data(), 0, state_bufs_.back().bytes(),
-                               stream_.get()));
-    if (native_mtp_) mtp_reset();
-    if (drafter_) drafter_->reset(stream_.get());
+
+    const bool constraint_active =
+        sampling.constraint != nullptr && sampling.constraint->is_active();
+    const bool want_spec = (drafter_ != nullptr || native_mtp_) &&
+                           sampling.temperature <= 0.0f && sampling.forced.empty() &&
+                           !constraint_active && !sampling.has_logit_modifiers() &&
+                           !want_logprobs && std::getenv("QWEN38_NO_SPEC") == nullptr;
+    const char* no_cache_env = std::getenv("QWEN38_NO_PREFIX_CACHE");
+    const bool prefix_cache_enabled =
+        !has_images && std::getenv("QWEN38_SPEC_SELFTEST") == nullptr &&
+        (no_cache_env == nullptr || no_cache_env[0] != '1');
+    const PrefixReusePlan reuse_plan =
+        prefix_cache_enabled && prefix_cache_valid_
+            ? plan_prefix_reuse(prefix_cache_tokens_, prompt.ids, true)
+            : PrefixReusePlan{};
+    bool reuse_hit = reuse_plan.hit();
+    if (std::getenv("QWEN38_PREFIX_DEBUG") != nullptr) {
+        log::info("qwen38 prefix debug: valid=" + std::to_string(prefix_cache_valid_ ? 1 : 0) +
+                  " cached=" + std::to_string(prefix_cache_tokens_.size()) +
+                  " prompt=" + std::to_string(prompt_tokens) +
+                  " hit=" + std::to_string(reuse_hit ? 1 : 0));
+    }
+    const bool spec_state_ready =
+        !(drafter_ || native_mtp_)
+            ? true
+            : (native_mtp_ ? mtp_cache_valid_ : drafter_cache_valid_);
+    if (reuse_hit && want_spec && !spec_state_ready) {
+        log::info("qwen38: prefix cache skipped to rebuild speculative state");
+        reuse_hit = false;
+    }
+    const int reuse_tokens = reuse_hit ? reuse_plan.reuse_tokens : 0;
+    const bool exact_reuse = reuse_hit && reuse_plan.exact;
+    std::vector<int32_t> state_tokens;
+    if (reuse_hit) state_tokens = prefix_cache_tokens_;
+    // Any request that mutates engine state invalidates the cache until its clean end.
+    prefix_cache_valid_ = false;
+    mtp_cache_valid_ = false;
+    drafter_cache_valid_ = false;
+    prefix_cache_tokens_.clear();
+    if (!reuse_hit) {
+        CUDA_CHECK(cudaMemsetAsync(state_bufs_.back().data(), 0, state_bufs_.back().bytes(),
+                                   stream_.get()));
+        if (native_mtp_) mtp_reset();
+        if (drafter_) drafter_->reset(stream_.get());
+    }
 
     rope_pos_delta_ = 0;
     std::vector<int32_t> mrope_thw;
@@ -1282,24 +1333,26 @@ GenerateStats Qwen38Engine::generate(
         d2->set_rope_pos_offset(rope_pos_delta_, stream_.get());
     }
 
-    const bool constraint_active =
-        sampling.constraint != nullptr && sampling.constraint->is_active();
-    const bool want_spec = (drafter_ != nullptr || native_mtp_) &&
-                           sampling.temperature <= 0.0f && sampling.forced.empty() &&
-                           !constraint_active && !sampling.has_logit_modifiers() &&
-                           std::getenv("QWEN38_NO_SPEC") == nullptr;
-
     if (!want_spec && (drafter_ || native_mtp_)) {
         log::info("qwen38 spec disabled: temp=" + std::to_string(sampling.temperature) +
                   " forced=" + std::to_string(sampling.forced.size()) +
                   " constraint=" + std::to_string(sampling.constraint ? 1 : 0) +
                   " modifiers=" + std::to_string(sampling.has_logit_modifiers() ? 1 : 0) +
+                  " logprobs=" + std::to_string(want_logprobs ? 1 : 0) +
                   " images=" + std::to_string(prompt.images.size()) +
                   " nospec=" + std::to_string(std::getenv("QWEN38_NO_SPEC") != nullptr));
     }
     GenerateStats stats{};
     stats.prompt_tokens = prompt_tokens;
-    stats.reuse = ReuseMode::none;
+    stats.reused_tokens = reuse_tokens;
+    stats.cache_created_tokens = prompt_tokens - reuse_tokens;
+    stats.reuse = reuse_tokens > 0 ? ReuseMode::extend : ReuseMode::none;
+    if (reuse_tokens > 0) {
+        log::info("qwen38: prefix cache hit reused=" + std::to_string(reuse_tokens) +
+                  " suffix=" + std::to_string(prompt_tokens - reuse_tokens) +
+                  " exact=" + std::to_string(exact_reuse ? 1 : 0) +
+                  " spec=" + std::to_string(want_spec ? 1 : 0));
+    }
     const auto t0 = std::chrono::steady_clock::now();
     int budget = max_new_tokens;
     if (!sampling.forced.empty()) {
@@ -1308,7 +1361,7 @@ GenerateStats Qwen38Engine::generate(
     const int ctx_budget = max_ctx_ - prompt_tokens;
     const bool hit_ctx_cap = budget > ctx_budget;
     if (hit_ctx_cap) budget = std::max(0, ctx_budget);
-    if (on_prefill) on_prefill(0, 0);
+    if (on_prefill) on_prefill(reuse_tokens, prompt_tokens - reuse_tokens);
 
     if (drafter_ != nullptr && !has_images && std::getenv("QWEN38_SPEC_SELFTEST") != nullptr) {
         // Compare three paths on the same 8 tokens from a zero state, row by row:
@@ -1406,14 +1459,15 @@ GenerateStats Qwen38Engine::generate(
         if (std::getenv("QWEN38_TRACE") != nullptr) log::info(std::string("trace: ") + msg);
     };
     trace("generate enter");
-    int prefill_step = prompt_tokens;
-    if (prompt_tokens > kernels::dense::k_small_gemm_max_m) {
-        const int n_chunks = (prompt_tokens + prefill_chunk_ - 1) / prefill_chunk_;
-        prefill_step = (prompt_tokens + n_chunks - 1) / n_chunks;
+    const int suffix_tokens = prompt_tokens - reuse_tokens;
+    int prefill_step = suffix_tokens;
+    if (suffix_tokens > kernels::dense::k_small_gemm_max_m) {
+        const int n_chunks = (suffix_tokens + prefill_chunk_ - 1) / prefill_chunk_;
+        prefill_step = (suffix_tokens + n_chunks - 1) / n_chunks;
     }
     prefill_unpack_cache_.reset();
     prefill_unpack_tokens_ = 0;
-    if (kv::is_sealed(kv_fmt_) && prompt_tokens > prefill_step &&
+    if (reuse_tokens == 0 && kv::is_sealed(kv_fmt_) && prompt_tokens > prefill_step &&
         prompt_tokens <= kernels::attn::k_gqa_prefill_unpack_max_kv &&
         std::getenv("QWEN38_NO_UNPACK_CACHE") == nullptr) {
         const std::size_t elems =
@@ -1441,7 +1495,13 @@ GenerateStats Qwen38Engine::generate(
         vis_stage = cuda::DeviceBuffer(cap * static_cast<std::size_t>(model_.hidden) *
                                        sizeof(__nv_bfloat16));
     }
-    for (int off = 0; off < prompt_tokens; off += prefill_step) {
+    if (suffix_tokens == 0) {
+        // Exact cached prompt: restore the logits captured at the cached state's end.
+        CUDA_CHECK(cudaMemcpyAsync(dev_logits_.data(), prefix_logits_.data(),
+                                   static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream_.get()));
+    }
+    for (int off = reuse_tokens; off < prompt_tokens; off += prefill_step) {
         trace("prefill chunk forward");
         if (cancel.is_requested()) {
             prefill_unpack_cache_.reset();
@@ -1527,18 +1587,38 @@ GenerateStats Qwen38Engine::generate(
         mrope_dev_buf.reset();
     }
     trace("prefill sync done");
+    if (reuse_tokens == 0) {
+        if (!has_images) state_tokens.assign(prompt_ids, prompt_ids + prompt_tokens);
+    } else if (suffix_tokens > 0) {
+        state_tokens.insert(state_tokens.end(), prompt_ids + reuse_tokens, prompt_ids + prompt_tokens);
+    }
+    if (suffix_tokens > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(prefix_logits_.data(), dev_logits_.data(),
+                                   static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream_.get()));
+        CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+    }
     prof_flush("prefill", stream_.get());
     const auto t_prefill = std::chrono::steady_clock::now();
     stats.prefill_s = std::chrono::duration<double>(t_prefill - t0).count();
     stats.ttft_s = stats.prefill_s;
     if (budget == 0) {
         stats.finish = hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
+        if (!has_images && state_tokens.size() == static_cast<std::size_t>(prompt_tokens)) {
+            const bool taps_ok = std::getenv("QWEN38_SKIP_TAPS") == nullptr;
+            prefix_cache_tokens_ = std::move(state_tokens);
+            prefix_cache_valid_ = true;
+            mtp_cache_valid_ = native_mtp_ && want_spec && taps_ok;
+            drafter_cache_valid_ = drafter_ != nullptr && want_spec && taps_ok;
+        }
         return stats;
     }
 
     if (want_spec) {
         const auto t_decode = std::chrono::steady_clock::now();
         const int vocab = model_.vocab_size;
+        const bool taps_ok = std::getenv("QWEN38_SKIP_TAPS") == nullptr;
+        bool spec_cache_synced = taps_ok;
         nn::Sampler sampler{};
         sampler.params.temperature = 0.0f;
         sampler.params.top_k = 0;
@@ -1715,6 +1795,9 @@ GenerateStats Qwen38Engine::generate(
             }
             draft::Proposal prop{};
             if (native_mtp_) {
+                // Exact prefix reuse can leave committed_pos == pos; propose always rewrites the
+                // last MTP KV slot from pending_h, so align it to pos - 1 first.
+                mtp_committed_pos_ = pos - 1;
                 mtp_propose(anchor, pos);
             } else {
                 prop = drafter_->propose(anchor, pos, 0.0f, draft_seed++, stream_.get());
@@ -1795,26 +1878,39 @@ GenerateStats Qwen38Engine::generate(
                     forward(static_cast<const int32_t*>(dev_tokens_.data()), 1, round_pos, true, 0,
                             false, static_cast<uint16_t*>(taps_verify_dev_.data()), nullptr,
                             false);
+                    const bool spec_pair_was_synced = spec_cache_synced;
+                    spec_cache_synced = false;
+                    if (!has_images) {
+                        state_tokens.push_back(batch_host[0]);
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            prefix_logits_.data(), dev_logits_.data(),
+                            static_cast<std::size_t>(vocab) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream_.get()));
+                    }
                     run_argmax(decode_arena_.data(), decode_arena_.bytes(),
                                static_cast<const float*>(dev_logits_.data()), 1);
                     const int32_t next_tok = argmax_host[0];
                     ++rounds;
                     pos = round_pos + 1;
+                    auto advance_spec = [&]() {
+                        const int32_t vt[1] = {next_tok};
+                        if (native_mtp_) {
+                            mtp_advance(vt, 1,
+                                        static_cast<const uint16_t*>(taps_verify_dev_.data()));
+                        } else {
+                            prop = drafter_->advance(
+                                std::span<const int32_t>(vt, 1), nullptr,
+                                static_cast<const uint16_t*>(taps_verify_dev_.data()), round_pos + 1,
+                                0.0f, draft_seed++, stream_.get());
+                            capture_dbg();
+                        }
+                        spec_cache_synced = spec_pair_was_synced;
+                    };
+                    if (pos < max_ctx_) advance_spec();
                     if (!emit_one(next_tok)) break;
                     if (pos >= max_ctx_) {
                         finish = FinishReason::ctx_limit;
                         break;
-                    }
-                    const int32_t vt[1] = {next_tok};
-                    if (native_mtp_) {
-                        mtp_advance(vt, 1,
-                                    static_cast<const uint16_t*>(taps_verify_dev_.data()));
-                    } else {
-                        prop = drafter_->advance(
-                            std::span<const int32_t>(vt, 1), nullptr,
-                            static_cast<const uint16_t*>(taps_verify_dev_.data()), round_pos + 1,
-                            0.0f, draft_seed++, stream_.get());
-                        capture_dbg();
                     }
                     anchor = next_tok;
                     continue;
@@ -1898,6 +1994,17 @@ GenerateStats Qwen38Engine::generate(
                 const int keep_rows = accepted + 1;
                 if (stop) break;
                 commit_gdn_state(keep_rows);
+                const bool spec_pair_was_synced = spec_cache_synced;
+                spec_cache_synced = false;
+                if (!has_images) {
+                    for (int i = 0; i < keep_rows; ++i) state_tokens.push_back(batch_host[i]);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        prefix_logits_.data(),
+                        static_cast<const float*>(verify_logits_.data()) +
+                            static_cast<std::size_t>(keep_rows - 1) * static_cast<std::size_t>(vocab),
+                        static_cast<std::size_t>(vocab) * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream_.get()));
+                }
                 const int32_t committed[8] = {
                     accepted > 0 ? draft_host[0] : next_tok,
                     accepted > 1 ? draft_host[1] : next_tok,
@@ -1910,6 +2017,19 @@ GenerateStats Qwen38Engine::generate(
                 };
                 pos = round_pos + keep_rows;
                 anchor = next_tok;
+                if (!cancel.is_requested()) {
+                    if (native_mtp_) {
+                        mtp_advance(committed, accepted + 1,
+                                    static_cast<const uint16_t*>(taps_verify_dev_.data()));
+                    } else {
+                        prop = drafter_->advance(
+                            std::span<const int32_t>(committed, accepted + 1), nullptr,
+                            static_cast<const uint16_t*>(taps_verify_dev_.data()), round_pos + 1,
+                            0.0f, draft_seed++, stream_.get());
+                        capture_dbg();
+                    }
+                    spec_cache_synced = spec_pair_was_synced;
+                }
                 if (cancel.is_requested()) {
                     finish = FinishReason::cancelled;
                     break;
@@ -1922,19 +2042,24 @@ GenerateStats Qwen38Engine::generate(
                     finish = FinishReason::ctx_limit;
                     break;
                 }
-                if (native_mtp_) {
-                    mtp_advance(committed, accepted + 1,
-                                static_cast<const uint16_t*>(taps_verify_dev_.data()));
-                } else {
-                    prop = drafter_->advance(
-                        std::span<const int32_t>(committed, accepted + 1), nullptr,
-                        static_cast<const uint16_t*>(taps_verify_dev_.data()), round_pos + 1,
-                        0.0f, draft_seed++, stream_.get());
-                    capture_dbg();
-                }
             }
         }
         CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+        const std::size_t cached_token_count = state_tokens.size();
+        if (!has_images && (!cancel.is_requested() || cancel.is_stop_sequence()) &&
+            state_tokens.size() == static_cast<std::size_t>(pos)) {
+            prefix_cache_tokens_ = std::move(state_tokens);
+            prefix_cache_valid_ = true;
+            mtp_cache_valid_ = native_mtp_ && taps_ok && spec_cache_synced;
+            drafter_cache_valid_ = drafter_ != nullptr && taps_ok && spec_cache_synced;
+        }
+        if (std::getenv("QWEN38_PREFIX_DEBUG") != nullptr) {
+            log::info("qwen38 prefix debug: speculative end finish=" +
+                      std::string(name_of(finish)) + " gen=" + std::to_string(generated) +
+                      " pos=" + std::to_string(pos) +
+                      " tokens=" + std::to_string(cached_token_count) +
+                      " spec_synced=" + std::to_string(spec_cache_synced ? 1 : 0));
+        }
         if (finish == FinishReason::length && hit_ctx_cap) finish = FinishReason::ctx_limit;
         stats.finish = finish;
         stats.spec_rounds = rounds;
@@ -1994,6 +2119,9 @@ GenerateStats Qwen38Engine::generate(
     sampler.params.min_p = sampling.min_p;
     sampler.params.softcap = 0.0f;
 
+    const int vocab = model_.vocab_size;
+    std::vector<float> logprob_host;
+    if (want_logprobs) logprob_host.resize(static_cast<std::size_t>(vocab));
     int pos = prompt_tokens;
     int generated = 0;
     FinishReason finish = FinishReason::length;
@@ -2023,22 +2151,33 @@ GenerateStats Qwen38Engine::generate(
         }
         int32_t tok = 0;
         const bool forced = static_cast<std::size_t>(step) < sampling.forced.size();
+        const float* logits = nullptr;
         if (forced) {
             tok = sampling.forced[static_cast<std::size_t>(step)];
+            if (want_logprobs) {
+                logits = modifier.apply(static_cast<const float*>(dev_logits_.data()),
+                                        static_cast<float*>(dev_logits_.data()), nullptr, 1,
+                                        vocab, stream_.get());
+            }
         } else {
-            const float* const logits = modifier.apply(
+            logits = modifier.apply(
                 static_cast<const float*>(dev_logits_.data()),
-                static_cast<float*>(dev_logits_.data()), nullptr, 1, model_.vocab_size,
+                static_cast<float*>(dev_logits_.data()), nullptr, 1, vocab,
                 stream_.get());
             nn::Ctx c = nn::Ctx::over(decode_arena_.data(), decode_arena_.bytes(), stream_.get());
             auto sc = c.scope();
             auto* const argmax_dev = static_cast<int32_t*>(dev_out_token_.data());
-            const nn::Tensor<const float> logits_t{logits, 1, model_.vocab_size};
+            const nn::Tensor<const float> logits_t{logits, 1, vocab};
             if (sampling.temperature <= 0.0f) {
-                sampler.argmax(c, logits_t, argmax_dev, model_.vocab_size, {});
+                sampler.argmax(c, logits_t, argmax_dev, vocab, {});
             } else {
-                sampler.sample(c, logits_t, rng, argmax_dev, model_.vocab_size, {});
+                sampler.sample(c, logits_t, rng, argmax_dev, vocab, {});
                 ++rng.counter;
+            }
+            if (want_logprobs) {
+                CUDA_CHECK(cudaMemcpyAsync(logprob_host.data(), logits,
+                                           static_cast<std::size_t>(vocab) * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
             }
             CUDA_CHECK(cudaMemcpyAsync(token_host_.data(), argmax_dev, sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, stream_.get()));
@@ -2060,12 +2199,28 @@ GenerateStats Qwen38Engine::generate(
                 log::info(tb);
             }
         }
+        std::optional<TokenLogprob> token_logprob;
+        if (want_logprobs) {
+            if (forced) {
+                CUDA_CHECK(cudaMemcpyAsync(logprob_host.data(), logits,
+                                           static_cast<std::size_t>(vocab) * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
+                CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            }
+            const int top_k = sampling.logprobs ? std::max(0, sampling.logprobs_top_k) : 0;
+            token_logprob = models::compute_token_logprob(
+                logprob_host.data(), vocab, std::span<const int32_t>(&tok, 1), top_k);
+        }
 
         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
         ++generated;
         stats.generated_tokens = generated;
         const bool stop_hit =
             std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+        if (want_logprobs && on_token_logprobs && token_logprob.has_value()) {
+            const TokenLogprob row = *token_logprob;
+            on_token_logprobs(std::span<const TokenLogprob>(&row, 1));
+        }
         if (on_tokens) {
             const std::array<int32_t, 1> emitted{tok};
             if (!on_tokens(emitted)) {
@@ -2139,8 +2294,30 @@ GenerateStats Qwen38Engine::generate(
         }
         if (tt.on && tt.armed) (void)cudaEventRecord(tt.b, stream_.get());
         ++pos;
+        if (!has_images) state_tokens.push_back(tok);
+    }
+    if (!has_images) {
+        CUDA_CHECK(cudaMemcpyAsync(prefix_logits_.data(), dev_logits_.data(),
+                                   static_cast<std::size_t>(vocab) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream_.get()));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+    if (std::getenv("QWEN38_PREFIX_DEBUG") != nullptr) {
+        log::info("qwen38 prefix debug end: images=" + std::to_string(has_images ? 1 : 0) +
+                  " cancel=" + std::to_string(cancel.is_requested() ? 1 : 0) +
+                  " tokens=" + std::to_string(state_tokens.size()) +
+                  " pos=" + std::to_string(pos) +
+                  " finish=" + std::to_string(static_cast<int>(finish)));
+    }
+    if (!has_images && (!cancel.is_requested() || cancel.is_stop_sequence()) &&
+        state_tokens.size() == static_cast<std::size_t>(pos)) {
+        prefix_cache_tokens_ = std::move(state_tokens);
+        prefix_cache_valid_ = true;
+        if (std::getenv("QWEN38_PREFIX_DEBUG") != nullptr) {
+            log::info("qwen38 prefix debug: stored=" +
+                      std::to_string(prefix_cache_tokens_.size()) + " pos=" + std::to_string(pos));
+        }
+    }
     if (finish == FinishReason::length && hit_ctx_cap) finish = FinishReason::ctx_limit;
     stats.finish = finish;
     if (generated > 1) {

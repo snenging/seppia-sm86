@@ -116,7 +116,7 @@ class Qwen38Engine final : public Engine {
     std::string_view model_id() const noexcept override { return model_id_; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
-    bool supports_logprobs() const noexcept override { return false; }
+    bool supports_logprobs() const noexcept override { return true; }
     image::GridSpec vision_grid() const noexcept override {
         return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
     }
@@ -209,6 +209,7 @@ class Qwen38Engine final : public Engine {
     int prefill_unpack_tokens_ = 0;
     cuda::DeviceBuffer dev_tokens_;
     cuda::DeviceBuffer dev_logits_;
+    cuda::DeviceBuffer prefix_logits_;
     cuda::DeviceBuffer dev_out_token_;
     cuda::DeviceBuffer dev_pos_;
     cuda::DeviceBuffer dev_rope_pos_;
@@ -226,6 +227,12 @@ class Qwen38Engine final : public Engine {
     models::PenaltyBuf penalty_buf_{};
     int32_t* host_token_ = nullptr;
     double ready_s_ = 0.0;
+
+    // Request-level prefix reuse: one live GDN/KV state and the tokens/logits at its end.
+    std::vector<int32_t> prefix_cache_tokens_;
+    bool prefix_cache_valid_ = false;
+    bool mtp_cache_valid_ = false;
+    bool drafter_cache_valid_ = false;
 
     // Optional DFlash2 speculative decoding state (draft block verification).
     std::unique_ptr<draft::Drafter> drafter_;

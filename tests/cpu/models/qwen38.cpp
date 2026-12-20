@@ -1,3 +1,4 @@
+#include "models/qwen38/prefix_cache.h"
 #include "models/qwen38/prompt.h"
 #include "models/qwen38/vision_prompt.h"
 #include "test_chat_format.h"
@@ -183,11 +184,33 @@ void test_vision_prompt_mrope_single_and_two_images() {
     SEPPIA_TEST_CHECK(threw);
 }
 
+void test_prefix_reuse_plan() {
+    using models::qwen38::plan_prefix_reuse;
+    const std::vector<int32_t> cached = {1, 2, 3, 4};
+    // Disabled / empty cache never reuses.
+    SEPPIA_TEST_CHECK(!plan_prefix_reuse(cached, cached, false).hit());
+    SEPPIA_TEST_CHECK(!plan_prefix_reuse({}, cached, true).hit());
+    // Shorter prompt cannot rewind recurrent state to a shorter prefix.
+    const std::vector<int32_t> shorter = {1, 2, 3};
+    SEPPIA_TEST_CHECK(!plan_prefix_reuse(cached, shorter, true).hit());
+    // A mismatch anywhere in the cached prefix invalidates the whole reuse.
+    const std::vector<int32_t> mismatch = {1, 2, 9, 4, 5};
+    SEPPIA_TEST_CHECK(!plan_prefix_reuse(cached, mismatch, true).hit());
+    // Extension of the cached prefix reuses exactly the cached length.
+    const std::vector<int32_t> extension = {1, 2, 3, 4, 5, 6};
+    const auto ext = plan_prefix_reuse(cached, extension, true);
+    SEPPIA_TEST_CHECK(ext.hit() && ext.reuse_tokens == 4 && !ext.exact);
+    // Identical prompt is an exact hit (uses cached end-of-prefix logits).
+    const auto exact = plan_prefix_reuse(cached, cached, true);
+    SEPPIA_TEST_CHECK(exact.hit() && exact.reuse_tokens == 4 && exact.exact);
+}
+
 }  // namespace
 
 int main() {
     test_effort_policy_and_strict_template();
     test_fallback_template_accepts_policy_outputs();
     test_vision_prompt_mrope_single_and_two_images();
+    test_prefix_reuse_plan();
     return 0;
 }
