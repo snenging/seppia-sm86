@@ -5,8 +5,10 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
+#include "core/math.h"
 #include "core/memory.h"
 #include "core/os.h"
+#include "engine/kv_pool.h"
 #include "engine/options.h"
 #include "kernels/blas/blas.h"
 #include "kernels/head/head.h"
@@ -16,6 +18,7 @@
 #include "models/common/registry.h"
 #include "models/qwen38/kernels.h"
 #include "models/qwen38/prof.h"
+#include "tier/prefix.h"
 
 #include <cuda_runtime.h>
 
@@ -52,6 +55,31 @@ std::size_t env_size_t(const char* name, std::size_t fallback) {
 
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+std::vector<tier::ImageDigest> prefix_image_digests(
+    std::span<const tier::ImageDigest> images, int tokens) {
+    std::vector<tier::ImageDigest> out;
+    if (tokens <= 0) return out;
+    out.reserve(images.size());
+    for (const tier::ImageDigest& img : images) {
+        if (img.token_count > 0 && img.start_token >= 0 && img.start_token < tokens) {
+            out.push_back(img);
+        }
+    }
+    return out;
+}
+
+uint64_t qwen38_model_hash(const std::filesystem::path& model_path) {
+    std::error_code ec;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(model_path, ec);
+    const std::string key = os::path_utf8(ec ? model_path : canon);
+    uint64_t h = math::fnv1a64(key);
+    std::uintmax_t size = 0;
+    if (ec) ec.clear();
+    size = std::filesystem::file_size(model_path, ec);
+    if (!ec) h = math::fnv1a64(&size, sizeof(size), h);
+    return h;
 }
 
 // Port of the dense fork's gpu::fit_ctx (not present in v0.8.1): maximum context tokens that
@@ -117,7 +145,15 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     stream_ = cuda::OwnedStream::create();
     kv_fmt_ = resolve_kv_format(profile_.precision.kv);
 
-    weights_ = load_weights(options.model_path, model_, stream_.get());
+    for (const LoraAdapterSpec& lora : options.loras) {
+        SEPPIA_CHECK(lora.mode == LoraMode::folded,
+                     "qwen38: only folded LoRA is supported (dynamic LoRA is not implemented)");
+    }
+    if (!options.loras.empty()) {
+        log::info("qwen38: loading " + std::to_string(options.loras.size()) +
+                  " folded LoRA adapter(s)");
+    }
+    weights_ = load_weights(options.model_path, model_, stream_.get(), options.loras);
 
     // Optional DFlash2 speculative drafter. Load it before allocating the KV cache, GDN states
     // and arenas so its staging/final VRAM is accounted for by cudaMemGetInfo below.
@@ -442,6 +478,19 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     token_host_ = cuda::PinnedHost(64);
     models::bind_penalty_dev(penalty_dev_.data(), vocab, penalty_buf_);
     models::bind_penalty_host(penalty_host_.data(), penalty_buf_);
+    {
+        const int words = kernels::head::bitmask_words(vocab);
+        const int stride_words = kernels::head::bitmask_stride_words(vocab);
+        bitmask_host_.assign(static_cast<std::size_t>(stride_words), 0);
+        bitmask_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(stride_words) *
+                                          sizeof(uint32_t));
+        bitmask_buf_ = models::BitmaskBuf{
+            .host_words = bitmask_host_.data(),
+            .dev_words = static_cast<uint32_t*>(bitmask_dev_.data()),
+            .words = words,
+            .stride_words = stride_words,
+        };
+    }
 
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
 
@@ -1204,55 +1253,80 @@ void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
 
 void Qwen38Engine::init_prefix_ram_store(const Options& options) {
     cache_isolation_ = options.cache_isolation;
+    if (cache_isolation_ == tier::CacheIsolation::off) {
+        log::info("qwen38: prefix caches disabled (cache_isolation=off)");
+        return;
+    }
     const char* env_mb = std::getenv("QWEN38_PREFIX_RAM_MB");
-    std::size_t budget = 0;
-    if (options.tier.host_mode != tier::HostMode::disabled) {
+    std::size_t host_budget = 0;
+    bool use_host = options.tier.host_mode != tier::HostMode::disabled;
+    if (use_host) {
         if (env_mb != nullptr) {
             const std::size_t mb = env_size_t("QWEN38_PREFIX_RAM_MB", 0);
-            budget = mb > (std::numeric_limits<std::size_t>::max() >> 20)
-                         ? std::numeric_limits<std::size_t>::max()
-                         : (mb << 20);
+            host_budget = mb > (std::numeric_limits<std::size_t>::max() >> 20)
+                              ? std::numeric_limits<std::size_t>::max()
+                              : (mb << 20);
         } else if (options.tier.host_mode == tier::HostMode::fixed_bytes) {
-            budget = options.tier.host_budget_bytes;
+            host_budget = options.tier.host_budget_bytes;
         } else {
-            budget = kDefaultPrefixRamBudgetBytes;
+            host_budget = kDefaultPrefixRamBudgetBytes;
         }
+        if (host_budget < (std::size_t{1} << 20)) use_host = false;
     }
-    const int min_tokens = static_cast<int>(std::min<std::size_t>(
-        std::max<std::size_t>(1, env_size_t("QWEN38_PREFIX_RAM_MIN_TOKENS",
-                                             kDefaultPrefixRamMinTokens)),
-        static_cast<std::size_t>(std::numeric_limits<int>::max())));
-    prefix_ram_min_tokens_ = min_tokens;
-    if (budget < (std::size_t{1} << 20)) {
-        log::info("qwen38: prefix RAM cache disabled");
+    const bool has_disk = options.tier.disk_dir.has_value() && !options.tier.disk_dir->empty() &&
+                          options.tier.disk_budget_bytes.value_or(
+                              tier::k_default_disk_budget_bytes) > 0;
+    int min_tokens =
+        options.tier.min_park_tokens > 0 ? options.tier.min_park_tokens : kDefaultPrefixRamMinTokens;
+    if (std::getenv("QWEN38_PREFIX_RAM_MIN_TOKENS") != nullptr) {
+        min_tokens = static_cast<int>(std::min<std::size_t>(
+            std::max<std::size_t>(1, env_size_t("QWEN38_PREFIX_RAM_MIN_TOKENS",
+                                                 static_cast<std::size_t>(min_tokens))),
+            static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    }
+    prefix_ram_min_tokens_ = std::max(1, min_tokens);
+    if (!use_host && !has_disk) {
+        log::info("qwen38: prefix cache disabled");
         return;
     }
 
     tier::Settings hs = options.tier;
-    // Host-only pinned slab; auto_size + planned budget keeps the retry-on-pin-failure path.
-    hs.host_mode = tier::HostMode::auto_size;
-    hs.host_budget_bytes = 0;
-    hs.planned_host_budget_bytes = budget;
-    hs.disk_dir.reset();
-    hs.disk_budget_bytes.reset();
-    hs.min_park_tokens = min_tokens;
+    if (use_host) {
+        // Host pinned slab; auto_size + planned budget keeps the retry-on-pin-failure path.
+        hs.host_mode = tier::HostMode::auto_size;
+        hs.host_budget_bytes = 0;
+        hs.planned_host_budget_bytes = host_budget;
+    } else {
+        hs.host_mode = tier::HostMode::disabled;
+        hs.host_budget_bytes = 0;
+        hs.planned_host_budget_bytes.reset();
+    }
+    hs.min_park_tokens = prefix_ram_min_tokens_;
 
     tier::Fingerprint fp{};
+    fp.model_hash = qwen38_model_hash(options.model_path);
     fp.kv_format = kv_fmt_;
     fp.layout_version = kPrefixSnapshotVersion;
     fp.kv_page_tokens = static_cast<uint32_t>(kv::spec(kv_fmt_, model_.head_dim).block_tokens);
     fp.recurrent_state_dtype = tier::RecurrentStateDtype::fp32;
+    prefix_fingerprint_ = fp;
     const std::size_t full_snapshot = prefix_snapshot_bytes(std::min(max_ctx_, 4096));
-    prefix_ram_store_ = tier::make(hs, fp, std::min(full_snapshot, budget));
+    const std::size_t host_plan = use_host ? std::min(full_snapshot, host_budget) : 0;
+    prefix_ram_store_ = tier::make(hs, fp, host_plan);
     if (!prefix_ram_store_) {
-        log::info("qwen38: prefix RAM cache disabled (host pin unavailable)");
+        log::info("qwen38: prefix cache disabled (host pin unavailable and no disk)");
         return;
     }
     const tier::Stats st = prefix_ram_store_->stats();
-    const std::size_t actual = st.host ? st.host->budget_bytes : budget;
-    log::info("qwen38: prefix RAM cache enabled: budget=" + std::to_string(actual >> 20) +
-              " MiB min_tokens=" + std::to_string(min_tokens) + " snapshot(4k)=" +
-              std::to_string(full_snapshot >> 20) + " MiB");
+    std::string mode = use_host ? "host" : "";
+    if (has_disk) mode += mode.empty() ? "disk" : "+disk";
+    const std::size_t actual_host = st.host ? st.host->budget_bytes : 0;
+    const std::size_t actual_disk = st.disk ? st.disk->budget_bytes : 0;
+    log::info("qwen38: prefix cache enabled: tier=" + mode +
+              " host=" + std::to_string(actual_host >> 20) +
+              " MiB disk=" + std::to_string(actual_disk >> 20) +
+              " MiB min_tokens=" + std::to_string(prefix_ram_min_tokens_) +
+              " snapshot(4k)=" + std::to_string(full_snapshot >> 20) + " MiB");
 }
 
 std::size_t Qwen38Engine::prefix_snapshot_bytes(int tokens) const noexcept {
@@ -1338,11 +1412,14 @@ void Qwen38Engine::append_prefix_snapshot_spans(int tokens,
     }
 }
 
-void Qwen38Engine::store_prefix_snapshot(std::span<const int32_t> tokens, uint64_t tenant_ns) {
+bool Qwen38Engine::store_prefix_snapshot(std::span<const int32_t> tokens,
+                                         std::span<const tier::ImageDigest> image_digests,
+                                         uint64_t tenant_ns, bool warmed_prefix, bool checkpoint) {
+    last_snapshot_stored_ = false;
     if (!prefix_ram_store_ || tokens.empty() ||
         tokens.size() < static_cast<std::size_t>(prefix_ram_min_tokens_) ||
         tokens.size() > static_cast<std::size_t>(max_ctx_)) {
-        return;
+        return false;
     }
     const int n = static_cast<int>(tokens.size());
     const std::size_t expect = prefix_snapshot_bytes(n);
@@ -1352,27 +1429,83 @@ void Qwen38Engine::store_prefix_snapshot(std::span<const int32_t> tokens, uint64
     tier::Entry entry;
     entry.tokens.assign(tokens.begin(), tokens.end());
     entry.tenant_ns = tenant_ns;
+    entry.warmed_prefix = warmed_prefix;
+    entry.checkpoint = checkpoint;
+    entry.image_digests = prefix_image_digests(image_digests, n);
     entry.runtime_metadata = {static_cast<int32_t>(kPrefixSnapshotVersion),
                               static_cast<int32_t>(kv_fmt_), max_ctx_, n};
-    const auto host_stats = prefix_ram_store_->stats();
-    const std::size_t before = host_stats.host ? host_stats.host->used_bytes : 0;
+    const auto stats_before = prefix_ram_store_->stats();
+    const std::size_t before = stats_before.host ? stats_before.host->used_bytes : 0;
     const auto id = prefix_ram_store_->park(std::move(entry), spans, stream_.get(), 0);
+    last_snapshot_stored_ = id.has_value();
     if (std::getenv("QWEN38_PREFIX_DEBUG") != nullptr) {
-        log::info("qwen38 prefix RAM debug: park tokens=" + std::to_string(n) +
+        log::info("qwen38 prefix cache debug: park tokens=" + std::to_string(n) +
                   " payload=" + std::to_string(expect >> 20) + " MiB id=" +
-                  std::to_string(id.value_or(0)) + " used_before=" +
+                  std::to_string(id.value_or(0)) + " warm=" +
+                  std::to_string(warmed_prefix ? 1 : 0) + " host_used_before=" +
                   std::to_string(before >> 20) + " MiB");
     }
+    return last_snapshot_stored_;
 }
 
-void Qwen38Engine::remember_live_prefix(std::vector<int32_t>&& tokens, uint64_t tenant_ns,
-                                        bool allow_host_snapshot) {
+void Qwen38Engine::remember_live_prefix(std::vector<int32_t>&& tokens,
+                                        std::span<const tier::ImageDigest> image_digests,
+                                        uint64_t tenant_ns, bool allow_host_snapshot,
+                                        bool warmed_prefix) {
+    if (cache_isolation_ == tier::CacheIsolation::off) {
+        prefix_cache_valid_ = false;
+        prefix_cache_tokens_.clear();
+        prefix_cache_image_digests_.clear();
+        prefix_cache_tenant_ns_ = 0;
+        return;
+    }
     prefix_cache_tokens_ = std::move(tokens);
+    prefix_cache_image_digests_ =
+        prefix_image_digests(image_digests, static_cast<int>(prefix_cache_tokens_.size()));
     prefix_cache_tenant_ns_ = tenant_ns;
     prefix_cache_valid_ = true;
     if (allow_host_snapshot) {
-        store_prefix_snapshot(prefix_cache_tokens_, tenant_ns);
+        store_prefix_snapshot(prefix_cache_tokens_, prefix_cache_image_digests_, tenant_ns,
+                              warmed_prefix);
     }
+}
+
+std::size_t Qwen38Engine::flush_kv_to_disk() {
+    if (!prefix_ram_store_) return 0;
+    return prefix_ram_store_->flush_to_disk();
+}
+
+WarmStats Qwen38Engine::warm_prefix(std::span<const int32_t> prefix) {
+    if (prefix.empty()) {
+        throw std::invalid_argument("Qwen38Engine::warm_prefix: prefix is empty");
+    }
+    if (static_cast<int>(prefix.size()) >= max_ctx_) {
+        throw std::invalid_argument("Qwen38Engine::warm_prefix: prefix exceeds max_ctx_tokens");
+    }
+    warming_prefix_ = true;
+    last_snapshot_stored_ = false;
+    GenerateStats g;
+    try {
+        Prompt p{};
+        p.ids = prefix;
+        g = generate(p, 0, Sampling{}, {}, {});
+    } catch (...) {
+        warming_prefix_ = false;
+        throw;
+    }
+    warming_prefix_ = false;
+    const bool stored = last_snapshot_stored_;
+    if (stored && prefix_ram_store_) (void)prefix_ram_store_->flush_to_disk();
+    const tier::Kind kind = prefix_ram_store_ ? prefix_ram_store_->kind() : tier::Kind::host_ram;
+    WarmStats out{};
+    out.prefix_tokens = g.prompt_tokens;
+    out.reused_tokens = g.reused_tokens;
+    out.reuse = g.reuse;
+    out.prefill_s = g.prefill_s;
+    out.fingerprint = prefix_fingerprint_;
+    if (prefix_ram_store_) out.parking = prefix_ram_store_->stats();
+    out.parked = stored && (kind == tier::Kind::disk || kind == tier::Kind::host_and_disk);
+    return out;
 }
 
 void Qwen38Engine::clear_caches(tier::TierMask mask) {
@@ -1390,9 +1523,12 @@ void Qwen38Engine::clear_caches(tier::TierMask mask) {
         mtp_cache_valid_ = false;
         drafter_cache_valid_ = false;
         prefix_cache_tokens_.clear();
+        prefix_cache_image_digests_.clear();
         prefix_cache_tenant_ns_ = 0;
     }
-    if (prefix_ram_store_ && tier::has_tier(mask, tier::TierMask::l2_ram)) {
+    if (prefix_ram_store_ &&
+        (tier::has_tier(mask, tier::TierMask::l2_ram) ||
+         tier::has_tier(mask, tier::TierMask::l3_disk))) {
         prefix_ram_store_->clear(mask);
     }
 }
@@ -1442,6 +1578,8 @@ GenerateStats Qwen38Engine::generate(
             "Qwen38Engine::generate: prompt contains images but vision is disabled or mmproj "
             "was not found");
     }
+    std::vector<tier::ImageDigest> image_digests;
+    if (has_images) image_digests = compute_image_digests(prompt.images, vision_grid());
     if (max_new_tokens < 0) {
         throw std::invalid_argument("Qwen38Engine::generate: max_new_tokens must be non-negative");
     }
@@ -1454,20 +1592,23 @@ GenerateStats Qwen38Engine::generate(
     }
     CUDA_CHECK(cudaSetDevice(device_index_));
 
-    const bool constraint_active =
-        sampling.constraint != nullptr && sampling.constraint->is_active();
     bool want_spec = (drafter_ != nullptr || native_mtp_) &&
                            sampling.temperature <= 0.0f && sampling.forced.empty() &&
-                           !constraint_active && !sampling.has_logit_modifiers() &&
+                           sampling.constraint == nullptr && !sampling.has_logit_modifiers() &&
                            !want_logprobs && std::getenv("QWEN38_NO_SPEC") == nullptr;
     const char* no_cache_env = std::getenv("QWEN38_NO_PREFIX_CACHE");
     const bool prefix_cache_enabled =
-        !has_images && std::getenv("QWEN38_SPEC_SELFTEST") == nullptr &&
+        cache_isolation_ != tier::CacheIsolation::off &&
+        std::getenv("QWEN38_SPEC_SELFTEST") == nullptr &&
         (no_cache_env == nullptr || no_cache_env[0] != '1');
     const uint64_t tenant_ns =
         tier::effective_tenant_ns(cache_isolation_, prompt.tenant_ns);
+    const bool live_images_ok = tier::image_digests_match_prefix(
+        prefix_cache_image_digests_, image_digests,
+        static_cast<int64_t>(prefix_cache_tokens_.size()));
     const PrefixReusePlan reuse_plan =
-        prefix_cache_enabled && prefix_cache_valid_ && prefix_cache_tenant_ns_ == tenant_ns
+        prefix_cache_enabled && prefix_cache_valid_ && prefix_cache_tenant_ns_ == tenant_ns &&
+                live_images_ok
             ? plan_prefix_reuse(prefix_cache_tokens_, prompt.ids, true)
             : PrefixReusePlan{};
     bool reuse_hit = reuse_plan.hit();
@@ -1500,11 +1641,14 @@ GenerateStats Qwen38Engine::generate(
     if (prefix_cache_enabled && !live_skipped_for_spec && prefix_ram_store_ &&
         prompt_tokens >= prefix_ram_min_tokens_) {
         const auto ram = prefix_ram_store_->find_prefix(prompt.ids, prefix_ram_min_tokens_,
-                                                        tenant_ns);
+                                                        tenant_ns, image_digests);
         if (ram && ram->matched_tokens > reuse_tokens) {
             const int n = ram->matched_tokens;
             const auto meta = prefix_ram_store_->meta(ram->id);
             bool meta_ok = meta && meta->entry.tokens.size() == static_cast<std::size_t>(n) &&
+                           meta->entry.tenant_ns == tenant_ns &&
+                           meta->entry.image_digests ==
+                               prefix_image_digests(image_digests, n) &&
                            meta->payload_bytes == prefix_snapshot_bytes(n) &&
                            meta->entry.runtime_metadata.size() >= 4 &&
                            meta->entry.runtime_metadata[0] ==
@@ -1554,6 +1698,7 @@ GenerateStats Qwen38Engine::generate(
     mtp_cache_valid_ = false;
     drafter_cache_valid_ = false;
     prefix_cache_tokens_.clear();
+    prefix_cache_image_digests_.clear();
     prefix_cache_tenant_ns_ = 0;
     if (from_ram) {
         // Host snapshots intentionally omit MTP/DFlash2 state; drop any stale spec state.
@@ -1591,6 +1736,7 @@ GenerateStats Qwen38Engine::generate(
         mrope_thw = plan.mrope_thw;
         for (std::size_t i = 0; i < plan.images.size(); ++i) {
             const VisionPromptImageSpan& span = plan.images[i];
+            if (span.token_end <= reuse_tokens) continue;
             const PromptImage& im = prompt.images[i];
             encoded_imgs.push_back(EncodedImage{
                 span.token_pos, span.token_end,
@@ -1746,6 +1892,37 @@ GenerateStats Qwen38Engine::generate(
         const int n_chunks = (suffix_tokens + prefill_chunk_ - 1) / prefill_chunk_;
         prefill_step = (suffix_tokens + n_chunks - 1) / n_chunks;
     }
+    std::vector<int> checkpoint_positions;
+    if (prefix_cache_enabled && prefix_ram_store_ && prompt_tokens >= prefix_ram_min_tokens_) {
+        std::array<int, 4> raw_splits = prompt.checkpoint_splits;
+        const int split_count = std::clamp(prompt.checkpoint_split_count, 0, 4);
+        if (std::getenv("QWEN38_PREFIX_DEBUG") != nullptr) {
+            std::string dbg = "qwen38 prefix debug: splits=" + std::to_string(split_count);
+            for (int i = 0; i < split_count; ++i) {
+                dbg += " " + std::to_string(raw_splits[static_cast<std::size_t>(i)]);
+            }
+            dbg += " prompt=" + std::to_string(prompt_tokens) +
+                   " reuse=" + std::to_string(reuse_tokens);
+            log::info(dbg);
+        }
+        std::sort(raw_splits.begin(), raw_splits.begin() + split_count);
+        for (int i = 0; i < split_count; ++i) {
+            const int pos = raw_splits[static_cast<std::size_t>(i)];
+            if (pos < prefix_ram_min_tokens_ || pos <= reuse_tokens || pos >= prompt_tokens) continue;
+            bool inside_image = false;
+            for (const tier::ImageDigest& img : image_digests) {
+                if (img.token_count > 0 && img.start_token < pos &&
+                    pos < img.start_token + img.token_count) {
+                    inside_image = true;
+                    break;
+                }
+            }
+            if (inside_image) continue;
+            if (checkpoint_positions.empty() || pos > checkpoint_positions.back()) {
+                checkpoint_positions.push_back(pos);
+            }
+        }
+    }
     prefill_unpack_cache_.reset();
     prefill_unpack_tokens_ = 0;
     if (reuse_tokens == 0 && kv::is_sealed(kv_fmt_) && prompt_tokens > prefill_step &&
@@ -1782,7 +1959,8 @@ GenerateStats Qwen38Engine::generate(
                                    static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
                                    cudaMemcpyDeviceToDevice, stream_.get()));
     }
-    for (int off = reuse_tokens; off < prompt_tokens; off += prefill_step) {
+    std::size_t next_checkpoint = 0;
+    for (int off = reuse_tokens; off < prompt_tokens;) {
         trace("prefill chunk forward");
         if (cancel.is_requested()) {
             prefill_unpack_cache_.reset();
@@ -1792,7 +1970,16 @@ GenerateStats Qwen38Engine::generate(
             stats.finish = FinishReason::cancelled;
             return stats;
         }
-        const int n = std::min(prefill_step, prompt_tokens - off);
+        int n = std::min(prefill_step, prompt_tokens - off);
+        bool at_checkpoint = false;
+        if (next_checkpoint < checkpoint_positions.size() &&
+            checkpoint_positions[next_checkpoint] <= off + n) {
+            n = checkpoint_positions[next_checkpoint] - off;
+            at_checkpoint = true;
+            ++next_checkpoint;
+        }
+        const bool prompt_boundary = (off + n == prompt_tokens);
+        const bool want_logits = prompt_boundary || at_checkpoint;
         CUDA_CHECK(cudaMemcpyAsync(dev_tokens_.data(), prompt_ids + off,
                                    static_cast<std::size_t>(n) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_.get()));
@@ -1826,7 +2013,7 @@ GenerateStats Qwen38Engine::generate(
             uint16_t* const tap_ptr =
                 want_spec ? static_cast<uint16_t*>(taps_prompt_dev_.data()) : nullptr;
             forward(static_cast<const int32_t*>(dev_tokens_.data()), n, off,
-                    off + n == prompt_tokens, n - 1, false, tap_ptr, nullptr, false, mrope_dev,
+                    want_logits, n - 1, false, tap_ptr, nullptr, false, mrope_dev,
                     vis_ptr, vis_rows_host.data(), static_cast<int>(vis_rows_host.size()));
             if (want_spec) {
                 if (drafter_ != nullptr) {
@@ -1843,7 +2030,7 @@ GenerateStats Qwen38Engine::generate(
         } else if (want_spec) {
             uint16_t* const tap_ptr = static_cast<uint16_t*>(taps_prompt_dev_.data());
             forward(static_cast<const int32_t*>(dev_tokens_.data()), n, off,
-                    off + n == prompt_tokens, n - 1, false, tap_ptr, nullptr, false);
+                    want_logits, n - 1, false, tap_ptr, nullptr, false);
             if (drafter_ != nullptr) {
                 if (std::getenv("QWEN38_SKIP_TAPS") == nullptr) {
                     drafter_->note_prompt(std::span<const int32_t>(prompt_ids + off, n),
@@ -1855,8 +2042,21 @@ GenerateStats Qwen38Engine::generate(
             trace("prefill chunk done");
         } else {
             forward(static_cast<const int32_t*>(dev_tokens_.data()), n, off,
-                    off + n == prompt_tokens, n - 1);
+                    want_logits, n - 1);
         }
+        if (at_checkpoint) {
+            CUDA_CHECK(cudaMemcpyAsync(prefix_logits_.data(), dev_logits_.data(),
+                                       static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream_.get()));
+            store_prefix_snapshot(std::span<const int32_t>(prompt.ids.data(), off + n),
+                                  image_digests, tenant_ns, warming_prefix_,
+                                  /*checkpoint=*/true);
+        }
+        if (on_prefill_progress) {
+            const int done = std::clamp(off + n - reuse_tokens, 0, suffix_tokens);
+            on_prefill_progress(done, suffix_tokens);
+        }
+        off += n;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
     prefill_unpack_cache_.reset();
@@ -1869,9 +2069,10 @@ GenerateStats Qwen38Engine::generate(
     }
     trace("prefill sync done");
     if (reuse_tokens == 0) {
-        if (!has_images) state_tokens.assign(prompt_ids, prompt_ids + prompt_tokens);
+        state_tokens.assign(prompt.ids.begin(), prompt.ids.end());
     } else if (suffix_tokens > 0) {
-        state_tokens.insert(state_tokens.end(), prompt_ids + reuse_tokens, prompt_ids + prompt_tokens);
+        state_tokens.insert(state_tokens.end(), prompt.ids.begin() + reuse_tokens,
+                            prompt.ids.end());
     }
     if (suffix_tokens > 0) {
         CUDA_CHECK(cudaMemcpyAsync(prefix_logits_.data(), dev_logits_.data(),
@@ -1885,9 +2086,10 @@ GenerateStats Qwen38Engine::generate(
     stats.ttft_s = stats.prefill_s;
     if (budget == 0) {
         stats.finish = hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
-        if (!has_images && state_tokens.size() == static_cast<std::size_t>(prompt_tokens)) {
+        if (state_tokens.size() == static_cast<std::size_t>(prompt_tokens)) {
             const bool taps_ok = std::getenv("QWEN38_SKIP_TAPS") == nullptr;
-            remember_live_prefix(std::move(state_tokens), tenant_ns, prefix_cache_enabled);
+            remember_live_prefix(std::move(state_tokens), image_digests, tenant_ns,
+                                 prefix_cache_enabled, warming_prefix_);
             mtp_cache_valid_ = native_mtp_ && want_spec && taps_ok;
             drafter_cache_valid_ = drafter_ != nullptr && want_spec && taps_ok;
         }
@@ -2160,13 +2362,11 @@ GenerateStats Qwen38Engine::generate(
                             false);
                     const bool spec_pair_was_synced = spec_cache_synced;
                     spec_cache_synced = false;
-                    if (!has_images) {
-                        state_tokens.push_back(batch_host[0]);
-                        CUDA_CHECK(cudaMemcpyAsync(
-                            prefix_logits_.data(), dev_logits_.data(),
-                            static_cast<std::size_t>(vocab) * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_.get()));
-                    }
+                    state_tokens.push_back(batch_host[0]);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        prefix_logits_.data(), dev_logits_.data(),
+                        static_cast<std::size_t>(vocab) * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream_.get()));
                     run_argmax(decode_arena_.data(), decode_arena_.bytes(),
                                static_cast<const float*>(dev_logits_.data()), 1);
                     const int32_t next_tok = argmax_host[0];
@@ -2276,15 +2476,13 @@ GenerateStats Qwen38Engine::generate(
                 commit_gdn_state(keep_rows);
                 const bool spec_pair_was_synced = spec_cache_synced;
                 spec_cache_synced = false;
-                if (!has_images) {
-                    for (int i = 0; i < keep_rows; ++i) state_tokens.push_back(batch_host[i]);
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        prefix_logits_.data(),
-                        static_cast<const float*>(verify_logits_.data()) +
-                            static_cast<std::size_t>(keep_rows - 1) * static_cast<std::size_t>(vocab),
-                        static_cast<std::size_t>(vocab) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, stream_.get()));
-                }
+                for (int i = 0; i < keep_rows; ++i) state_tokens.push_back(batch_host[i]);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    prefix_logits_.data(),
+                    static_cast<const float*>(verify_logits_.data()) +
+                        static_cast<std::size_t>(keep_rows - 1) * static_cast<std::size_t>(vocab),
+                    static_cast<std::size_t>(vocab) * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream_.get()));
                 const int32_t committed[8] = {
                     accepted > 0 ? draft_host[0] : next_tok,
                     accepted > 1 ? draft_host[1] : next_tok,
@@ -2326,9 +2524,10 @@ GenerateStats Qwen38Engine::generate(
         }
         CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
         const std::size_t cached_token_count = state_tokens.size();
-        if (!has_images && (!cancel.is_requested() || cancel.is_stop_sequence()) &&
+        if ((!cancel.is_requested() || cancel.is_stop_sequence()) &&
             state_tokens.size() == static_cast<std::size_t>(pos)) {
-            remember_live_prefix(std::move(state_tokens), tenant_ns, prefix_cache_enabled);
+            remember_live_prefix(std::move(state_tokens), image_digests, tenant_ns,
+                                 prefix_cache_enabled, warming_prefix_);
             mtp_cache_valid_ = native_mtp_ && taps_ok && spec_cache_synced;
             drafter_cache_valid_ = drafter_ != nullptr && taps_ok && spec_cache_synced;
         }
@@ -2443,6 +2642,9 @@ GenerateStats Qwen38Engine::generate(
                 static_cast<const float*>(dev_logits_.data()),
                 static_cast<float*>(dev_logits_.data()), nullptr, 1, vocab,
                 stream_.get());
+            logits = models::apply_single_bitmask(
+                bitmask_buf_, logits, static_cast<float*>(dev_logits_.data()), vocab, vocab,
+                sampling.constraint.get(), stream_.get());
             nn::Ctx c = nn::Ctx::over(decode_arena_.data(), decode_arena_.bytes(), stream_.get());
             auto sc = c.scope();
             auto* const argmax_dev = static_cast<int32_t*>(dev_out_token_.data());
@@ -2491,6 +2693,14 @@ GenerateStats Qwen38Engine::generate(
                 logprob_host.data(), vocab, std::span<const int32_t>(&tok, 1), top_k);
         }
 
+        if (sampling.constraint != nullptr) {
+            const int mark = sampling.constraint->checkpoint();
+            if (sampling.constraint->try_accept(tok)) {
+                sampling.constraint->commit();
+            } else {
+                sampling.constraint->rollback_to(mark);
+            }
+        }
         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
         ++generated;
         stats.generated_tokens = generated;
@@ -2573,13 +2783,11 @@ GenerateStats Qwen38Engine::generate(
         }
         if (tt.on && tt.armed) (void)cudaEventRecord(tt.b, stream_.get());
         ++pos;
-        if (!has_images) state_tokens.push_back(tok);
+        state_tokens.push_back(tok);
     }
-    if (!has_images) {
-        CUDA_CHECK(cudaMemcpyAsync(prefix_logits_.data(), dev_logits_.data(),
-                                   static_cast<std::size_t>(vocab) * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, stream_.get()));
-    }
+    CUDA_CHECK(cudaMemcpyAsync(prefix_logits_.data(), dev_logits_.data(),
+                               static_cast<std::size_t>(vocab) * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream_.get()));
     CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
     if (std::getenv("QWEN38_PREFIX_DEBUG") != nullptr) {
         log::info("qwen38 prefix debug end: images=" + std::to_string(has_images ? 1 : 0) +
@@ -2588,9 +2796,10 @@ GenerateStats Qwen38Engine::generate(
                   " pos=" + std::to_string(pos) +
                   " finish=" + std::to_string(static_cast<int>(finish)));
     }
-    if (!has_images && (!cancel.is_requested() || cancel.is_stop_sequence()) &&
+    if ((!cancel.is_requested() || cancel.is_stop_sequence()) &&
         state_tokens.size() == static_cast<std::size_t>(pos)) {
-        remember_live_prefix(std::move(state_tokens), tenant_ns, prefix_cache_enabled);
+        remember_live_prefix(std::move(state_tokens), image_digests, tenant_ns,
+                             prefix_cache_enabled, warming_prefix_);
         if (std::getenv("QWEN38_PREFIX_DEBUG") != nullptr) {
             log::info("qwen38 prefix debug: stored=" +
                       std::to_string(prefix_cache_tokens_.size()) + " pos=" +

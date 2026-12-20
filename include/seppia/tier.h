@@ -133,6 +133,7 @@ struct Entry {
     std::vector<int32_t> drafter_context;
     std::vector<int32_t> runtime_metadata;
     bool warmed_prefix = false;
+    bool checkpoint = false;
     uint64_t tenant_ns = 0;
     std::vector<ImageDigest> image_digests;
 };

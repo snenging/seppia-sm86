@@ -105,7 +105,7 @@ struct Weights {
 };
 
 std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path, const ModelConfig& cfg,
-                                      Stream stream);
+                                      Stream stream, std::span<const LoraAdapterSpec> loras = {});
 
 class Qwen38Engine final : public Engine {
   public:
@@ -124,6 +124,8 @@ class Qwen38Engine final : public Engine {
     }
     LiveStats live_stats() const override;
     void clear_caches(tier::TierMask mask = tier::TierMask::all) override;
+    std::size_t flush_kv_to_disk() override;
+    WarmStats warm_prefix(std::span<const int32_t> prefix) override;
 
     GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
                            std::span<const int32_t> stop_ids,
@@ -176,14 +178,19 @@ class Qwen38Engine final : public Engine {
     void mtp_draft_recursive(int32_t first_draft, int start_hidden_slot);
     void mtp_reset();
 
-    // Host-RAM prefix snapshot cache (KV + GDN state + GDN counters + logits + tokens).
+    // Prefix snapshots (KV + GDN state + GDN counters + logits + tokens) in host RAM / NVMe.
     void init_prefix_ram_store(const Options& options);
     std::size_t prefix_snapshot_bytes(int tokens) const noexcept;
     void append_prefix_snapshot_spans(int tokens, std::vector<ConstDeviceSpan>* out) const;
     void append_prefix_snapshot_spans(int tokens, std::vector<DeviceSpan>* out) const;
-    void store_prefix_snapshot(std::span<const int32_t> tokens, uint64_t tenant_ns);
-    void remember_live_prefix(std::vector<int32_t>&& tokens, uint64_t tenant_ns,
-                              bool allow_host_snapshot);
+    bool store_prefix_snapshot(std::span<const int32_t> tokens,
+                               std::span<const tier::ImageDigest> image_digests,
+                               uint64_t tenant_ns, bool warmed_prefix = false,
+                               bool checkpoint = false);
+    void remember_live_prefix(std::vector<int32_t>&& tokens,
+                              std::span<const tier::ImageDigest> image_digests,
+                              uint64_t tenant_ns, bool allow_host_snapshot,
+                              bool warmed_prefix = false);
     int device_index_ = 0;
     gpu::Facts facts_{};
     gpu::Profile profile_{};
@@ -237,19 +244,26 @@ class Qwen38Engine final : public Engine {
     cuda::PinnedHost penalty_host_;
     cuda::PinnedHost token_host_;
     models::PenaltyBuf penalty_buf_{};
+    std::vector<uint32_t> bitmask_host_;
+    cuda::DeviceBuffer bitmask_dev_;
+    models::BitmaskBuf bitmask_buf_{};
     int32_t* host_token_ = nullptr;
     double ready_s_ = 0.0;
 
     // Request-level prefix reuse: one live GDN/KV state and the tokens/logits at its end.
     std::vector<int32_t> prefix_cache_tokens_;
+    std::vector<tier::ImageDigest> prefix_cache_image_digests_;
     uint64_t prefix_cache_tenant_ns_ = 0;
     bool prefix_cache_valid_ = false;
     bool mtp_cache_valid_ = false;
     bool drafter_cache_valid_ = false;
-    // Host-RAM snapshots of the same state, keyed by longest matching token prefix.
+    // Host-RAM / disk snapshots of the same state, keyed by longest matching prefix.
     std::unique_ptr<tier::Store> prefix_ram_store_;
+    tier::Fingerprint prefix_fingerprint_{};
     tier::CacheIsolation cache_isolation_ = tier::CacheIsolation::global;
     int prefix_ram_min_tokens_ = 256;
+    bool warming_prefix_ = false;
+    bool last_snapshot_stored_ = false;
 
     // Optional DFlash2 speculative decoding state (draft block verification).
     std::unique_ptr<draft::Drafter> drafter_;
