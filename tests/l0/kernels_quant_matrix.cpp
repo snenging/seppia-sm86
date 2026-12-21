@@ -558,6 +558,22 @@ void test_tail_safe_and_edge_cases(Rng& rng, const gpu::Facts& facts, const gpu:
         SEPPIA_TEST_CHECK(check_dp4a_parity("tail_gemv", got, ref));
     }
 
+    {
+        const int rows = 33;
+        const int cols = 512;
+        constexpr int k_m = 8;
+        const DenseMat dm = make_dense(rng, rows, cols, F::iq3_xxs, 0.2);
+        const weights::Dense w = dm.desc();
+        const auto x_f = randn_bf16(rng, sz(k_m, cols), 0.8f);
+        DeviceArray<uint16_t> x_dev(to_bf16(x_f));
+        DeviceArray<float> y_dev(sz(k_m, rows));
+        kernels::dense::gemv(x_dev.get(), k_m, cols, w, y_dev.get(), facts, paths, stream);
+        cuda::sync_download(stream);
+        const auto got = download_vec<float>(y_dev.get(), sz(k_m, rows));
+        const auto ref = matmul_ref_f64(x_f, k_m, cols, dm.ref_vals, rows);
+        SEPPIA_TEST_CHECK(check_dp4a_parity("tail_gemv_iq3_xxs_m8", got, ref));
+    }
+
     for (auto [fmt, r, c] : std::array<std::tuple<F, int, int>, 2>{
              {{F::mxfp8_block32, 33, 288}, {F::fp8_block, 129, 160}}}) {
         const MxDenseHolder mh = make_mx_dense(rng, r, c, fmt);

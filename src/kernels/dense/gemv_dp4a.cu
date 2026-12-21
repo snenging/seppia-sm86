@@ -455,14 +455,17 @@ gemv_mma_quant_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                       const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
     static_assert(M >= 2 && M <= 8);
     static_assert(Fmt == weights::DenseFormat::iq4_xs || Fmt == weights::DenseFormat::q4_k ||
-                  Fmt == weights::DenseFormat::iq3_s);
+                  Fmt == weights::DenseFormat::iq3_s ||
+                  Fmt == weights::DenseFormat::iq3_xxs);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
     constexpr int k_hdr_words = (Fmt == weights::DenseFormat::q4_k) ? 4 : 2;
     constexpr std::size_t k_block_bytes =
         (Fmt == weights::DenseFormat::q4_k)
             ? sizeof(BlockQ4_K)
-            : ((Fmt == weights::DenseFormat::iq4_xs) ? sizeof(BlockIQ4_XS)
-                                                     : sizeof(BlockIQ3_S));
+            : ((Fmt == weights::DenseFormat::iq4_xs)
+                   ? sizeof(BlockIQ4_XS)
+                   : ((Fmt == weights::DenseFormat::iq3_xxs) ? sizeof(BlockIQ3_XXS)
+                                                              : sizeof(BlockIQ3_S)));
     union Smem {
         struct {
             uint32_t w[16][68];
@@ -512,6 +515,15 @@ gemv_mma_quant_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
             for (int k = 0; k < 4; ++k) {
                 const int rr = row_base + k;
                 unpack_iq3s_to_smem(raw_r[k], lane, sm.q.w[rr], sm.q.ds[rr]);
+            }
+        } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int rr = row_base + k;
+                const int phys = resolve_phys(rr);
+                const auto* ptr = w_bytes + static_cast<std::size_t>(phys) * row_bytes +
+                                  static_cast<std::size_t>(c) * k_block_bytes;
+                unpack_iq3xxs_to_smem(ptr, lane, sm.q.w[rr], sm.q.ds[rr]);
             }
         } else {
             uint32_t hdr_r[4] = {0u, 0u, 0u, 0u};
@@ -1328,6 +1340,15 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
             if (w.format == weights::DenseFormat::iq3_s) {
                 constexpr auto k_fn =
                     gemv_mma_quant_kernel<weights::DenseFormat::iq3_s, M, Epi, Gather, Evict>;
+                set_smem_carveout_once(k_fn, 100);
+                const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+                launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
+                             epi);
+                return;
+            }
+            if (w.format == weights::DenseFormat::iq3_xxs) {
+                constexpr auto k_fn =
+                    gemv_mma_quant_kernel<weights::DenseFormat::iq3_xxs, M, Epi, Gather, Evict>;
                 set_smem_carveout_once(k_fn, 100);
                 const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
                 launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
