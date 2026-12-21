@@ -976,7 +976,7 @@ void Qwen38Engine::seal_step_all_layers(int m, cudaStream_t stream) const {
     kernels::attn::gqa_seal_step(st, stream);
 }
 
-void Qwen38Engine::commit_gdn_state(int keep_rows) {
+void Qwen38Engine::commit_gdn_state(int keep_rows, bool from_wide_verify) {
     if (keep_rows <= 0) return;
     SEPPIA_CHECK(keep_rows <= k_wide_verify_rows, "qwen38: invalid GDN commit row count");
     const int v_heads = model_.gdn_v_heads;
@@ -1005,7 +1005,10 @@ void Qwen38Engine::commit_gdn_state(int keep_rows) {
     __nv_bfloat16* dev_wide_qkv = nullptr;
     __nv_bfloat16* dev_wide_a = nullptr;
     __nv_bfloat16* dev_wide_b = nullptr;
-    if (keep_rows > 8) {
+    if (!from_wide_verify && keep_rows > 8) {
+        SEPPIA_CHECK(false, "qwen38: narrow GDN commit exceeds 8 rows");
+    }
+    if (from_wide_verify) {
         SEPPIA_CHECK(wide_gdn_commit_stash_.data() != nullptr,
                      "qwen38: wide GDN commit scratch missing");
         dev_wide_qkv = static_cast<__nv_bfloat16*>(wide_gdn_commit_stash_.data());
@@ -1031,7 +1034,7 @@ void Qwen38Engine::commit_gdn_state(int keep_rows) {
         const __nv_bfloat16* raw_qkv = nullptr;
         const __nv_bfloat16* raw_a = nullptr;
         const __nv_bfloat16* raw_b = nullptr;
-        if (keep_rows <= 8) {
+        if (!from_wide_verify) {
             raw_qkv = stash_qkv + static_cast<std::size_t>(gi) * 8u * qkv_dim;
             raw_a = stash_a + static_cast<std::size_t>(gi) * 8u * v_heads;
             raw_b = stash_b + static_cast<std::size_t>(gi) * 8u * v_heads;

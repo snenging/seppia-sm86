@@ -164,7 +164,7 @@ class Qwen38Engine final : public Engine {
                          bool pos_dev_mode, nn::Tensor<const __nv_bfloat16> x,
                          nn::Tensor<__nv_bfloat16> out, bool spec_verify = false,
                          int x_q8_slot = -1, const int32_t* mrope_thw_dev = nullptr);
-    void commit_gdn_state(int keep_rows);
+    void commit_gdn_state(int keep_rows, bool from_wide_verify = false);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
     void mlp_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                    nn::Tensor<__nv_bfloat16> h, int x_q8_slot = -1);
@@ -206,6 +206,7 @@ class Qwen38Engine final : public Engine {
     gpu::Paths paths_{};
     ModelConfig model_{};
     int max_ctx_ = 0;
+    std::size_t vram_reserve_bytes_ = std::size_t{512} << 20;
     kv::Format kv_fmt_ = kv::Format::fp8;
     int prefill_chunk_ = 256;
     std::string model_id_ = "qwen3.8-27b";

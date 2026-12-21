@@ -686,7 +686,7 @@ void test_adversarial_corruption_fingerprints_and_readonly_dir() {
     }
     {
         std::string bad_token = valid_raw;
-        bad_token[112] ^= 0x01;
+        bad_token[120] ^= 0x01;
         assert_corrupt_unlinked(std::move(bad_token));
     }
     {

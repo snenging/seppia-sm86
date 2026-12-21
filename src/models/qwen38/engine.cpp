@@ -143,6 +143,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
 
     stream_ = cuda::OwnedStream::create();
     kv_fmt_ = resolve_kv_format(profile_.precision.kv);
+    vram_reserve_bytes_ = options.vram_reserve_bytes.value_or(std::size_t{512} << 20);
 
     for (const LoraAdapterSpec& lora : options.loras) {
         SEPPIA_CHECK(lora.mode == LoraMode::folded,
@@ -202,7 +203,7 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         }
         // Tell the drafter to expect the KV cache, GDN states and arena on top of it: with
         // tight headroom the selector codebooks are then pinned in host RAM instead of VRAM.
-        ds.vram_reserve_bytes = std::size_t{1100} << 20;
+        ds.vram_reserve_bytes = std::max(vram_reserve_bytes_, std::size_t{1100} << 20);
         draft::SharedWeights shared{};
         shared.embed = weights_->embed;
         shared.unembed = weights_->lm_head;
@@ -442,8 +443,8 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     // Prefill chunk is a manual setting; validate its arena + tap buffers fit, but do not
     // auto-probe or silently step down to another chunk size.
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    // Keep ~0.5 GiB headroom so long-context runs (e.g. 128k seal4) stay memory-safe.
-    const std::size_t arena_reserve = std::size_t{512} << 20;
+    // Keep the configured headroom so long-context runs stay memory-safe.
+    const std::size_t arena_reserve = vram_reserve_bytes_;
     const std::size_t arena_budget =
         free_bytes > arena_reserve + spec_extra ? free_bytes - arena_reserve - spec_extra
                                                 : std::size_t{0};
@@ -454,7 +455,9 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
                  "qwen38: prefill chunk=" + std::to_string(chosen_chunk) + " requires " +
                      std::to_string(required_bytes >> 20) + " MiB arena+taps but only " +
                      std::to_string(arena_budget >> 20) +
-                     " MiB is available after KV cache and 512 MiB reserve; lower prefill chunk");
+                     " MiB is available after KV cache and " +
+                     std::to_string(vram_reserve_bytes_ >> 20) +
+                     " MiB reserve; lower prefill chunk or --vram-reserve");
     prefill_chunk_ = chosen_chunk;
     prefill_arena_ = cuda::DeviceBuffer(arena_bytes);
     if (drafter_ || native_mtp_) {
@@ -2044,7 +2047,7 @@ GenerateStats Qwen38Engine::generate(
         const std::size_t cache_bytes = elems * 2 * sizeof(uint16_t);
         std::size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-            free_b > cache_bytes + (std::size_t{512} << 20)) {
+            free_b > cache_bytes + vram_reserve_bytes_) {
             prefill_unpack_cache_ = cuda::DeviceBuffer(cache_bytes);
             prefill_unpack_tokens_ = prompt_tokens;
             log::info("qwen38: seal prefill unpack cache=" +
@@ -2415,8 +2418,6 @@ GenerateStats Qwen38Engine::generate(
             stop = true;
         }
         uint64_t draft_seed = models::resolve_seed(sampling.seed);
-        int64_t dbg_rows_n = 0, dbg_u1 = 0, dbg_in16 = 0, dbg_sel = 0, dbg_u1_j0 = 0,
-                dbg_in16_j0 = 0, dbg_j0_n = 0;
         if (!stop) {
             if (!native_mtp_ && drafter_) {
                 const int32_t seed_tok = anchor;
@@ -2458,51 +2459,6 @@ GenerateStats Qwen38Engine::generate(
                 prop = drafter_->propose(anchor, pos, 0.0f, draft_seed++, stream_.get());
             }
             trace("propose done");
-            // v0.8.1 DFlash2 does not expose the dense fork's proposal debug dump; keep a disabled
-            // stub so the QWEN38_SPEC_DEBUG instrumentation below compiles and stays inactive.
-            struct DbgProposalStub {
-                int k = 0;
-                int rows = 0;
-                std::array<uint16_t, 1> stages{};
-                std::array<int32_t, 1> ids{};
-                std::array<float, 1> unary{};
-                std::array<int32_t, 1> tokens{};
-            };
-            DbgProposalStub dbg_last;
-            bool dbg_have = false;
-            auto capture_dbg = [&]() {};
-            capture_dbg();
-            if (const char* dump_path = std::getenv("QWEN38_SPEC_DUMP");
-                dump_path != nullptr && dbg_have) {
-                auto* d2 = dynamic_cast<dflash2::DFlash2*>(drafter_.get());
-                if (d2 != nullptr) {
-                    const int blk = d2->config().block_size;
-                    const int32_t hdr[10] = {prompt_tokens, num_taps_, model_.hidden, blk,
-                                             d2->config().num_layers, dbg_last.k, dbg_last.rows,
-                                             pos, anchor, d2->config().mask_token_id};
-                    std::vector<uint16_t> tap_host(static_cast<std::size_t>(prompt_tokens) *
-                                                   static_cast<std::size_t>(num_taps_) *
-                                                   static_cast<std::size_t>(model_.hidden));
-                    CUDA_CHECK(cudaMemcpy(tap_host.data(), taps_prompt_dev_.data(),
-                                          tap_host.size() * sizeof(uint16_t),
-                                          cudaMemcpyDeviceToHost));
-                    std::ofstream ofs(dump_path, std::ios::binary);
-                    ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-                    ofs.write(reinterpret_cast<const char*>(prompt.ids.data()),
-                              static_cast<std::streamsize>(sizeof(int32_t) * prompt_tokens));
-                    ofs.write(reinterpret_cast<const char*>(tap_host.data()),
-                              static_cast<std::streamsize>(tap_host.size() * 2));
-                    ofs.write(reinterpret_cast<const char*>(dbg_last.stages.data()),
-                              static_cast<std::streamsize>(dbg_last.stages.size() * 2));
-                    ofs.write(reinterpret_cast<const char*>(dbg_last.ids.data()),
-                              static_cast<std::streamsize>(dbg_last.ids.size() * 4));
-                    ofs.write(reinterpret_cast<const char*>(dbg_last.unary.data()),
-                              static_cast<std::streamsize>(dbg_last.unary.size() * 4));
-                    ofs.write(reinterpret_cast<const char*>(dbg_last.tokens.data()),
-                              static_cast<std::streamsize>(dbg_last.tokens.size() * 4));
-                    log::info("spec dump written: " + std::string(dump_path));
-                }
-            }
             while (!stop && generated < budget && pos < max_ctx_) {
                 trace("round top");
                 if (cancel.is_requested()) {
@@ -2614,7 +2570,6 @@ GenerateStats Qwen38Engine::generate(
                                 std::span<const int32_t>(vt, 1), nullptr,
                                 static_cast<const uint16_t*>(taps_verify_dev_.data()), round_pos + 1,
                                 0.0f, draft_seed++, stream_.get());
-                            capture_dbg();
                         }
                         spec_cache_synced = spec_pair_was_synced;
                     };
@@ -2645,27 +2600,6 @@ GenerateStats Qwen38Engine::generate(
                     }
                 }
                 const int32_t next_tok = argmax_host[accepted];
-                if (dbg_have && dbg_last.k >= 1 && dbg_last.rows > 0) {
-                    for (int j = 0; j < k_draft && j < dbg_last.rows; ++j) {
-                        const int32_t truth = argmax_host[j];
-                        const int32_t* row_ids = dbg_last.ids.data() + j * dbg_last.k;
-                        bool in16 = false;
-                        for (int q = 0; q < dbg_last.k; ++q)
-                            if (row_ids[q] == truth) in16 = true;
-                        const bool u1 = (row_ids[0] == truth);
-                        const bool sel =
-                            (dbg_last.tokens[static_cast<std::size_t>(j)] == truth);
-                        ++dbg_rows_n;
-                        dbg_u1 += u1 ? 1 : 0;
-                        dbg_in16 += in16 ? 1 : 0;
-                        dbg_sel += sel ? 1 : 0;
-                        if (j == 0) {
-                            ++dbg_j0_n;
-                            dbg_u1_j0 += u1 ? 1 : 0;
-                            dbg_in16_j0 += in16 ? 1 : 0;
-                        }
-                    }
-                }
                 if (std::getenv("QWEN38_SPEC_DEBUG") != nullptr && rounds < 8) {
                     std::string msg = "spec round pos=" + std::to_string(round_pos) +
                                       " k=" + std::to_string(k_draft) +
@@ -2674,26 +2608,6 @@ GenerateStats Qwen38Engine::generate(
                     msg += " argmax=";
                     for (int i = 0; i < m; ++i) msg += std::to_string(argmax_host[i]) + ",";
                     log::info(msg);
-                    if (dbg_have && dbg_last.k >= 1) {
-                        for (int j = 0; j < k_draft && j < dbg_last.rows; ++j) {
-                            const int32_t truth = argmax_host[j];
-                            const int32_t* row_ids = dbg_last.ids.data() + j * dbg_last.k;
-                            const float* row_u = dbg_last.unary.data() + j * dbg_last.k;
-                            int rank = -1;
-                            for (int q = 0; q < dbg_last.k; ++q)
-                                if (row_ids[q] == truth) rank = q;
-                            const int32_t u1 = row_ids[0];
-                            const int32_t sel = dbg_last.tokens[static_cast<std::size_t>(j)];
-                            log::info("  dbg j=" + std::to_string(j) + " true=" +
-                                      std::to_string(truth) + " unary1=" + std::to_string(u1) +
-                                      " u=" + std::to_string(row_u[0]) + " rank=" +
-                                      std::to_string(rank) + " sel=" + std::to_string(sel) +
-                                      " cands=" + std::to_string(row_ids[0]) + "," +
-                                      std::to_string(row_ids[1]) + "," +
-                                      std::to_string(row_ids[2]) + "," +
-                                      std::to_string(row_ids[3]));
-                        }
-                    }
                 }
                 ++rounds;
                 accepted_total += accepted;
@@ -2705,7 +2619,7 @@ GenerateStats Qwen38Engine::generate(
                 }
                 const int keep_rows = accepted + 1;
                 if (stop) break;
-                commit_gdn_state(keep_rows);
+                commit_gdn_state(keep_rows, wide_round);
                 const bool spec_pair_was_synced = spec_cache_synced;
                 spec_cache_synced = false;
                 for (int i = 0; i < keep_rows; ++i) state_tokens.push_back(batch_host[i]);
@@ -2744,7 +2658,6 @@ GenerateStats Qwen38Engine::generate(
                             static_cast<const uint16_t*>(taps_verify_dev_.data()), round_pos + 1,
                             0.0f, draft_seed++, stream_.get());
                         if (wide_round) drafter_->on_wide_round(wide_proposed, accepted);
-                        capture_dbg();
                     }
                     spec_cache_synced = spec_pair_was_synced;
                 }
@@ -2801,27 +2714,6 @@ GenerateStats Qwen38Engine::generate(
                           stats.prompt_tokens, stats.generated_tokens, stats.prefill_s, dec_s, tps,
                           rounds, accepted_total);
             log::info(buf);
-            if (dbg_rows_n > 0) {
-                char db[256];
-                std::snprintf(db, sizeof(db),
-                              "qwen38 draft quality: rows=%lld unary_top1=%lld(%.1f%%) in_top16=%lld "
-                              "(%.1f%%) selector=%lld(%.1f%%) | j0: n=%lld top1=%lld(%.1f%%) "
-                              "in16=%lld(%.1f%%)",
-                              static_cast<long long>(dbg_rows_n), static_cast<long long>(dbg_u1),
-                              100.0 * static_cast<double>(dbg_u1) / static_cast<double>(dbg_rows_n),
-                              static_cast<long long>(dbg_in16),
-                              100.0 * static_cast<double>(dbg_in16) /
-                                  static_cast<double>(dbg_rows_n),
-                              static_cast<long long>(dbg_sel),
-                              100.0 * static_cast<double>(dbg_sel) / static_cast<double>(dbg_rows_n),
-                              static_cast<long long>(dbg_j0_n), static_cast<long long>(dbg_u1_j0),
-                              100.0 * static_cast<double>(dbg_u1_j0) /
-                                  static_cast<double>(dbg_j0_n > 0 ? dbg_j0_n : 1),
-                              static_cast<long long>(dbg_in16_j0),
-                              100.0 * static_cast<double>(dbg_in16_j0) /
-                                  static_cast<double>(dbg_j0_n > 0 ? dbg_j0_n : 1));
-                log::info(db);
-            }
         }
         return stats;
     }
