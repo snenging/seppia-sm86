@@ -416,6 +416,11 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int ma
     if (w.rows == 0) return;
     SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr, "dense::dequant_rows: null pointer");
 
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        detail::s8tc_dequant_rows(w, out_bf16, stream);
+        return;
+    }
+
     if (is_iq_ext_format(w.format)) {
         dequant_iq_ext_rows(w, out_bf16, stream);
         return;
@@ -423,11 +428,6 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int ma
 
     if (w.format == weights::DenseFormat::exl3) {
         exl3_dequant_rows_bf16(w, out_bf16, stream);
-        return;
-    }
-
-    if (w.layout == weights::DenseLayout::s8tc_16x32) {
-        detail::s8tc_dequant_rows(w, out_bf16, stream);
         return;
     }
 

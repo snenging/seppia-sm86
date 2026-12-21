@@ -160,6 +160,76 @@ double swiglu_ref_f64(double gate, double up, bool softcap) {
     return (g * sig) * u;
 }
 
+// Local test-data + CPU reference for pq2_0 / ptq1_0 (host dequant_row_f32 does not
+// cover these two formats yet). The decode below mirrors iq_decode8 in iq_ext.cu.
+DenseMat make_iq_ext_custom_dense(Rng& rng, int rows, int cols, weights::DenseFormat fmt,
+                                  double sd) {
+    SEPPIA_TEST_CHECK(fmt == weights::DenseFormat::pq2_0 ||
+                      fmt == weights::DenseFormat::ptq1_0);
+    constexpr int kQK = 128;
+    SEPPIA_TEST_CHECK(cols % kQK == 0);
+    const int block_bytes = (fmt == weights::DenseFormat::pq2_0) ? 34 : 28;
+    const int nblk = cols / kQK;
+    const std::size_t row_bytes = sz(nblk) * block_bytes;
+
+    DenseMat m;
+    m.rows = rows;
+    m.cols = cols;
+    m.fmt = fmt;
+    m.ref_vals.resize(sz(rows, cols));
+    std::vector<uint8_t> raw(sz(rows) * row_bytes, 0u);
+    static constexpr uint8_t kPow3[6] = {1, 3, 9, 27, 81, 243};
+
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nblk; ++b) {
+            uint8_t* p = raw.data() + sz(r) * row_bytes + sz(b) * block_bytes;
+            const uint16_t dh =
+                f32_to_f16(static_cast<float>(sd * rng.uniform(0.5, 1.5)));
+            const double d = static_cast<double>(f16_to_f32(dh));
+            if (fmt == weights::DenseFormat::pq2_0) {
+                std::memcpy(p, &dh, 2);
+                for (int i = 2; i < 34; ++i) p[i] = static_cast<uint8_t>(rng.next() & 0xFFu);
+                for (int idx = 0; idx < kQK; ++idx) {
+                    const int sub = idx & ~7;
+                    const int off = 2 + (sub >> 2);
+                    const uint16_t bits = static_cast<uint16_t>(
+                        static_cast<uint16_t>(p[off]) |
+                        (static_cast<uint16_t>(p[off + 1]) << 8));
+                    const int q = (bits >> (2 * (idx & 7))) & 3;
+                    m.ref_vals[sz(r, cols) + sz(b * kQK + idx)] =
+                        static_cast<double>(q - 1) * d;
+                }
+            } else {
+                for (int i = 0; i < 26; ++i) p[i] = static_cast<uint8_t>(rng.next() & 0xFFu);
+                std::memcpy(p + 26, &dh, 2);
+                for (int idx = 0; idx < kQK; ++idx) {
+                    uint8_t q;
+                    if (idx < 120) {
+                        if (idx < 80) {
+                            q = static_cast<uint8_t>(
+                                static_cast<unsigned>(p[idx & 15]) * kPow3[idx >> 4]);
+                        } else {
+                            const int k = idx - 80;
+                            q = static_cast<uint8_t>(
+                                static_cast<unsigned>(p[16 + (k & 7)]) * kPow3[k >> 3]);
+                        }
+                    } else {
+                        const int k = idx - 120;
+                        q = static_cast<uint8_t>(
+                            static_cast<unsigned>(p[24 + (k & 1)]) * kPow3[k >> 1]);
+                    }
+                    const int xi = (static_cast<uint16_t>(q) * 3u) >> 8;
+                    m.ref_vals[sz(r, cols) + sz(b * kQK + idx)] =
+                        static_cast<double>(xi - 1) * d;
+                }
+            }
+        }
+    }
+    m.raw_host = std::move(raw);
+    m.data.emplace(m.raw_host);
+    return m;
+}
+
 void test_dense_gguf_and_s8tc(Rng& rng, const gpu::Facts& facts, const gpu::Paths& paths,
                               Stream stream, bool fast) {
     using F = weights::DenseFormat;
@@ -250,6 +320,206 @@ void test_dense_gguf_and_s8tc(Rng& rng, const gpu::Facts& facts, const gpu::Path
         std::vector<double> ref(3);
         for (int r = 0; r < 3; ++r) ref[sz(r)] = dm_slice.dot(r + 1, x_f.data());
         SEPPIA_TEST_CHECK(check_dp4a_parity("slice_odd_iq1_s", got, ref));
+    }
+}
+
+void test_iq_ext_priority_matrix(Rng& rng, const gpu::Facts& facts, const gpu::Paths& paths,
+                                 Stream stream, bool fast) {
+    using F = weights::DenseFormat;
+    using EK = kernels::dense::DenseEpilogueKind;
+    const int rows = fast ? 32 : 64;
+    const int cols = fast ? 256 : 512;
+    constexpr int kMaxM = 8;
+
+    auto run_layout = [&](const DenseMat& g, const weights::Dense& wg, const DenseMat& u,
+                          const weights::Dense& wu, const DenseMat& d, const weights::Dense* w2,
+                          const std::string& base, bool dedicated) {
+        const auto x_f = randn_bf16(rng, sz(kMaxM, cols), 0.8f);
+        DeviceArray<uint16_t> x_dev(to_bf16(x_f));
+        const auto ref_g = matmul_ref_f64(x_f, kMaxM, cols, g.ref_vals, rows);
+        const auto ref_u = matmul_ref_f64(x_f, kMaxM, cols, u.ref_vals, rows);
+
+        double y2 = 0.0;
+        for (double v : ref_g) y2 += v * v;
+        const float res_sd =
+            static_cast<float>(std::max(0.1, std::sqrt(y2 / static_cast<double>(ref_g.size()))));
+        const auto res_raw = randn_bf16(rng, sz(kMaxM, rows), res_sd);
+        const auto res_u16 = to_bf16(res_raw);
+        const auto res_bf = from_bf16(res_u16);
+
+        DeviceArray<uint16_t> dq_dev(sz(rows, cols));
+        kernels::dense::dequant_rows(wg, dq_dev.get(), stream);
+        cuda::sync_download(stream);
+        const auto dq = from_bf16(download_vec<uint16_t>(dq_dev.get(), sz(rows, cols)));
+        SEPPIA_TEST_CHECK(check_rel_l2((base + "_dequant").c_str(), dq, g.ref_vals, 5e-3));
+
+        for (int m = 1; m <= kMaxM; ++m) {
+            const std::size_t out_n = sz(m, rows);
+            const std::vector<double> ref_m(ref_g.begin(), ref_g.begin() + out_n);
+            const std::string mm = "_m" + std::to_string(m);
+
+            DeviceArray<float> yf(out_n);
+            kernels::dense::gemv(x_dev.get(), m, cols, wg, yf.get(), facts, paths, stream);
+            cuda::sync_download(stream);
+            const auto got_f = download_vec<float>(yf.get(), out_n);
+            SEPPIA_TEST_CHECK(
+                check_dp4a_parity((base + "_gemv" + mm).c_str(), got_f, ref_m));
+
+            DeviceArray<uint16_t> yn(out_n);
+            kernels::dense::gemv_bf16(x_dev.get(), m, cols, wg, yn.get(), facts, paths, stream);
+            cuda::sync_download(stream);
+            const auto got_n = from_bf16(download_vec<uint16_t>(yn.get(), out_n));
+            SEPPIA_TEST_CHECK(
+                check_rel_l2((base + "_bf16" + mm).c_str(), got_n, ref_m, 2.0e-2));
+
+            std::vector<uint16_t> res_m(res_u16.begin(), res_u16.begin() + out_n);
+            DeviceArray<uint16_t> yr(res_m);
+            kernels::dense::gemv_bf16(x_dev.get(), m, cols, wg, yr.get(), facts, paths, stream,
+                                      kernels::dense::DenseEpilogue{EK::add_residual, 0.0f});
+            cuda::sync_download(stream);
+            const auto got_r = from_bf16(download_vec<uint16_t>(yr.get(), out_n));
+            std::vector<double> ref_res(out_n);
+            for (std::size_t i = 0; i < out_n; ++i) {
+                ref_res[i] = ref_g[i] + static_cast<double>(res_bf[i]);
+            }
+            SEPPIA_TEST_CHECK(
+                check_rel_l2((base + "_bf16_res" + mm).c_str(), got_r, ref_res, 2.0e-2));
+        }
+
+        if (kernels::dense::supports_gemv_swiglu(wg, wu, 1)) {
+            for (int m = 1; m <= kMaxM; ++m) {
+                SEPPIA_TEST_CHECK(kernels::dense::supports_gemv_swiglu(wg, wu, m));
+                const std::size_t out_n = sz(m, rows);
+                kernels::dense::prepare_q8_1(x_dev.get(), m, cols,
+                                             kernels::dense::q8_1_needs_sum(wg.format), stream, 0);
+                DeviceArray<uint16_t> out(out_n);
+                (void)kernels::dense::gemv_swiglu_bf16_prepared(
+                    x_dev.get(), m, cols, wg, wu, out.get(), facts, paths, stream, 0, -1);
+                cuda::sync_download(stream);
+                const auto got = from_bf16(download_vec<uint16_t>(out.get(), out_n));
+                std::vector<double> ref_sw(out_n);
+                for (std::size_t i = 0; i < out_n; ++i) {
+                    ref_sw[i] = swiglu_ref_f64(ref_g[i], ref_u[i], false);
+                }
+                SEPPIA_TEST_CHECK(check_rel_l2(
+                    (base + "_swiglu_m" + std::to_string(m)).c_str(), got, ref_sw, 3.0e-2));
+            }
+        }
+
+        if (!dedicated) return;
+
+        const std::vector<double> ref_g1(ref_g.begin(), ref_g.begin() + sz(rows));
+        const std::vector<double> ref_u1(ref_u.begin(), ref_u.begin() + sz(rows));
+
+        kernels::dense::prepare_q8_1(x_dev.get(), 1, cols, false, stream, 2);
+        const auto q8 = kernels::dense::q8_1_scratch(2);
+        DeviceArray<float> yp(sz(rows));
+        kernels::dense::launch_iq_ext_gemv_prepared(wg, 1, q8.qs, q8.ds, yp.get(), nullptr,
+                                                    stream);
+        cuda::sync_download(stream);
+        SEPPIA_TEST_CHECK(check_dp4a_parity(
+            (base + "_prepared_m1").c_str(), download_vec<float>(yp.get(), sz(rows)), ref_g1));
+
+        std::vector<double> ref_res1(sz(rows));
+        for (std::size_t i = 0; i < sz(rows); ++i) {
+            ref_res1[i] = ref_g1[i] + static_cast<double>(res_bf[i]);
+        }
+        std::vector<uint16_t> res1(res_u16.begin(), res_u16.begin() + sz(rows));
+        DeviceArray<uint16_t> res_dev(res1);
+        DeviceArray<uint16_t> ya(sz(rows));
+        kernels::dense::prepare_q8_1(x_dev.get(), 1, cols, false, stream, 2);
+        kernels::dense::launch_iq_ext_gemv_add_prepared(wg, 1, q8.qs, q8.ds, res_dev.get(),
+                                                        ya.get(), stream);
+        cuda::sync_download(stream);
+        SEPPIA_TEST_CHECK(check_rel_l2(
+            (base + "_prepared_add_m1").c_str(),
+            from_bf16(download_vec<uint16_t>(ya.get(), sz(rows))), ref_res1, 2.0e-2));
+
+        SEPPIA_TEST_EQ(kernels::dense::iq_ext_swiglu_eligible(wg, wu), true);
+        std::vector<double> ref_sw1(sz(rows));
+        for (std::size_t i = 0; i < sz(rows); ++i) {
+            ref_sw1[i] = swiglu_ref_f64(ref_g1[i], ref_u1[i], false);
+        }
+        DeviceArray<uint16_t> osw(sz(rows));
+        kernels::dense::prepare_q8_1(x_dev.get(), 1, cols, false, stream, 2);
+        kernels::dense::launch_iq_ext_swiglu_prepared(wg, wu, q8.qs, q8.ds, osw.get(), stream);
+        cuda::sync_download(stream);
+        SEPPIA_TEST_CHECK(check_rel_l2(
+            (base + "_swiglu_dedicated_m1").c_str(),
+            from_bf16(download_vec<uint16_t>(osw.get(), sz(rows))), ref_sw1, 3.0e-2));
+
+        SEPPIA_TEST_EQ(kernels::dense::iq_ext_gemv_pair_eligible(wg, wu), true);
+        DeviceArray<uint16_t> o0(sz(rows));
+        DeviceArray<uint16_t> o1(sz(rows));
+        kernels::dense::prepare_q8_1(x_dev.get(), 1, cols, false, stream, 2);
+        kernels::dense::launch_iq_ext_gemv_pair_prepared(wg, wu, q8.qs, q8.ds, o0.get(), o1.get(),
+                                                         stream);
+        cuda::sync_download(stream);
+        SEPPIA_TEST_CHECK(check_rel_l2(
+            (base + "_pair0_m1").c_str(),
+            from_bf16(download_vec<uint16_t>(o0.get(), sz(rows))), ref_g1, 2.0e-2));
+        SEPPIA_TEST_CHECK(check_rel_l2(
+            (base + "_pair1_m1").c_str(),
+            from_bf16(download_vec<uint16_t>(o1.get(), sz(rows))), ref_u1, 2.0e-2));
+
+        SEPPIA_TEST_CHECK(d.rows == rows && d.cols == cols && w2 != nullptr);
+        const auto ref_d1 = matmul_ref_f64(x_f, 1, cols, d.ref_vals, rows);
+        SEPPIA_TEST_EQ(kernels::dense::iq_ext_gemv_triple_eligible(wg, wu, *w2), true);
+        DeviceArray<uint16_t> o2(sz(rows));
+        kernels::dense::prepare_q8_1(x_dev.get(), 1, cols, false, stream, 2);
+        kernels::dense::launch_iq_ext_gemv_triple_prepared(wg, wu, *w2, q8.qs, q8.ds, o0.get(),
+                                                           o1.get(), o2.get(), stream);
+        cuda::sync_download(stream);
+        SEPPIA_TEST_CHECK(check_rel_l2(
+            (base + "_triple0_m1").c_str(),
+            from_bf16(download_vec<uint16_t>(o0.get(), sz(rows))), ref_g1, 2.0e-2));
+        SEPPIA_TEST_CHECK(check_rel_l2(
+            (base + "_triple1_m1").c_str(),
+            from_bf16(download_vec<uint16_t>(o1.get(), sz(rows))), ref_u1, 2.0e-2));
+        SEPPIA_TEST_CHECK(check_rel_l2(
+            (base + "_triple2_m1").c_str(),
+            from_bf16(download_vec<uint16_t>(o2.get(), sz(rows))), ref_d1, 2.0e-2));
+    };
+
+    for (F fmt : {F::pq2_0, F::ptq1_0, F::q2_0}) {
+        const bool custom = fmt == F::pq2_0 || fmt == F::ptq1_0;
+        const DenseMat g = custom ? make_iq_ext_custom_dense(rng, rows, cols, fmt, 0.2)
+                                  : make_dense(rng, rows, cols, fmt, 0.2);
+        const DenseMat u = custom ? make_iq_ext_custom_dense(rng, rows, cols, fmt, 0.2)
+                                  : make_dense(rng, rows, cols, fmt, 0.2);
+        const DenseMat d = custom ? make_iq_ext_custom_dense(rng, rows, cols, fmt, 0.2)
+                                  : make_dense(rng, rows, cols, fmt, 0.2);
+        const weights::Dense wg = g.desc();
+        const weights::Dense wu = u.desc();
+        const weights::Dense w2 = d.desc();
+        const std::string name(weights::name_of(fmt));
+        run_layout(g, wg, u, wu, d, &w2, "iqext_" + name, true);
+    }
+
+    for (F fmt : {F::iq3_xxs, F::iq3_s, F::iq4_xs}) {
+        const DenseMat g = make_dense(rng, rows, cols, fmt, 0.2);
+        const DenseMat u = make_dense(rng, rows, cols, fmt, 0.2);
+        const DenseMat d = make_dense(rng, rows, cols, fmt, 0.2);
+        const weights::Dense wg = g.desc();
+        const weights::Dense wu = u.desc();
+        const std::string name(weights::name_of(fmt));
+        run_layout(g, wg, u, wu, d, nullptr, "iqext_" + name, false);
+
+        if (kernels::dense::s8tc_supports_format(fmt)) {
+            const std::size_t s8_bytes = kernels::dense::s8tc_matrix_bytes(fmt, rows, cols);
+            SEPPIA_TEST_CHECK(s8_bytes > 0);
+            DeviceArray<uint8_t> sg_dev(s8_bytes);
+            DeviceArray<uint8_t> su_dev(s8_bytes);
+            kernels::dense::repack_to_s8tc(wg.data, fmt, rows, cols, sg_dev.get(), stream);
+            kernels::dense::repack_to_s8tc(wu.data, fmt, rows, cols, su_dev.get(), stream);
+            weights::Dense swg = wg;
+            swg.data = sg_dev.get();
+            swg.layout = weights::DenseLayout::s8tc_16x32;
+            weights::Dense swu = wu;
+            swu.data = su_dev.get();
+            swu.layout = weights::DenseLayout::s8tc_16x32;
+            run_layout(g, swg, u, swu, d, nullptr, "iqext_s8tc_" + name, false);
+        }
     }
 }
 
@@ -1548,6 +1818,7 @@ int main(int argc, char** argv) {
         Rng rng(0x5E991A01ULL);
 
         test_dense_gguf_and_s8tc(rng, facts, paths, stream, fast);
+        test_iq_ext_priority_matrix(rng, facts, paths, stream, fast);
         test_tail_safe_and_edge_cases(rng, facts, paths, stream);
         test_mx_decode_and_paired_gate_up(rng, facts, paths, stream);
         test_block_gemm_120a_nvfp4(facts, paths, stream);
