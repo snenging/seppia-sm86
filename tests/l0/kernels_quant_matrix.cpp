@@ -496,7 +496,8 @@ void test_iq_ext_priority_matrix(Rng& rng, const gpu::Facts& facts, const gpu::P
         run_layout(g, wg, u, wu, d, &w2, "iqext_" + name, true);
     }
 
-    for (F fmt : {F::iq3_xxs, F::iq3_s, F::iq4_xs, F::iq2_xxs, F::iq2_xs, F::iq2_s}) {
+    for (F fmt : {F::iq3_xxs, F::iq3_s, F::iq4_xs, F::iq2_xxs, F::iq2_xs, F::iq2_s,
+                  F::q2_k, F::q3_k, F::iq4_nl}) {
         const DenseMat g = make_dense(rng, rows, cols, fmt, 0.2);
         const DenseMat u = make_dense(rng, rows, cols, fmt, 0.2);
         const DenseMat d = make_dense(rng, rows, cols, fmt, 0.2);
@@ -558,7 +559,7 @@ void test_tail_safe_and_edge_cases(Rng& rng, const gpu::Facts& facts, const gpu:
         SEPPIA_TEST_CHECK(check_dp4a_parity("tail_gemv", got, ref));
     }
 
-    for (F fmt : {F::iq3_xxs, F::iq2_xxs, F::iq2_xs, F::iq2_s}) {
+    for (F fmt : {F::iq3_xxs, F::iq2_xxs, F::iq2_xs, F::iq2_s, F::q2_k, F::q3_k, F::iq4_nl}) {
         const int rows = 33;
         const int cols = 512;
         constexpr int k_m = 8;

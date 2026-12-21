@@ -708,6 +708,81 @@ __device__ __forceinline__ void unpack_iq_to_smem(const uint8_t* blk, int lane,
     }
 }
 
+__device__ __forceinline__ uint32_t ld_u32_2b(const uint8_t* p) {
+    return static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(p)) |
+           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(p + 2)) << 16);
+}
+
+__device__ __forceinline__ void unpack_iq4nl_to_smem(const uint8_t* blk, int lane,
+                                                     uint32_t* sm_w_row, float* sm_ds_row) {
+    const int ib = lane >> 2;
+    const int g = lane & 3;
+    const uint8_t* bp = blk + ib * sizeof(BlockIQ4_NL);
+    const uint32_t vv = ld_u32_2b(bp + 2 + 4 * g);
+    sm_w_row[ib * 8 + g] = static_cast<uint32_t>(iq4nl_decode4_nibbles(vv & 0x0F0F0F0Fu));
+    sm_w_row[ib * 8 + 4 + g] =
+        static_cast<uint32_t>(iq4nl_decode4_nibbles((vv >> 4) & 0x0F0F0F0Fu));
+    if (g == 0) sm_ds_row[ib] = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(bp));
+}
+
+__device__ __forceinline__ void unpack_q2k_to_smem(const uint8_t* blk, int lane,
+                                                   uint32_t* sm_w_row, float* sm_ds_row,
+                                                   float* sm_dm_row) {
+    const int u = lane >> 2;
+    const int g = lane & 3;
+    const int half = u >> 2;
+    const int shift = 2 * (u & 3);
+    const uint32_t* qs = reinterpret_cast<const uint32_t*>(blk + 16);
+    const uint32_t q0 = (qs[half * 8 + g] >> shift) & 0x03030303u;
+    const uint32_t q1 = (qs[half * 8 + 4 + g] >> shift) & 0x03030303u;
+    sm_w_row[u * 8 + g] = q0;
+    sm_w_row[u * 8 + 4 + g] = q1;
+    if (g == 0) {
+        const float d = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 80));
+        const float dmin = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 82));
+        const uint32_t s0 = blk[2 * u];
+        const uint32_t s1 = blk[2 * u + 1];
+        sm_ds_row[2 * u] = d * static_cast<float>(s0 & 0x0Fu);
+        sm_ds_row[2 * u + 1] = d * static_cast<float>(s1 & 0x0Fu);
+        sm_dm_row[2 * u] = dmin * static_cast<float>(s0 >> 4);
+        sm_dm_row[2 * u + 1] = dmin * static_cast<float>(s1 >> 4);
+    }
+}
+
+__device__ __forceinline__ void unpack_q3k_to_smem(const uint8_t* blk, int lane,
+                                                   uint32_t* sm_w_row, float* sm_ds_row) {
+    const int half128 = lane >> 4;
+    const int j_pair = (lane >> 3) & 1;
+    const int g = lane & 7;
+    const int sb0 = 4 * half128 + 2 * j_pair;
+    const int sb1 = sb0 + 1;
+    const int j0 = 2 * j_pair;
+    const int j1 = j0 + 1;
+    const uint32_t qs_w = ld_u32_2b(blk + 32 + half128 * 32 + g * 4);
+    const uint32_t hm_w = ld_u32_2b(blk + g * 4);
+    const uint32_t ql0 = (qs_w >> (2 * j0)) & 0x03030303u;
+    const uint32_t ql1 = (qs_w >> (2 * j1)) & 0x03030303u;
+    const uint32_t hm0 = (hm_w >> sb0) & 0x01010101u;
+    const uint32_t hm1 = (hm_w >> sb1) & 0x01010101u;
+    sm_w_row[sb0 * 8 + g] = __vsub4(ql0 | (hm0 << 2), 0x04040404u);
+    sm_w_row[sb1 * 8 + g] = __vsub4(ql1 | (hm1 << 2), 0x04040404u);
+    if (g == 0) {
+        const uint32_t s0 = ld_u32_2b(blk + 96);
+        const uint32_t s1 = ld_u32_2b(blk + 100);
+        const uint32_t s2 = ld_u32_2b(blk + 104);
+        const uint32_t s_lo = ((sb0 & 2) ? s1 : s0) >> (half128 ? 4 : 0);
+        const uint32_t aux = (s_lo & 0x0F0F0F0Fu) |
+                             (((s2 >> (2 * (sb0 >> 1))) & 0x03030303u) << 4);
+        const float d = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 108));
+        sm_ds_row[2 * sb0] = d * static_cast<float>(static_cast<int>(aux & 0xFFu) - 32);
+        sm_ds_row[2 * sb0 + 1] =
+            d * static_cast<float>(static_cast<int>((aux >> 8) & 0xFFu) - 32);
+        sm_ds_row[2 * sb1] = d * static_cast<float>(static_cast<int>((aux >> 16) & 0xFFu) - 32);
+        sm_ds_row[2 * sb1 + 1] =
+            d * static_cast<float>(static_cast<int>((aux >> 24) & 0xFFu) - 32);
+    }
+}
+
 template <int M>
 __device__ __forceinline__ void mma_q5k_smem_block(
     const uint32_t* ra, const uint32_t* rb, int grp, int rg, int t, int nblocks, int blk_base,

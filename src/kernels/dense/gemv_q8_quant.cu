@@ -197,6 +197,12 @@ bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
                 : k_max_decode_m;
         if (m <= max_m) return true;
     }
+    if (m >= 2 && m <= k_max_decode_m &&
+        w.format == weights::DenseFormat::iq4_nl && w.data != nullptr && w.rows > 0 &&
+        w.cols > 0 && (w.cols & 255) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(w.data) & 1u) == 0u) {
+        return true;
+    }
     return iq_ext_dp4a_eligible(w, m);
 }
 
