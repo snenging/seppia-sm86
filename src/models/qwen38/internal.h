@@ -40,7 +40,7 @@
 namespace seppia::models::qwen38 {
 
 inline constexpr int k_wide_verify_rows = 128;
-inline constexpr int k_wide_head_rows = 32;
+inline constexpr int k_wide_head_rows = 8;
 
 struct GdnWeights {
     weights::Dense qkv{};
@@ -176,14 +176,15 @@ class Qwen38Engine final : public Engine {
     void mtp_forward_batch_ctx(nn::Ctx& c, const int32_t* token_ids_dev, int tokens, int pos0,
                                const __nv_bfloat16* hidden_in_dev, bool pack_only,
                                __nv_bfloat16* out_last_hidden);
-    int32_t mtp_argmax_row(const __nv_bfloat16* hidden_row);
+    int32_t mtp_argmax_row(const __nv_bfloat16* hidden_row, float* peak_prob = nullptr);
     void mtp_shortlist_init();
     void mtp_shortlist_add(int32_t tok);
     void mtp_note_prompt(const int32_t* tokens, int n, const uint16_t* taps, int start_pos);
     void mtp_propose(int32_t anchor_token, int token_pos);
     void mtp_advance(const int32_t* committed_tokens, int keep_rows,
                      const uint16_t* verified_taps, bool adapt);
-    void mtp_draft_recursive(int32_t first_draft, int start_hidden_slot);
+    void mtp_draft_recursive(int32_t first_draft, int start_hidden_slot,
+                             float first_conf = 1.0f);
     void mtp_ensure_drafts();
     void mtp_reset();
 
@@ -328,6 +329,14 @@ class Qwen38Engine final : public Engine {
     int mtp_shortlist_cursor_ = 0;
     std::vector<int32_t> mtp_shortlist_host_;
     cuda::DeviceBuffer mtp_shortlist_dev_;
+    cuda::PinnedHost mtp_logits_host_;
+    // Upstream-style per-token confidence cutoff for neural MTP drafts (tau<=0 disables).
+    float mtp_conf_tau_base_ = 0.65f;
+    float mtp_conf_tau_ = 0.65f;
+    bool mtp_conf_adapt_ = false;
+    float mtp_conf_ewma_ = 0.55f;
+    float mtp_conf_target_ = 0.55f;
+    float mtp_conf_gain_ = 0.6f;
     bool mtp_suffix_enabled_ = false;
     int mtp_suffix_max_tokens_ = 7;
     int mtp_suffix_wide_max_tokens_ = 0;

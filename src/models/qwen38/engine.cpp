@@ -204,6 +204,12 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         // Tell the drafter to expect the KV cache, GDN states and arena on top of it: with
         // tight headroom the selector codebooks are then pinned in host RAM instead of VRAM.
         ds.vram_reserve_bytes = std::max(vram_reserve_bytes_, std::size_t{1100} << 20);
+        // Long-context setups need the 62.5 MiB int4 selector codebooks for KV/arena more than
+        // the drafter needs them on-device; pinned host UVA keeps 64K on a 20 GiB card viable.
+        // Short/medium contexts keep the default on-device placement for best draft speed.
+        if (!ds.host_codebooks.has_value() && profile_.ctx.tokens >= 49152) {
+            ds.host_codebooks = true;
+        }
         draft::SharedWeights shared{};
         shared.embed = weights_->embed;
         shared.unembed = weights_->lm_head;
@@ -301,7 +307,9 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         }
     }
 
-    decode_arena_ = cuda::DeviceBuffer(std::size_t{64} << 20);
+    // Single-token decode measures ~3.3 MiB on Qwen3.8 (Q4_K_M). Keep 32 MiB for sampler and
+    // speculative scratch instead of the old 64 MiB, freeing 32 MiB for long-context KV/arena.
+    decode_arena_ = cuda::DeviceBuffer(std::size_t{32} << 20);
 
     // GDN recurrent/conv states, allocated once and zeroed.
     const std::size_t state_total = gdn_state_bytes(model_);
@@ -520,6 +528,20 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
             sizeof(int32_t));
         mtp_argmax_dev_ = cuda::DeviceBuffer(64);
         mtp_argmax_host_ = cuda::PinnedHost(64);
+        if (const char* e = std::getenv("QWEN38_MTP_CONF")) {
+            mtp_conf_tau_base_ = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 1.0f);
+        }
+        if (const char* e = std::getenv("QWEN38_MTP_CONF_ADAPT")) {
+            mtp_conf_adapt_ = std::atoi(e) != 0;
+        }
+        if (const char* e = std::getenv("QWEN38_MTP_CONF_TARGET")) {
+            mtp_conf_target_ = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 1.0f);
+        }
+        if (const char* e = std::getenv("QWEN38_MTP_CONF_GAIN")) {
+            mtp_conf_gain_ = static_cast<float>(std::atof(e));
+        }
+        mtp_conf_tau_ = mtp_conf_tau_base_;
+        mtp_conf_ewma_ = mtp_conf_target_;
         mtp_shortlist_init();
     }
     log::info("qwen38: prefill chunk=" + std::to_string(prefill_chunk_) + " arena=" +
@@ -1065,6 +1087,7 @@ void Qwen38Engine::mtp_shortlist_init() {
         mtp_shortlist_host_[static_cast<std::size_t>(prefix + i)] = prefix + i;
     }
     mtp_shortlist_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(total) * sizeof(int32_t));
+    mtp_logits_host_ = cuda::PinnedHost(static_cast<std::size_t>(total) * sizeof(float));
     CUDA_CHECK(cudaMemcpyAsync(mtp_shortlist_dev_.data(), mtp_shortlist_host_.data(),
                                static_cast<std::size_t>(total) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_.get()));
@@ -1078,6 +1101,14 @@ void Qwen38Engine::mtp_shortlist_init() {
     }
     log::info("qwen38: MTP draft shortlist enabled (prefix=" + std::to_string(prefix) +
               ", hot=" + std::to_string(hot) + ", total=" + std::to_string(total) + ")");
+    if (mtp_conf_tau_base_ > 0.0f) {
+        log::info("qwen38: MTP draft confidence cutoff enabled (tau=" +
+                  std::to_string(mtp_conf_tau_base_) +
+                  (mtp_conf_adapt_ ? ", adaptive, target=" + std::to_string(mtp_conf_target_) +
+                                         ", gain=" + std::to_string(mtp_conf_gain_)
+                                   : ", fixed") +
+                  ")");
+    }
 }
 
 void Qwen38Engine::mtp_shortlist_add(int32_t tok) {
@@ -1090,9 +1121,10 @@ void Qwen38Engine::mtp_shortlist_add(int32_t tok) {
     mtp_shortlist_cursor_ = (mtp_shortlist_cursor_ + 1) % mtp_shortlist_hot_;
 }
 
-int32_t Qwen38Engine::mtp_argmax_row(const __nv_bfloat16* hidden_row) {
+int32_t Qwen38Engine::mtp_argmax_row(const __nv_bfloat16* hidden_row, float* peak_prob) {
     const int hidden = model_.hidden;
     const int vocab = model_.vocab_size;
+    if (peak_prob != nullptr) *peak_prob = 1.0f;
     nn::Ctx c = nn::Ctx::over(decode_arena_.data(), decode_arena_.bytes(), stream_.get());
     auto sc = c.scope();
     const __nv_bfloat16* head_in = hidden_row;
@@ -1117,6 +1149,62 @@ int32_t Qwen38Engine::mtp_argmax_row(const __nv_bfloat16* hidden_row) {
     head.paths = &paths_;
     head.forward(c, nn::Tensor<const __nv_bfloat16>{head_in, 1, hidden},
                  nn::Tensor<float>{logits.data, 1, out_vocab});
+    if (peak_prob != nullptr && use_shortlist && mtp_logits_host_.data() != nullptr) {
+        // Confidence cutoff only needs the shortlist distribution. Downloading the 16K-float
+        // row and reducing on the host avoids adding a new CUDA reduction kernel.
+        const auto count = static_cast<std::size_t>(out_vocab);
+        auto* const host = reinterpret_cast<float*>(mtp_logits_host_.data());
+        CUDA_CHECK(cudaMemcpyAsync(host, logits.data, count * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream_.get()));
+        CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+        int best = 0;
+        float z0 = host[0];
+        for (int i = 1; i < out_vocab; ++i) {
+            if (host[static_cast<std::size_t>(i)] > z0) {
+                z0 = host[static_cast<std::size_t>(i)];
+                best = i;
+            }
+        }
+        // Match upstream Qwen4's top-k peak probability: normalize over the top-8 distinct
+        // token logits only, not over the whole vocabulary distribution (which is far flatter
+        // and miscalibrated for tau in the 0.6-0.9 range). The rolling shortlist can contain
+        // the same token id in its prefix and hot regions, so dedupe by token id.
+        constexpr int kConfTopK = 8;
+        std::array<float, kConfTopK> top{};
+        std::array<int32_t, kConfTopK> top_ids{};
+        top.fill(-1e30f);
+        top_ids.fill(-1);
+        for (int i = 0; i < out_vocab; ++i) {
+            const float v = host[static_cast<std::size_t>(i)];
+            if (v <= top[kConfTopK - 1]) continue;
+            const int32_t orig =
+                use_shortlist ? mtp_shortlist_host_[static_cast<std::size_t>(i)] : i;
+            bool duplicate = false;
+            for (int k = 0; k < kConfTopK; ++k) {
+                if (top_ids[static_cast<std::size_t>(k)] == orig) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            int pos = kConfTopK - 1;
+            while (pos > 0 && v > top[static_cast<std::size_t>(pos - 1)]) {
+                top[static_cast<std::size_t>(pos)] = top[static_cast<std::size_t>(pos - 1)];
+                top_ids[static_cast<std::size_t>(pos)] =
+                    top_ids[static_cast<std::size_t>(pos - 1)];
+                --pos;
+            }
+            top[static_cast<std::size_t>(pos)] = v;
+            top_ids[static_cast<std::size_t>(pos)] = orig;
+        }
+        float sum = 1.0f;
+        for (int i = 1; i < kConfTopK; ++i) {
+            const float v = top[static_cast<std::size_t>(i)];
+            if (v > -1e30f) sum += std::exp(v - top[0]);
+        }
+        *peak_prob = 1.0f / sum;
+        return use_shortlist ? mtp_shortlist_host_[static_cast<std::size_t>(best)] : best;
+    }
     nn::Sampler sampler{};
     sampler.params.temperature = 0.0f;
     sampler.params.top_k = 0;
@@ -1145,6 +1233,8 @@ void Qwen38Engine::mtp_reset() {
     mtp_full_streak_ = 0;
     mtp_rounds_ = 0;
     mtp_acc_ema_ = 0.0f;
+    mtp_conf_tau_ = mtp_conf_tau_base_;
+    mtp_conf_ewma_ = mtp_conf_target_;
     mtp_shortlist_active_ = mtp_shortlist_ok_;
     if (mtp_suffix_) {
         mtp_suffix_->reset();
@@ -1195,7 +1285,8 @@ void Qwen38Engine::mtp_note_prompt(const int32_t* tokens, int n, const uint16_t*
                                cudaMemcpyDeviceToDevice, stream_.get()));
 }
 
-void Qwen38Engine::mtp_draft_recursive(int32_t first_draft, int start_hidden_slot) {
+void Qwen38Engine::mtp_draft_recursive(int32_t first_draft, int start_hidden_slot,
+                                       float first_conf) {
     SEPPIA_CHECK(mtp_draft_max_ >= 1 && mtp_draft_max_ <= 7, "qwen38: invalid MTP draft count");
     mtp_draft_count_ = 1;
     mtp_draft_host_[0] = first_draft;
@@ -1205,7 +1296,12 @@ void Qwen38Engine::mtp_draft_recursive(int32_t first_draft, int start_hidden_slo
     };
     int cur_slot = start_hidden_slot;
     const int limit = std::clamp(mtp_draft_limit_, 1, mtp_draft_max_);
+    const bool conf_on = mtp_conf_tau_ > 0.0f && mtp_shortlist_ok_;
+    float cum_prob = first_conf;
     for (int j = 1; j < limit; ++j) {
+        // Match upstream Qwen4 MTP: keep the just-generated token, then stop extending the
+        // chain once cumulative draft confidence falls below tau.
+        if (conf_on && cum_prob < mtp_conf_tau_) break;
         const int32_t prev_tok = mtp_draft_host_[j - 1];
         CUDA_CHECK(cudaMemcpyAsync(mtp_tokens_stage_.data(), &prev_tok, sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_.get()));
@@ -1213,9 +1309,11 @@ void Qwen38Engine::mtp_draft_recursive(int32_t first_draft, int start_hidden_slo
         mtp_forward_batch(reinterpret_cast<const int32_t*>(mtp_tokens_stage_.data()), 1,
                           mtp_committed_pos_ + (j - 1), slot_ptr(cur_slot), false,
                           slot_ptr(next_slot));
-        mtp_draft_host_[j] = mtp_argmax_row(slot_ptr(next_slot));
+        float tok_conf = 1.0f;
+        mtp_draft_host_[j] = mtp_argmax_row(slot_ptr(next_slot), conf_on ? &tok_conf : nullptr);
         mtp_shortlist_add(mtp_draft_host_[j]);
         mtp_draft_count_ = j + 1;
+        if (conf_on) cum_prob *= tok_conf;
         cur_slot = next_slot;
     }
 }
@@ -1235,7 +1333,10 @@ void Qwen38Engine::mtp_propose(int32_t anchor_token, int token_pos) {
         // Suffix mode can cover the round; delay neural draft scoring until a suffix miss.
         mtp_drafts_ready_ = false;
     } else {
-        mtp_draft_recursive(mtp_argmax_row(h0), 0);
+        const bool want_conf = mtp_conf_tau_ > 0.0f && mtp_shortlist_ok_;
+        float first_conf = 1.0f;
+        const int32_t first = mtp_argmax_row(h0, want_conf ? &first_conf : nullptr);
+        mtp_draft_recursive(first, 0, first_conf);
         mtp_drafts_ready_ = true;
     }
 }
@@ -1243,7 +1344,10 @@ void Qwen38Engine::mtp_propose(int32_t anchor_token, int token_pos) {
 void Qwen38Engine::mtp_ensure_drafts() {
     if (mtp_drafts_ready_) return;
     auto* h0 = reinterpret_cast<__nv_bfloat16*>(mtp_h_buf_a_.data());
-    mtp_draft_recursive(mtp_argmax_row(h0), 0);
+    const bool want_conf = mtp_conf_tau_ > 0.0f && mtp_shortlist_ok_;
+    float first_conf = 1.0f;
+    const int32_t first = mtp_argmax_row(h0, want_conf ? &first_conf : nullptr);
+    mtp_draft_recursive(first, 0, first_conf);
     mtp_drafts_ready_ = true;
 }
 
@@ -1253,6 +1357,14 @@ void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
                  "qwen38: invalid MTP advance rows");
     const int k_used = mtp_draft_count_;
     const int accepted = keep_rows - 1;
+    if (adapt && mtp_conf_adapt_ && mtp_conf_tau_base_ > 0.0f && k_used > 0) {
+        const float ratio =
+            std::clamp(static_cast<float>(accepted) / static_cast<float>(k_used), 0.0f, 1.0f);
+        mtp_conf_ewma_ += 0.15f * (ratio - mtp_conf_ewma_);
+        const float want =
+            mtp_conf_tau_base_ + mtp_conf_gain_ * std::max(0.0f, mtp_conf_target_ - mtp_conf_ewma_);
+        mtp_conf_tau_ = std::clamp(want, mtp_conf_tau_base_, 0.90f);
+    }
     if (adapt && std::getenv("QWEN38_MTP_ADAPT") == nullptr) {
         const int k_probe = std::max(k_used, 1);
         if (mtp_rounds_ == 0) {
@@ -1354,7 +1466,10 @@ void Qwen38Engine::mtp_advance(const int32_t* committed_tokens, int keep_rows,
     if (mtp_suffix_) {
         mtp_drafts_ready_ = false;
     } else {
-        mtp_draft_recursive(mtp_argmax_row(h0), 0);
+        const bool want_conf = mtp_conf_tau_ > 0.0f && mtp_shortlist_ok_;
+        float first_conf = 1.0f;
+        const int32_t first = mtp_argmax_row(h0, want_conf ? &first_conf : nullptr);
+        mtp_draft_recursive(first, 0, first_conf);
         mtp_drafts_ready_ = true;
     }
 }
