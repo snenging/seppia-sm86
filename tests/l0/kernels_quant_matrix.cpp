@@ -496,7 +496,7 @@ void test_iq_ext_priority_matrix(Rng& rng, const gpu::Facts& facts, const gpu::P
         run_layout(g, wg, u, wu, d, &w2, "iqext_" + name, true);
     }
 
-    for (F fmt : {F::iq3_xxs, F::iq3_s, F::iq4_xs}) {
+    for (F fmt : {F::iq3_xxs, F::iq3_s, F::iq4_xs, F::iq2_xxs, F::iq2_xs, F::iq2_s}) {
         const DenseMat g = make_dense(rng, rows, cols, fmt, 0.2);
         const DenseMat u = make_dense(rng, rows, cols, fmt, 0.2);
         const DenseMat d = make_dense(rng, rows, cols, fmt, 0.2);
@@ -558,11 +558,11 @@ void test_tail_safe_and_edge_cases(Rng& rng, const gpu::Facts& facts, const gpu:
         SEPPIA_TEST_CHECK(check_dp4a_parity("tail_gemv", got, ref));
     }
 
-    {
+    for (F fmt : {F::iq3_xxs, F::iq2_xxs, F::iq2_xs, F::iq2_s}) {
         const int rows = 33;
         const int cols = 512;
         constexpr int k_m = 8;
-        const DenseMat dm = make_dense(rng, rows, cols, F::iq3_xxs, 0.2);
+        const DenseMat dm = make_dense(rng, rows, cols, fmt, 0.2);
         const weights::Dense w = dm.desc();
         const auto x_f = randn_bf16(rng, sz(k_m, cols), 0.8f);
         DeviceArray<uint16_t> x_dev(to_bf16(x_f));
@@ -571,7 +571,9 @@ void test_tail_safe_and_edge_cases(Rng& rng, const gpu::Facts& facts, const gpu:
         cuda::sync_download(stream);
         const auto got = download_vec<float>(y_dev.get(), sz(k_m, rows));
         const auto ref = matmul_ref_f64(x_f, k_m, cols, dm.ref_vals, rows);
-        SEPPIA_TEST_CHECK(check_dp4a_parity("tail_gemv_iq3_xxs_m8", got, ref));
+        const std::string tag =
+            "tail_gemv_" + std::string(weights::name_of(fmt)) + "_m8";
+        SEPPIA_TEST_CHECK(check_dp4a_parity(tag.c_str(), got, ref));
     }
 
     for (auto [fmt, r, c] : std::array<std::tuple<F, int, int>, 2>{

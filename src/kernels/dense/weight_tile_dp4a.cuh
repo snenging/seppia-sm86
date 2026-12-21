@@ -687,17 +687,25 @@ __device__ __forceinline__ void unpack_iq3s_to_smem(const detail::Iq3sLaneRaw& r
     }
 }
 
-__device__ __forceinline__ void unpack_iq3xxs_to_smem(const uint8_t* blk, int lane,
-                                                      uint32_t* sm_w_row, float* sm_ds_row) {
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ void unpack_iq_to_smem(const uint8_t* blk, int lane,
+                                                  uint32_t* sm_w_row, float* sm_ds_row) {
+    static_assert(Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq2_xxs ||
+                  Fmt == weights::DenseFormat::iq2_xs || Fmt == weights::DenseFormat::iq2_s);
     int32_t lo = 0;
     int32_t hi = 0;
     float d = 0.0f;
-    iq_decode8_packed<weights::DenseFormat::iq3_xxs>(blk, lane * 8, lo, hi, d);
+    iq_decode8_packed<Fmt>(blk, lane * 8, lo, hi, d);
     const int ib = lane >> 2;
     const int g = lane & 3;
     sm_w_row[ib * 8 + 2 * g] = static_cast<uint32_t>(lo);
     sm_w_row[ib * 8 + 2 * g + 1] = static_cast<uint32_t>(hi);
-    if (g == 0) sm_ds_row[ib] = d;
+    if constexpr (Fmt == weights::DenseFormat::iq2_xs || Fmt == weights::DenseFormat::iq2_s) {
+        if (g == 0) sm_ds_row[2 * ib] = d;
+        if (g == 2) sm_ds_row[2 * ib + 1] = d;
+    } else {
+        if (g == 0) sm_ds_row[ib] = d;
+    }
 }
 
 template <int M>

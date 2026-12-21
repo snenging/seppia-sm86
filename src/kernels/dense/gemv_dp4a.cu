@@ -456,20 +456,26 @@ gemv_mma_quant_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     static_assert(M >= 2 && M <= 8);
     static_assert(Fmt == weights::DenseFormat::iq4_xs || Fmt == weights::DenseFormat::q4_k ||
                   Fmt == weights::DenseFormat::iq3_s ||
-                  Fmt == weights::DenseFormat::iq3_xxs);
+                  Fmt == weights::DenseFormat::iq3_xxs ||
+                  Fmt == weights::DenseFormat::iq2_xxs ||
+                  Fmt == weights::DenseFormat::iq2_xs ||
+                  Fmt == weights::DenseFormat::iq2_s);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
     constexpr int k_hdr_words = (Fmt == weights::DenseFormat::q4_k) ? 4 : 2;
     constexpr std::size_t k_block_bytes =
-        (Fmt == weights::DenseFormat::q4_k)
-            ? sizeof(BlockQ4_K)
-            : ((Fmt == weights::DenseFormat::iq4_xs)
-                   ? sizeof(BlockIQ4_XS)
-                   : ((Fmt == weights::DenseFormat::iq3_xxs) ? sizeof(BlockIQ3_XXS)
-                                                              : sizeof(BlockIQ3_S)));
+        Fmt == weights::DenseFormat::q4_k       ? sizeof(BlockQ4_K)
+        : Fmt == weights::DenseFormat::iq4_xs   ? sizeof(BlockIQ4_XS)
+        : Fmt == weights::DenseFormat::iq3_s    ? sizeof(BlockIQ3_S)
+        : Fmt == weights::DenseFormat::iq3_xxs  ? sizeof(BlockIQ3_XXS)
+        : Fmt == weights::DenseFormat::iq2_xxs  ? sizeof(BlockIQ2_XXS)
+        : Fmt == weights::DenseFormat::iq2_xs   ? sizeof(BlockIQ2_XS)
+                                                : sizeof(BlockIQ2_S);
+    constexpr bool k_half_scales =
+        Fmt == weights::DenseFormat::iq2_xs || Fmt == weights::DenseFormat::iq2_s;
     union Smem {
         struct {
             uint32_t w[16][68];
-            float ds[16][8];
+            float ds[16][16];
             float dm[16][8];
         } q;
         float red[4][M][17];
@@ -516,14 +522,17 @@ gemv_mma_quant_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                 const int rr = row_base + k;
                 unpack_iq3s_to_smem(raw_r[k], lane, sm.q.w[rr], sm.q.ds[rr]);
             }
-        } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+        } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs ||
+                             Fmt == weights::DenseFormat::iq2_xxs ||
+                             Fmt == weights::DenseFormat::iq2_xs ||
+                             Fmt == weights::DenseFormat::iq2_s) {
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int rr = row_base + k;
                 const int phys = resolve_phys(rr);
                 const auto* ptr = w_bytes + static_cast<std::size_t>(phys) * row_bytes +
                                   static_cast<std::size_t>(c) * k_block_bytes;
-                unpack_iq3xxs_to_smem(ptr, lane, sm.q.w[rr], sm.q.ds[rr]);
+                unpack_iq_to_smem<Fmt>(ptr, lane, sm.q.w[rr], sm.q.ds[rr]);
             }
         } else {
             uint32_t hdr_r[4] = {0u, 0u, 0u, 0u};
@@ -553,9 +562,10 @@ gemv_mma_quant_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
 #pragma unroll
         for (int ws = 0; ws < 2; ++ws) {
             const int sb = warp * 2 + ws;
-            const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + t], sm.q.w[rg + 8][sb * 8 + t],
-                                      sm.q.w[rg][sb * 8 + 4 + t],
-                                      sm.q.w[rg + 8][sb * 8 + 4 + t]};
+            const uint32_t a_lo0 = sm.q.w[rg][sb * 8 + t];
+            const uint32_t a_lo1 = sm.q.w[rg + 8][sb * 8 + t];
+            const uint32_t a_hi0 = sm.q.w[rg][sb * 8 + 4 + t];
+            const uint32_t a_hi1 = sm.q.w[rg + 8][sb * 8 + 4 + t];
             const uint32_t b0 =
                 (rg < M) ? static_cast<uint32_t>(__ldg(
                                q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
@@ -564,27 +574,49 @@ gemv_mma_quant_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                 (rg < M) ? static_cast<uint32_t>(__ldg(
                                q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
                          : 0u;
-            int32_t d_int[4] = {0, 0, 0, 0};
-            mma_m16n8k32_s8(d_int, a_op, b0, b1);
             const float2 xd0 =
                 (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb)
                             : make_float2(0.0f, 0.0f);
             const float2 xd1 =
                 (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb)
                                 : make_float2(0.0f, 0.0f);
-            const float ds_a = sm.q.ds[rg][sb];
-            const float ds_b = sm.q.ds[rg + 8][sb];
-            acc[0] = fmaf(ds_a * xd0.x, static_cast<float>(d_int[0]), acc[0]);
-            acc[1] = fmaf(ds_a * xd1.x, static_cast<float>(d_int[1]), acc[1]);
-            acc[2] = fmaf(ds_b * xd0.x, static_cast<float>(d_int[2]), acc[2]);
-            acc[3] = fmaf(ds_b * xd1.x, static_cast<float>(d_int[3]), acc[3]);
-            if constexpr (Fmt == weights::DenseFormat::q4_k) {
-                const float dm_a = sm.q.dm[rg][sb];
-                const float dm_b = sm.q.dm[rg + 8][sb];
-                acc[0] = fmaf(-dm_a, xd0.y, acc[0]);
-                acc[1] = fmaf(-dm_a, xd1.y, acc[1]);
-                acc[2] = fmaf(-dm_b, xd0.y, acc[2]);
-                acc[3] = fmaf(-dm_b, xd1.y, acc[3]);
+            if constexpr (k_half_scales) {
+                const uint32_t a_lo[2] = {a_lo0, a_lo1};
+                const uint32_t a_hi[2] = {a_hi0, a_hi1};
+                int32_t d_lo[4] = {0, 0, 0, 0};
+                int32_t d_hi[4] = {0, 0, 0, 0};
+                mma_m16n8k16_s8(d_lo, a_lo, b0);
+                mma_m16n8k16_s8(d_hi, a_hi, b1);
+                const float ds_a0 = sm.q.ds[rg][2 * sb];
+                const float ds_a1 = sm.q.ds[rg][2 * sb + 1];
+                const float ds_b0 = sm.q.ds[rg + 8][2 * sb];
+                const float ds_b1 = sm.q.ds[rg + 8][2 * sb + 1];
+                acc[0] = fmaf(ds_a0 * xd0.x, static_cast<float>(d_lo[0]), acc[0]);
+                acc[1] = fmaf(ds_a0 * xd1.x, static_cast<float>(d_lo[1]), acc[1]);
+                acc[2] = fmaf(ds_b0 * xd0.x, static_cast<float>(d_lo[2]), acc[2]);
+                acc[3] = fmaf(ds_b0 * xd1.x, static_cast<float>(d_lo[3]), acc[3]);
+                acc[0] = fmaf(ds_a1 * xd0.x, static_cast<float>(d_hi[0]), acc[0]);
+                acc[1] = fmaf(ds_a1 * xd1.x, static_cast<float>(d_hi[1]), acc[1]);
+                acc[2] = fmaf(ds_b1 * xd0.x, static_cast<float>(d_hi[2]), acc[2]);
+                acc[3] = fmaf(ds_b1 * xd1.x, static_cast<float>(d_hi[3]), acc[3]);
+            } else {
+                const uint32_t a_op[4] = {a_lo0, a_lo1, a_hi0, a_hi1};
+                int32_t d_int[4] = {0, 0, 0, 0};
+                mma_m16n8k32_s8(d_int, a_op, b0, b1);
+                const float ds_a = sm.q.ds[rg][sb];
+                const float ds_b = sm.q.ds[rg + 8][sb];
+                acc[0] = fmaf(ds_a * xd0.x, static_cast<float>(d_int[0]), acc[0]);
+                acc[1] = fmaf(ds_a * xd1.x, static_cast<float>(d_int[1]), acc[1]);
+                acc[2] = fmaf(ds_b * xd0.x, static_cast<float>(d_int[2]), acc[2]);
+                acc[3] = fmaf(ds_b * xd1.x, static_cast<float>(d_int[3]), acc[3]);
+                if constexpr (Fmt == weights::DenseFormat::q4_k) {
+                    const float dm_a = sm.q.dm[rg][sb];
+                    const float dm_b = sm.q.dm[rg + 8][sb];
+                    acc[0] = fmaf(-dm_a, xd0.y, acc[0]);
+                    acc[1] = fmaf(-dm_a, xd1.y, acc[1]);
+                    acc[2] = fmaf(-dm_b, xd0.y, acc[2]);
+                    acc[3] = fmaf(-dm_b, xd1.y, acc[3]);
+                }
             }
         }
         if (c + 1 < nchunks) __syncthreads();
@@ -1276,6 +1308,15 @@ void launch_dp4a_gemv_wpr(const weights::Dense& w, const Q8ScratchDev& q8, bool 
     });
 }
 
+template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
+void launch_gemv_mma_quant(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
+                           cudaStream_t stream, Epi epi) {
+    constexpr auto k_fn = gemv_mma_quant_kernel<Fmt, M, Epi, Gather, Evict>;
+    set_smem_carveout_once(k_fn, 100);
+    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+    launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
+}
+
 template <int M, class Epi, bool Gather, l2::Evict Evict>
 void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                             cudaStream_t stream, Epi epi) {
@@ -1319,41 +1360,37 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
     }
     if constexpr (M >= 2 && Epi::k_inputs == 1 && Epi::k_scatter) {
         if ((w.cols & 255) == 0 && (w.cols >> 8) > 0) {
-            if (w.format == weights::DenseFormat::iq4_xs) {
-                constexpr auto k_fn = gemv_mma_quant_kernel<weights::DenseFormat::iq4_xs, M,
-                                                            Epi, Gather, Evict>;
-                set_smem_carveout_once(k_fn, 100);
-                const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
-                launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
-                             epi);
+            switch (w.format) {
+            case weights::DenseFormat::iq4_xs:
+                launch_gemv_mma_quant<weights::DenseFormat::iq4_xs, M, Epi, Gather, Evict>(
+                    w, q8, use_pdl, stream, epi);
                 return;
-            }
-            if (w.format == weights::DenseFormat::q4_k) {
-                constexpr auto k_fn =
-                    gemv_mma_quant_kernel<weights::DenseFormat::q4_k, M, Epi, Gather, Evict>;
-                set_smem_carveout_once(k_fn, 100);
-                const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
-                launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
-                             epi);
+            case weights::DenseFormat::q4_k:
+                launch_gemv_mma_quant<weights::DenseFormat::q4_k, M, Epi, Gather, Evict>(
+                    w, q8, use_pdl, stream, epi);
                 return;
-            }
-            if (w.format == weights::DenseFormat::iq3_s) {
-                constexpr auto k_fn =
-                    gemv_mma_quant_kernel<weights::DenseFormat::iq3_s, M, Epi, Gather, Evict>;
-                set_smem_carveout_once(k_fn, 100);
-                const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
-                launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
-                             epi);
+            case weights::DenseFormat::iq3_s:
+                launch_gemv_mma_quant<weights::DenseFormat::iq3_s, M, Epi, Gather, Evict>(
+                    w, q8, use_pdl, stream, epi);
                 return;
-            }
-            if (w.format == weights::DenseFormat::iq3_xxs) {
-                constexpr auto k_fn =
-                    gemv_mma_quant_kernel<weights::DenseFormat::iq3_xxs, M, Epi, Gather, Evict>;
-                set_smem_carveout_once(k_fn, 100);
-                const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
-                launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
-                             epi);
+            case weights::DenseFormat::iq3_xxs:
+                launch_gemv_mma_quant<weights::DenseFormat::iq3_xxs, M, Epi, Gather, Evict>(
+                    w, q8, use_pdl, stream, epi);
                 return;
+            case weights::DenseFormat::iq2_xxs:
+                launch_gemv_mma_quant<weights::DenseFormat::iq2_xxs, M, Epi, Gather, Evict>(
+                    w, q8, use_pdl, stream, epi);
+                return;
+            case weights::DenseFormat::iq2_xs:
+                launch_gemv_mma_quant<weights::DenseFormat::iq2_xs, M, Epi, Gather, Evict>(
+                    w, q8, use_pdl, stream, epi);
+                return;
+            case weights::DenseFormat::iq2_s:
+                launch_gemv_mma_quant<weights::DenseFormat::iq2_s, M, Epi, Gather, Evict>(
+                    w, q8, use_pdl, stream, epi);
+                return;
+            default:
+                break;
             }
         }
         if (w.format == weights::DenseFormat::q5_k) {
