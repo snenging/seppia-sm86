@@ -264,7 +264,15 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
         }
         if (allow_mtp) {
             native_mtp_ = true;
-            mtp_draft_max_ = std::clamp(options.drafter.max_tokens, 1, 7);
+            const int requested_drafts = std::clamp(options.drafter.max_tokens, 1, 7);
+            const bool ptq1_0_model =
+                weights_->lm_head.format == weights::DenseFormat::ptq1_0;
+            mtp_draft_max_ = requested_drafts;
+            if (ptq1_0_model && mtp_draft_max_ > 5) {
+                mtp_draft_max_ = 5;
+                log::info("qwen38: PTQ1_0 caps MTP drafts " + std::to_string(requested_drafts) +
+                          " -> 5");
+            }
             mtp_draft_limit_ = mtp_draft_max_;
             num_taps_ = 1;
             tap_slot_.fill(-1);
@@ -277,8 +285,11 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
             mtp_suffix_enabled_ = mtp_suffix;
             if (mtp_suffix_enabled_) {
                 mtp_suffix_max_tokens_ = mtp_draft_max_;
+                // PTQ1_0 defaults to narrow suffix only: wide hybrid proposals lose acceptance on
+                // expensive multi-row verify, so cap suffix proposals at the draft limit.
                 const bool narrow_only =
-                    options.drafter.max_tokens_explicit && mtp_draft_max_ < 7;
+                    ptq1_0_model ||
+                    (options.drafter.max_tokens_explicit && mtp_draft_max_ < 7);
                 mtp_suffix_wide_max_tokens_ =
                     narrow_only ? mtp_draft_max_ : draft::k_suffix_wide_max_tokens;
                 if (mtp_suffix_wide_max_tokens_ >= 15) wide_suffix_enabled_ = true;

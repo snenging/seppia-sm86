@@ -43,6 +43,15 @@ struct Workspace {
     std::size_t counter_bytes = 0;
 };
 
+enum class DenseEpilogueKind : uint8_t { none = 0, add_residual = 1, squared_relu_tanh = 2 };
+
+struct DenseEpilogue {
+    DenseEpilogueKind kind = DenseEpilogueKind::none;
+    float act_clamp = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<DenseEpilogue>);
+static_assert(!std::is_polymorphic_v<DenseEpilogue>);
+
 WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths, int max_m,
                                int experts = 128);
 
@@ -92,7 +101,7 @@ void launch_iq_ext_gemv_triple_prepared(const weights::Dense& w0, const weights:
                                         const float* q8_ds, uint16_t* out0, uint16_t* out1,
                                         uint16_t* out2, Stream stream);
 void launch_iq_ext_gemv(const weights::Dense& w, int m, const void* x_bf16, float* out_f32,
-                        uint16_t* out_bf16, Stream stream);
+                        uint16_t* out_bf16, Stream stream, DenseEpilogue epi = {});
 void head_iq_ext(const weights::Dense& w, int m, const void* x_bf16, float* out, Stream stream);
 void dequant_iq_ext_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 void embed_iq_ext(const int64_t* tokens, int m, const weights::Dense& table, const float* norm_w,
@@ -110,15 +119,6 @@ void hadamard_transform(const void* x_bf16, int rows, int cols, const float* sig
 // the bf16 round-trip read.
 void hadamard_transform_q8(const void* x_bf16, int cols, const float* signs, bool gdn_perm,
                            void* out_bf16, int q8_slot, Stream stream);
-
-enum class DenseEpilogueKind : uint8_t { none = 0, add_residual = 1, squared_relu_tanh = 2 };
-
-struct DenseEpilogue {
-    DenseEpilogueKind kind = DenseEpilogueKind::none;
-    float act_clamp = 0.0f;
-};
-static_assert(std::is_trivially_copyable_v<DenseEpilogue>);
-static_assert(!std::is_polymorphic_v<DenseEpilogue>);
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);

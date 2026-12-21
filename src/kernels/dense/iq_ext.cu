@@ -272,11 +272,23 @@ __device__ __forceinline__ float iq_dot8(const uint8_t* p, int sub, const float 
     }
 }
 
+__device__ __forceinline__ void iq_ext_store_bf16(uint16_t* dst, std::size_t off, float v,
+                                                  DenseEpilogue epi) {
+    if (epi.kind == DenseEpilogueKind::add_residual) {
+        dst[off] = f32_to_bf16_bits(bf16_bits_to_f32(dst[off]) + v);
+    } else if (epi.kind == DenseEpilogueKind::squared_relu_tanh) {
+        dst[off] = f32_to_bf16_bits(squared_relu_tanh_act(v, epi.act_clamp));
+    } else {
+        dst[off] = f32_to_bf16_bits(v);
+    }
+}
+
 __device__ __forceinline__ void store_m1(const weights::Dense& w, int row, float v,
                                          float* __restrict__ out_f32,
-                                         uint16_t* __restrict__ out_bf16) {
+                                         uint16_t* __restrict__ out_bf16,
+                                         DenseEpilogue epi = {}) {
     if (out_bf16 != nullptr) {
-        out_bf16[row] = f32_to_bf16_bits(v);
+        iq_ext_store_bf16(out_bf16, static_cast<std::size_t>(row), v, epi);
     } else {
         out_f32[row] = round_bf16(v);
     }
@@ -533,7 +545,8 @@ gemv_ptq1_0_dp4a_multi_kernel(weights::Dense w0, uint16_t* __restrict__ o0, int 
 template <weights::DenseFormat Fmt, int R>
 __global__ void __launch_bounds__(256)
 gemv_iq_ext_m1_rowsN_kernel(weights::Dense w, const __nv_bfloat16* __restrict__ x,
-                            float* __restrict__ out_f32, uint16_t* __restrict__ out_bf16) {
+                            float* __restrict__ out_f32, uint16_t* __restrict__ out_bf16,
+                            DenseEpilogue epi) {
     constexpr int k_qk = iq_qk(Fmt);
     constexpr int k_bb = iq_block_bytes(Fmt);
     constexpr int k_cpb = k_qk >> 3;
@@ -567,7 +580,7 @@ gemv_iq_ext_m1_rowsN_kernel(weights::Dense w, const __nv_bfloat16* __restrict__ 
     for (int r = 0; r < R; ++r) {
         if (!valid[r]) continue;
         const float v = warp_sum(acc[r]);
-        if (lane == 0) store_m1(w, row0 + r, v, out_f32, out_bf16);
+        if (lane == 0) store_m1(w, row0 + r, v, out_f32, out_bf16, epi);
     }
 }
 
@@ -601,12 +614,11 @@ template <weights::DenseFormat Fmt>
 constexpr int q20_chunk_bytes = (8 / q20_subblocks<Fmt>) * q20_block_bytes<Fmt>;
 
 // PTQ1_0 DP4A decode path for M tokens (M=1 also used by prepared single-token calls).
-template <int M, bool Head, bool AddResidual = false>
+template <int M, bool Head>
 __global__ void __launch_bounds__(256)
 gemv_ptq1_0_dp4a_multi_m_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                                 const float2* __restrict__ q8_ds, float* __restrict__ out_f32,
-                                uint16_t* __restrict__ out_bf16,
-                                const uint16_t* __restrict__ residual) {
+                                uint16_t* __restrict__ out_bf16, DenseEpilogue epi) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
@@ -645,18 +657,13 @@ gemv_ptq1_0_dp4a_multi_m_kernel(weights::Dense w, const int32_t* __restrict__ q8
     for (int mi = 0; mi < M; ++mi) {
         const float v = warp_sum(acc[mi]);
         if (lane == 0) {
-            if constexpr (AddResidual) {
-                const float rv = __bfloat162float(__ushort_as_bfloat16(residual[row]));
-                out_bf16[row] = f32_to_bf16_bits(rv + round_bf16(v));
+            const std::size_t dst = static_cast<std::size_t>(mi) * w.rows + row;
+            if constexpr (Head) {
+                __stcs(out_f32 + dst, tanhf(round_bf16(v) / 30.0f) * 30.0f);
+            } else if (out_bf16 != nullptr) {
+                iq_ext_store_bf16(out_bf16, dst, v, epi);
             } else {
-                const std::size_t dst = static_cast<std::size_t>(mi) * w.rows + row;
-                if constexpr (Head) {
-                    __stcs(out_f32 + dst, tanhf(round_bf16(v) / 30.0f) * 30.0f);
-                } else if (out_bf16 != nullptr) {
-                    out_bf16[dst] = f32_to_bf16_bits(v);
-                } else {
-                    out_f32[dst] = round_bf16(v);
-                }
+                out_f32[dst] = round_bf16(v);
             }
         }
     }
@@ -933,12 +940,11 @@ gemv_q2_0_dp4a_m1_multi_kernel(
 }
 
 // Q2_0/PQ2_0 DP4A decode path for M tokens (verify / shortlist head).
-template <weights::DenseFormat Fmt, int M, bool Head, bool AddResidual = false>
+template <weights::DenseFormat Fmt, int M, bool Head>
 __global__ void __launch_bounds__(256)
 gemv_q2_0_dp4a_multi_m_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                               const float2* __restrict__ q8_ds, float* __restrict__ out_f32,
-                              uint16_t* __restrict__ out_bf16,
-                              const uint16_t* __restrict__ residual) {
+                              uint16_t* __restrict__ out_bf16, DenseEpilogue epi) {
     constexpr int k_sub = q20_subblocks<Fmt>;
     constexpr int k_bb = q20_block_bytes<Fmt>;
     constexpr int k_chunk = q20_chunk_bytes<Fmt>;
@@ -981,18 +987,13 @@ gemv_q2_0_dp4a_multi_m_kernel(weights::Dense w, const int32_t* __restrict__ q8_q
     for (int mi = 0; mi < M; ++mi) {
         const float v = warp_sum(acc[mi]);
         if (lane == 0) {
-            if constexpr (AddResidual) {
-                const float rv = __bfloat162float(__ushort_as_bfloat16(residual[row]));
-                out_bf16[row] = f32_to_bf16_bits(rv + round_bf16(v));
+            const std::size_t dst = static_cast<std::size_t>(mi) * w.rows + row;
+            if constexpr (Head) {
+                __stcs(out_f32 + dst, tanhf(round_bf16(v) / 30.0f) * 30.0f);
+            } else if (out_bf16 != nullptr) {
+                iq_ext_store_bf16(out_bf16, dst, v, epi);
             } else {
-                const std::size_t dst = static_cast<std::size_t>(mi) * w.rows + row;
-                if constexpr (Head) {
-                    __stcs(out_f32 + dst, tanhf(round_bf16(v) / 30.0f) * 30.0f);
-                } else if (out_bf16 != nullptr) {
-                    out_bf16[dst] = f32_to_bf16_bits(v);
-                } else {
-                    out_f32[dst] = round_bf16(v);
-                }
+                out_f32[dst] = round_bf16(v);
             }
         }
     }
@@ -1002,7 +1003,8 @@ gemv_q2_0_dp4a_multi_m_kernel(weights::Dense w, const int32_t* __restrict__ q8_q
 template <int M, bool Head>
 __global__ void __launch_bounds__(256)
 gemv_iq_ext_multi_kernel(weights::Dense w, int block_bytes, const __nv_bfloat16* __restrict__ x,
-                         float* __restrict__ out_f32, uint16_t* __restrict__ out_bf16) {
+                         float* __restrict__ out_f32, uint16_t* __restrict__ out_bf16,
+                         DenseEpilogue epi) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
@@ -1040,7 +1042,7 @@ gemv_iq_ext_multi_kernel(weights::Dense w, int block_bytes, const __nv_bfloat16*
             if constexpr (Head) {
                 __stcs(out_f32 + dst, tanhf(round_bf16(v) / 30.0f) * 30.0f);
             } else if (out_bf16 != nullptr) {
-                out_bf16[dst] = f32_to_bf16_bits(v);
+                iq_ext_store_bf16(out_bf16, dst, v, epi);
             } else {
                 out_f32[dst] = round_bf16(v);
             }
@@ -1124,20 +1126,20 @@ embed_iq_ext_kernel(const int64_t* __restrict__ tokens, weights::Dense table,
 
 template <weights::DenseFormat Fmt>
 void launch_iq_ext_m1_fmt(const weights::Dense& w, const void* x_bf16, float* out_f32,
-                          uint16_t* out_bf16, Stream stream) {
+                          uint16_t* out_bf16, Stream stream, DenseEpilogue epi) {
     constexpr int k_rows = 4;
     const unsigned rows_per_block = 8u * static_cast<unsigned>(k_rows);
     const dim3 grid(static_cast<unsigned>((w.rows + rows_per_block - 1) / rows_per_block));
     gemv_iq_ext_m1_rowsN_kernel<Fmt, k_rows><<<grid, 256, 0, stream>>>(
-        w, static_cast<const __nv_bfloat16*>(x_bf16), out_f32, out_bf16);
+        w, static_cast<const __nv_bfloat16*>(x_bf16), out_f32, out_bf16, epi);
 }
 
 template <int M>
 void launch_iq_ext_multi_m(const weights::Dense& w, int block_bytes, const void* x_bf16,
-                           float* out_f32, uint16_t* out_bf16, Stream stream) {
+                           float* out_f32, uint16_t* out_bf16, Stream stream, DenseEpilogue epi) {
     const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
     gemv_iq_ext_multi_kernel<M, false><<<grid, 256, 0, stream>>>(
-        w, block_bytes, static_cast<const __nv_bfloat16*>(x_bf16), out_f32, out_bf16);
+        w, block_bytes, static_cast<const __nv_bfloat16*>(x_bf16), out_f32, out_bf16, epi);
 }
 
 template <int M>
@@ -1145,7 +1147,8 @@ void launch_iq_ext_head_m(const weights::Dense& w, int block_bytes, const void* 
                           float* out, Stream stream) {
     const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
     gemv_iq_ext_multi_kernel<M, true><<<grid, 256, 0, stream>>>(
-        w, block_bytes, static_cast<const __nv_bfloat16*>(x_bf16), out, nullptr);
+        w, block_bytes, static_cast<const __nv_bfloat16*>(x_bf16), out, nullptr,
+        DenseEpilogue{});
 }
 
 bool q20_fast_eligible(const weights::Dense& w, int m) noexcept {
@@ -1158,12 +1161,12 @@ bool q20_fast_eligible(const weights::Dense& w, int m) noexcept {
 
 template <weights::DenseFormat Fmt, int M>
 void launch_q20_multi_m(const weights::Dense& w, const void* x_bf16, float* out_f32,
-                        uint16_t* out_bf16, Stream stream) {
+                        uint16_t* out_bf16, Stream stream, DenseEpilogue epi) {
     prepare_q8_1(x_bf16, M, w.cols, false, stream, 2);
     const Q8Scratch q8 = q8_1_scratch(2);
     const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
     gemv_q2_0_dp4a_multi_m_kernel<Fmt, M, false><<<grid, 256, 0, stream>>>(
-        w, q8.qs, reinterpret_cast<const float2*>(q8.ds), out_f32, out_bf16, nullptr);
+        w, q8.qs, reinterpret_cast<const float2*>(q8.ds), out_f32, out_bf16, epi);
 }
 
 template <weights::DenseFormat Fmt, int M>
@@ -1172,20 +1175,20 @@ void launch_q20_head_m(const weights::Dense& w, const void* x_bf16, float* out, 
     const Q8Scratch q8 = q8_1_scratch(2);
     const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
     gemv_q2_0_dp4a_multi_m_kernel<Fmt, M, true><<<grid, 256, 0, stream>>>(
-        w, q8.qs, reinterpret_cast<const float2*>(q8.ds), out, nullptr, nullptr);
+        w, q8.qs, reinterpret_cast<const float2*>(q8.ds), out, nullptr, DenseEpilogue{});
 }
 
 template <weights::DenseFormat Fmt>
 void launch_q20_multi_switch(const weights::Dense& w, int m, const void* x_bf16, float* out_f32,
-                             uint16_t* out_bf16, Stream stream) {
+                             uint16_t* out_bf16, Stream stream, DenseEpilogue epi) {
     switch (m) {
-        case 2: launch_q20_multi_m<Fmt, 2>(w, x_bf16, out_f32, out_bf16, stream); break;
-        case 3: launch_q20_multi_m<Fmt, 3>(w, x_bf16, out_f32, out_bf16, stream); break;
-        case 4: launch_q20_multi_m<Fmt, 4>(w, x_bf16, out_f32, out_bf16, stream); break;
-        case 5: launch_q20_multi_m<Fmt, 5>(w, x_bf16, out_f32, out_bf16, stream); break;
-        case 6: launch_q20_multi_m<Fmt, 6>(w, x_bf16, out_f32, out_bf16, stream); break;
-        case 7: launch_q20_multi_m<Fmt, 7>(w, x_bf16, out_f32, out_bf16, stream); break;
-        case 8: launch_q20_multi_m<Fmt, 8>(w, x_bf16, out_f32, out_bf16, stream); break;
+        case 2: launch_q20_multi_m<Fmt, 2>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 3: launch_q20_multi_m<Fmt, 3>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 4: launch_q20_multi_m<Fmt, 4>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 5: launch_q20_multi_m<Fmt, 5>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 6: launch_q20_multi_m<Fmt, 6>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 7: launch_q20_multi_m<Fmt, 7>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 8: launch_q20_multi_m<Fmt, 8>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
         default: break;
     }
 }
@@ -1213,12 +1216,12 @@ bool ptq1_fast_eligible(const weights::Dense& w, int m) noexcept {
 
 template <int M>
 void launch_ptq1_0_multi_m(const weights::Dense& w, const void* x_bf16, float* out_f32,
-                           uint16_t* out_bf16, Stream stream) {
+                           uint16_t* out_bf16, Stream stream, DenseEpilogue epi) {
     prepare_q8_1(x_bf16, M, w.cols, false, stream, 2);
     const Q8Scratch q8 = q8_1_scratch(2);
     const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
     gemv_ptq1_0_dp4a_multi_m_kernel<M, false><<<grid, 256, 0, stream>>>(
-        w, q8.qs, reinterpret_cast<const float2*>(q8.ds), out_f32, out_bf16, nullptr);
+        w, q8.qs, reinterpret_cast<const float2*>(q8.ds), out_f32, out_bf16, epi);
 }
 
 template <int M>
@@ -1228,7 +1231,7 @@ void launch_ptq1_0_head_m(const weights::Dense& w, const void* x_bf16, float* ou
     const Q8Scratch q8 = q8_1_scratch(2);
     const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
     gemv_ptq1_0_dp4a_multi_m_kernel<M, true><<<grid, 256, 0, stream>>>(
-        w, q8.qs, reinterpret_cast<const float2*>(q8.ds), out, nullptr, nullptr);
+        w, q8.qs, reinterpret_cast<const float2*>(q8.ds), out, nullptr, DenseEpilogue{});
 }
 
 template <weights::DenseFormat Fmt>
@@ -1400,10 +1403,18 @@ void launch_iq_ext_gemv_triple_prepared(const weights::Dense& w0, const weights:
 }
 
 void launch_iq_ext_gemv(const weights::Dense& w, int m, const void* x_bf16, float* out_f32,
-                        uint16_t* out_bf16, Stream stream) {
+                        uint16_t* out_bf16, Stream stream, DenseEpilogue epi) {
     const int block_bytes = static_cast<int>(weights::dense_spec(w.format).block_bytes);
     if (m == 1) {
-        if (iq_ext_dp4a_eligible(w, 1)) {
+        const bool fast_m1 = iq_ext_dp4a_eligible(w, 1);
+        if (fast_m1 && epi.kind == DenseEpilogueKind::add_residual && out_bf16 != nullptr) {
+            prepare_q8_1(x_bf16, 1, w.cols, false, stream, 2);
+            const Q8Scratch q8 = q8_1_scratch(2);
+            launch_iq_ext_gemv_add_prepared(w, 1, q8.qs, q8.ds, out_bf16, out_bf16, stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (fast_m1 && epi.kind == DenseEpilogueKind::none) {
             prepare_q8_1(x_bf16, 1, w.cols, false, stream, 2);
             const Q8Scratch q8 = q8_1_scratch(2);
             launch_iq_ext_gemv_prepared(w, 1, q8.qs, q8.ds, out_f32, out_bf16, stream);
@@ -1413,39 +1424,39 @@ void launch_iq_ext_gemv(const weights::Dense& w, int m, const void* x_bf16, floa
         switch (w.format) {
             case weights::DenseFormat::q2_0:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::q2_0>(w, x_bf16, out_f32, out_bf16,
-                                                                 stream);
+                                                                 stream, epi);
                 break;
             case weights::DenseFormat::pq2_0:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::pq2_0>(w, x_bf16, out_f32, out_bf16,
-                                                                  stream);
+                                                                  stream, epi);
                 break;
             case weights::DenseFormat::ptq1_0:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::ptq1_0>(w, x_bf16, out_f32, out_bf16,
-                                                                   stream);
+                                                                   stream, epi);
                 break;
             case weights::DenseFormat::iq2_xxs:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::iq2_xxs>(w, x_bf16, out_f32, out_bf16,
-                                                                    stream);
+                                                                    stream, epi);
                 break;
             case weights::DenseFormat::iq2_xs:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::iq2_xs>(w, x_bf16, out_f32, out_bf16,
-                                                                   stream);
+                                                                   stream, epi);
                 break;
             case weights::DenseFormat::iq2_s:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::iq2_s>(w, x_bf16, out_f32, out_bf16,
-                                                                  stream);
+                                                                  stream, epi);
                 break;
             case weights::DenseFormat::iq3_xxs:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::iq3_xxs>(w, x_bf16, out_f32, out_bf16,
-                                                                    stream);
+                                                                    stream, epi);
                 break;
             case weights::DenseFormat::iq1_s:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::iq1_s>(w, x_bf16, out_f32, out_bf16,
-                                                                  stream);
+                                                                  stream, epi);
                 break;
             case weights::DenseFormat::iq1_m:
                 launch_iq_ext_m1_fmt<weights::DenseFormat::iq1_m>(w, x_bf16, out_f32, out_bf16,
-                                                                  stream);
+                                                                  stream, epi);
                 break;
             default:
                 SEPPIA_CHECK(false, "dense::launch_iq_ext_gemv: unsupported format");
@@ -1456,36 +1467,36 @@ void launch_iq_ext_gemv(const weights::Dense& w, int m, const void* x_bf16, floa
     if (q20_fast_eligible(w, m)) {
         if (w.format == weights::DenseFormat::pq2_0) {
             launch_q20_multi_switch<weights::DenseFormat::pq2_0>(w, m, x_bf16, out_f32, out_bf16,
-                                                                 stream);
+                                                                 stream, epi);
         } else {
             launch_q20_multi_switch<weights::DenseFormat::q2_0>(w, m, x_bf16, out_f32, out_bf16,
-                                                                stream);
+                                                                stream, epi);
         }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (ptq1_fast_eligible(w, m)) {
         switch (m) {
-            case 2: launch_ptq1_0_multi_m<2>(w, x_bf16, out_f32, out_bf16, stream); break;
-            case 3: launch_ptq1_0_multi_m<3>(w, x_bf16, out_f32, out_bf16, stream); break;
-            case 4: launch_ptq1_0_multi_m<4>(w, x_bf16, out_f32, out_bf16, stream); break;
-            case 5: launch_ptq1_0_multi_m<5>(w, x_bf16, out_f32, out_bf16, stream); break;
-            case 6: launch_ptq1_0_multi_m<6>(w, x_bf16, out_f32, out_bf16, stream); break;
-            case 7: launch_ptq1_0_multi_m<7>(w, x_bf16, out_f32, out_bf16, stream); break;
-            case 8: launch_ptq1_0_multi_m<8>(w, x_bf16, out_f32, out_bf16, stream); break;
+            case 2: launch_ptq1_0_multi_m<2>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+            case 3: launch_ptq1_0_multi_m<3>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+            case 4: launch_ptq1_0_multi_m<4>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+            case 5: launch_ptq1_0_multi_m<5>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+            case 6: launch_ptq1_0_multi_m<6>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+            case 7: launch_ptq1_0_multi_m<7>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
+            case 8: launch_ptq1_0_multi_m<8>(w, x_bf16, out_f32, out_bf16, stream, epi); break;
             default: break;
         }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     switch (m) {
-        case 2: launch_iq_ext_multi_m<2>(w, block_bytes, x_bf16, out_f32, out_bf16, stream); break;
-        case 3: launch_iq_ext_multi_m<3>(w, block_bytes, x_bf16, out_f32, out_bf16, stream); break;
-        case 4: launch_iq_ext_multi_m<4>(w, block_bytes, x_bf16, out_f32, out_bf16, stream); break;
-        case 5: launch_iq_ext_multi_m<5>(w, block_bytes, x_bf16, out_f32, out_bf16, stream); break;
-        case 6: launch_iq_ext_multi_m<6>(w, block_bytes, x_bf16, out_f32, out_bf16, stream); break;
-        case 7: launch_iq_ext_multi_m<7>(w, block_bytes, x_bf16, out_f32, out_bf16, stream); break;
-        case 8: launch_iq_ext_multi_m<8>(w, block_bytes, x_bf16, out_f32, out_bf16, stream); break;
+        case 2: launch_iq_ext_multi_m<2>(w, block_bytes, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 3: launch_iq_ext_multi_m<3>(w, block_bytes, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 4: launch_iq_ext_multi_m<4>(w, block_bytes, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 5: launch_iq_ext_multi_m<5>(w, block_bytes, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 6: launch_iq_ext_multi_m<6>(w, block_bytes, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 7: launch_iq_ext_multi_m<7>(w, block_bytes, x_bf16, out_f32, out_bf16, stream, epi); break;
+        case 8: launch_iq_ext_multi_m<8>(w, block_bytes, x_bf16, out_f32, out_bf16, stream, epi); break;
         default: SEPPIA_CHECK(false, "dense::launch_iq_ext_gemv: m must be in 1..8");
     }
     CUDA_CHECK(cudaGetLastError());

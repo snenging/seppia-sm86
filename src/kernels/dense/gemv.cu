@@ -662,7 +662,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
     }
     if (!is_native_format(w.format)) {
         if (is_iq_ext_format(w.format) && !is_fast_iq_dp4a_format(w.format)) {
-            launch_iq_ext_gemv(w, m, x_bf16, out_f32, out_bf16, stream);
+            launch_iq_ext_gemv(w, m, x_bf16, out_f32, out_bf16, stream, epi);
             return;
         }
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
