@@ -1,5 +1,6 @@
 #include "models/common/dflash2/internal.h"
 
+#include "models/common/nvfp4_reorder.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
@@ -208,9 +209,39 @@ void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::Dens
                                                static_cast<float*>(s_dst), stream);
 }
 
-void read_f32_as_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
-                           uint16_t* dst, std::size_t expect_elems) {
-    const std::vector<float> vals = bundle.read_f32(t.name);
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   const checkpoint::TensorInfo& t, int cols) {
+    if (weights::is_float_storage(t.storage)) return bundle.read_f32(t.name);
+    const auto fmt = model::storage_to_dense(t.storage);
+    SEPPIA_CHECK(fmt.has_value(),
+                 "dflash2: unsupported quantized storage for " + t.name);
+    const weights::FormatSpec spec = weights::dense_spec(*fmt);
+    SEPPIA_CHECK(spec.qk > 0 && spec.block_bytes > 0 && !spec.needs_scales && cols > 0 &&
+                     (cols % spec.qk) == 0,
+                 "dflash2: unsupported quantized layout for " + t.name);
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(cols / spec.qk) * spec.block_bytes;
+    SEPPIA_CHECK(row_bytes > 0 && t.bytes % row_bytes == 0,
+                 "dflash2: quantized tensor byte size mismatch for " + t.name);
+    std::vector<std::byte> owned;
+    const std::byte* raw = t.data;
+    if (raw == nullptr) {
+        owned = bundle.read_bytes(t.name);
+        raw = owned.data();
+    }
+    const std::size_t rows = t.bytes / row_bytes;
+    std::vector<float> out(rows * static_cast<std::size_t>(cols));
+    for (std::size_t r = 0; r < rows; ++r) {
+        model::dequant_row_f32(t.storage, raw + r * row_bytes, cols,
+                               out.data() + r * static_cast<std::size_t>(cols));
+    }
+    return out;
+}
+
+void read_f32_as_bf16_into(const checkpoint::Bundle& bundle,
+                          const checkpoint::TensorInfo& t, int cols,
+                          uint16_t* dst, std::size_t expect_elems) {
+    const std::vector<float> vals = read_tensor_f32(bundle, t, cols);
     SEPPIA_CHECK(vals.size() == expect_elems, "dflash2: float element count mismatch");
     for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
 }
@@ -324,8 +355,10 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
                                   std::span<const int> row_counts, int cols,
                                   weights::DenseFormat fmt, cuda::Heap& heap,
                                   cuda::DeviceBuffer& stage, cuda::Uploader& uploader,
-                                  Stream stream, int int4_group_elems = 128) {
-    bool all_same_quant = !entries.empty() && !weights::is_float_storage(entries[0]->storage);
+                                  Stream stream, int int4_group_elems = 128,
+                                  bool keep_raw_quant = true) {
+    bool all_same_quant =
+        keep_raw_quant && !entries.empty() && !weights::is_float_storage(entries[0]->storage);
     for (std::size_t i = 1; i < entries.size() && all_same_quant; ++i) {
         if (entries[i]->storage != entries[0]->storage) all_same_quant = false;
     }
@@ -353,8 +386,17 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const std::size_t part_bytes = static_cast<std::size_t>(row_counts[i]) *
                                        static_cast<std::size_t>(cols) * sizeof(uint16_t);
-        upload_tensor_as_bf16(bundle, *entries[i], static_cast<std::byte*>(bf16_dst) + off_bytes,
-                              uploader, stream);
+        const std::vector<float> vals = read_tensor_f32(bundle, *entries[i], cols);
+        SEPPIA_CHECK(vals.size() == static_cast<std::size_t>(row_counts[i]) *
+                                        static_cast<std::size_t>(cols),
+                     "dflash2: float element count mismatch");
+        std::vector<uint16_t> bf16(vals.size());
+        for (std::size_t j = 0; j < vals.size(); ++j) bf16[j] = f32_to_bf16(vals[j]);
+        const cuda::UploadSlice bf16_slice{
+            nullptr, 0, bf16.size() * sizeof(uint16_t),
+            static_cast<std::byte*>(bf16_dst) + off_bytes,
+            reinterpret_cast<const std::byte*>(bf16.data())};
+        uploader.upload(std::span<const cuda::UploadSlice>(&bf16_slice, 1), stream);
         off_bytes += part_bytes;
     }
 
@@ -434,7 +476,8 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
                 std::memcpy(host_data_dst, t.data, total_bf16_bytes);
             }
         } else {
-            read_f32_as_bf16_into(bundle, t, reinterpret_cast<uint16_t*>(host_data_dst), elems);
+            read_f32_as_bf16_into(bundle, t, cols, reinterpret_cast<uint16_t*>(host_data_dst),
+                                  elems);
         }
         return weights::Dense{dev_data_dst, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
     }
@@ -462,7 +505,7 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
     std::vector<uint16_t> converted_bf16;
     if (!is_bf16_storage) {
         converted_bf16.resize(elems);
-        read_f32_as_bf16_into(bundle, t, converted_bf16.data(), elems);
+        read_f32_as_bf16_into(bundle, t, cols, converted_bf16.data(), elems);
     }
 
     auto* stage_base = static_cast<std::byte*>(stage.data());
@@ -880,9 +923,11 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const checkpoint::TensorInfo* succ_arr[1] = {&succ_entry};
         const int cb_rows[1] = {cfg_.vocab_size};
         pred_codebook_ = load_stacked_dense(bundle, pred_arr, cb_rows, cfg_.selector_rank,
-                                            codebook_fmt, heap_, stage, uploader, stream);
+                                            codebook_fmt, heap_, stage, uploader, stream, 128,
+                                            false);
         succ_codebook_ = load_stacked_dense(bundle, succ_arr, cb_rows, cfg_.selector_rank,
-                                            codebook_fmt, heap_, stage, uploader, stream);
+                                            codebook_fmt, heap_, stage, uploader, stream, 128,
+                                            false);
     }
 
     layers_.resize(static_cast<std::size_t>(cfg_.num_layers));
