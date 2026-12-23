@@ -181,7 +181,7 @@ int Runtime::prefill_chunk_cap(bool for_init) const noexcept {
         weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
     const bool roomy_vram = cfg_.facts.vram_bytes >= (std::size_t{26} << 30);
     const int max_chunk =
-        (roomy_vram || is_nvfp4) ? 2048 : ((!for_init && drafter_ == nullptr) ? 1024 : 512);
+        (roomy_vram || is_nvfp4) ? 2048 : ((!for_init && drafter_ == nullptr) ? 2048 : 512);
     return std::clamp(cfg_.profile.prefill_chunk_tokens, 64, max_chunk);
 }
 

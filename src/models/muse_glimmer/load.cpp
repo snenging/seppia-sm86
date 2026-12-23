@@ -465,6 +465,8 @@ class Loader {
                 const std::vector<model::TensorUploadPart> parts =
                     build_upload_parts(names, part_rows, cols, fmt);
                 void* dst = heap_.alloc(s8tc_b, k_align);
+                float* row_scales = static_cast<float*>(heap_.alloc(
+                    static_cast<std::size_t>(total_rows) * sizeof(float), k_align));
                 model::upload_repack_s8tc_chunked(parts, total_rows, cols, fmt, dst, uploader_,
                                                   stream_);
                 weights::Dense out{};
@@ -473,6 +475,8 @@ class Loader {
                 out.cols = cols;
                 out.format = fmt;
                 out.layout = weights::DenseLayout::s8tc_16x32;
+                out.int8_row_scales = row_scales;
+                kernels::dense::s8tc_precompute_int8_row_scales(out, row_scales, stream_);
                 record_format(fmt);
                 return out;
             }
