@@ -211,9 +211,10 @@ args.v_win, args.shape.kv_heads, kv_len, boundary, 0, args.block_table, args.max
     launch_gqa_prefill_bf16_rot(bf16_args, kv_len, gate_hs, gate_rs, scale_log2e, stream);
 }
 
-template <class Tag>
+template <class Tag, int HeadDim>
 void run_seal_unpack_cached_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                     float scale_log2e, cudaStream_t stream) {
+    constexpr int k_halves = HeadDim / 128;
     // The sealed cache is immutable for blocks already below the previous chunk's boundary;
     // only the newly matured tail and the new chunk tokens need to be unpacked.
     const int start = args.pos0 > 0 ? std::min(kv::seal_boundary(args.pos0), kv_len) : 0;
@@ -221,8 +222,8 @@ void run_seal_unpack_cached_prefill(const GqaPrefill& args, int kv_len, int gate
     const int boundary = kv::seal_boundary(kv_len);
     if (n_blocks > 0) {
         const unsigned grid =
-            static_cast<unsigned>(n_blocks * args.shape.kv_heads * k_gqa_halves);
-        seal_unpack_to_bf16_kernel<Tag><<<grid, k_unpack_nt, 0, stream>>>(
+            static_cast<unsigned>(n_blocks * args.shape.kv_heads * k_halves);
+        seal_unpack_to_bf16_kernel<Tag, HeadDim><<<grid, k_unpack_nt, 0, stream>>>(
             args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
             args.v_win, args.shape.kv_heads, kv_len, boundary, start / k_seal_blk,
             args.block_table, args.max_pages, args.unpack_k_bf16, args.unpack_v_bf16);
@@ -539,11 +540,13 @@ bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs
     if (args.format != kv::Format::bf16 && args.unpack_k_bf16 != nullptr &&
         args.unpack_v_bf16 != nullptr && args.unpack_cap_tokens >= kv_len &&
         kv_len <= k_gqa_prefill_unpack_max_kv) {
-        dispatch_gqa_format(args.format, [&](auto tag) {
-            if constexpr (decltype(tag)::k_is_seal) {
-                run_seal_unpack_cached_prefill<decltype(tag)>(args, kv_len, gate_hs, gate_rs,
-                                                              scale_log2e, stream);
-            }
+        dispatch_gqa_head_dim(args.shape.head_dim, [&](auto hd) {
+            dispatch_gqa_format(args.format, [&](auto tag) {
+                if constexpr (decltype(tag)::k_is_seal) {
+                    run_seal_unpack_cached_prefill<decltype(tag), decltype(hd)::value>(
+                        args, kv_len, gate_hs, gate_rs, scale_log2e, stream);
+                }
+            });
         });
         return true;
     }

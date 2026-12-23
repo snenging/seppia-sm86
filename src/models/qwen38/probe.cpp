@@ -89,6 +89,15 @@ const Family& family() noexcept {
         .parse_json = &parse_json,
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::mtp,
+                .default_drafter_requires_mtp = true,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = false,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 16,
+            },
     };
     return k_family;
 }
