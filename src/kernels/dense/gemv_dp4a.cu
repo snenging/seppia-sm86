@@ -449,6 +449,170 @@ gemv_mma_q5q6_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     }
 }
 
+__device__ __forceinline__ int unpack_q4k_scales_few(const int* scales, int ksc) {
+    return ((scales[(ksc % 2) + (ksc != 0)] >> (4 * (ksc & (ksc / 2)))) & 0x0F0F0F0F) |
+           ((scales[ksc / 2] >> (2 * (ksc % 2))) & 0x30303030);
+}
+
+// Q4_K few-row path for m=2..8: 4 warps split K, cp.async double-buffered 256-value units,
+// register-only Q4_K decode straight from the shared ring. Mirrors llama.cpp's mul_mat_q_few.
+template <int M, class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(128)
+gemv_q4k_few_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                    const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
+    static_assert(M >= 2 && M <= 8);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_warps = 4;
+    constexpr int k_rows_tile = 16;
+    constexpr int k_unit_bytes = sizeof(BlockQ4_K);  // 144B
+    constexpr int k_unit_chunks = k_unit_bytes / 16; // 9
+    union alignas(16) Smem {
+        uint8_t ring[k_warps][2][k_rows_tile][k_unit_bytes];
+        float red[k_warps][M][17];
+    };
+    __shared__ Smem sm;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * k_rows_tile;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nunits = w.cols >> 8;
+    if (nunits <= 0) return;
+    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const std::size_t row_bytes = static_cast<std::size_t>(nunits) * k_unit_bytes;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    auto load_stage = [&](int stage, int iu) {
+        uint8_t* dst = &sm.ring[warp][stage][0][0];
+        const uint8_t* base = w_bytes + static_cast<std::size_t>(iu) * k_unit_bytes;
+        for (int c = lane; c < k_rows_tile * k_unit_chunks; c += 32) {
+            const int lr = c / k_unit_chunks;
+            const int ch = c - lr * k_unit_chunks;
+            const int logical = min(r0 + lr, w.rows - 1);
+            const int phys = (Gather && w.row_map != nullptr) ? __ldg(w.row_map + logical) : logical;
+            const uint8_t* src = base + static_cast<std::size_t>(phys) * row_bytes +
+                                 static_cast<std::size_t>(ch) * 16;
+            l2::cp_async16<Evict>(dst + lr * k_unit_bytes + ch * 16, src, wpol);
+        }
+    };
+
+    // Preload the first K unit of this warp's K-slice.
+    if (warp < nunits) load_stage(0, warp);
+    cp_async_commit();
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int iter = 0;
+    for (int iu = warp; iu < nunits; iu += k_warps, ++iter) {
+        const int next_iu = iu + k_warps;
+        if (next_iu < nunits) load_stage((iter + 1) & 1, next_iu);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncwarp();
+
+        const uint8_t* stage = &sm.ring[warp][iter & 1][0][0];
+        const uint8_t* xr[2] = {stage + static_cast<std::size_t>(rg) * k_unit_bytes,
+                                stage + static_cast<std::size_t>(rg + 8) * k_unit_bytes};
+        int qs[2][4][2];
+        int sc[2][2];
+        int mn[2][2];
+        float d[2];
+        float dmin[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const auto* bx = reinterpret_cast<const BlockQ4_K*>(xr[r]);
+            const int4 hdr = *reinterpret_cast<const int4*>(bx);
+            const int scales[3] = {hdr.y, hdr.z, hdr.w};
+            sc[r][0] = unpack_q4k_scales_few(scales, 0);
+            sc[r][1] = unpack_q4k_scales_few(scales, 1);
+            mn[r][0] = unpack_q4k_scales_few(scales, 2);
+            mn[r][1] = unpack_q4k_scales_few(scales, 3);
+            d[r] = quant_f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+            dmin[r] = quant_f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+            const int* qp = reinterpret_cast<const int*>(bx->qs);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                qs[r][j][0] = qp[8 * j + t];
+                qs[r][j][1] = qp[8 * j + 4 + t];
+            }
+        }
+
+        const int col0 = 2 * t;
+        const int col1 = col0 + 1;
+#pragma unroll
+        for (int sb = 0; sb < 8; ++sb) {
+            const int j = sb >> 1;
+            const int shift = 4 * (sb & 1);
+            const int blk = iu * 8 + sb;
+            const int ls_a = (sc[0][sb >> 2] >> (8 * (sb & 3))) & 0xFF;
+            const int ls_b = (sc[1][sb >> 2] >> (8 * (sb & 3))) & 0xFF;
+            const int mn_a = (mn[0][sb >> 2] >> (8 * (sb & 3))) & 0xFF;
+            const int mn_b = (mn[1][sb >> 2] >> (8 * (sb & 3))) & 0xFF;
+            uint32_t b0 = 0u, b1 = 0u;
+            if (rg < M) {
+                const int32_t* qrow =
+                    q8_qs + (static_cast<std::size_t>(rg) * nblocks + blk) * 8;
+                b0 = static_cast<uint32_t>(__ldg(qrow + t));
+                b1 = static_cast<uint32_t>(__ldg(qrow + 4 + t));
+            }
+            const float2 xd0 =
+                (col0 < M) ? __ldg(q8_ds + static_cast<std::size_t>(col0) * nblocks + blk)
+                           : make_float2(0.0f, 0.0f);
+            const float2 xd1 =
+                (col1 < M) ? __ldg(q8_ds + static_cast<std::size_t>(col1) * nblocks + blk)
+                           : make_float2(0.0f, 0.0f);
+            const uint32_t lo0 = (static_cast<uint32_t>(qs[0][j][0]) >> shift) & 0x0F0F0F0Fu;
+            const uint32_t lo1 = (static_cast<uint32_t>(qs[1][j][0]) >> shift) & 0x0F0F0F0Fu;
+            const uint32_t hi0 = (static_cast<uint32_t>(qs[0][j][1]) >> shift) & 0x0F0F0F0Fu;
+            const uint32_t hi1 = (static_cast<uint32_t>(qs[1][j][1]) >> shift) & 0x0F0F0F0Fu;
+            const uint32_t a_op[4] = {lo0, lo1, hi0, hi1};
+            int32_t c[4] = {0, 0, 0, 0};
+            mma_m16n8k32_s8(c, a_op, b0, b1);
+            const float ds_a = d[0] * static_cast<float>(ls_a);
+            const float ds_b = d[1] * static_cast<float>(ls_b);
+            const float dm_a = dmin[0] * static_cast<float>(mn_a);
+            const float dm_b = dmin[1] * static_cast<float>(mn_b);
+            acc[0] = fmaf(ds_a * xd0.x, static_cast<float>(c[0]), acc[0]);
+            acc[1] = fmaf(ds_a * xd1.x, static_cast<float>(c[1]), acc[1]);
+            acc[2] = fmaf(ds_b * xd0.x, static_cast<float>(c[2]), acc[2]);
+            acc[3] = fmaf(ds_b * xd1.x, static_cast<float>(c[3]), acc[3]);
+            acc[0] = fmaf(-dm_a, xd0.y, acc[0]);
+            acc[1] = fmaf(-dm_a, xd1.y, acc[1]);
+            acc[2] = fmaf(-dm_b, xd0.y, acc[2]);
+            acc[3] = fmaf(-dm_b, xd1.y, acc[3]);
+        }
+        __syncwarp();
+    }
+    cp_async_wait_all();
+
+    __syncthreads();
+    const int m0 = 2 * t;
+    const int m1 = m0 + 1;
+    if (m0 < M) {
+        sm.red[warp][m0][rg] = acc[0];
+        sm.red[warp][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        sm.red[warp][m1][rg] = acc[1];
+        sm.red[warp][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    if (pm < M && (r0 + pr) < w.rows) {
+        const float sum = sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
+                          sm.red[3][pm][pr];
+        epi.store1(r0 + pr, pm, sum);
+    }
+}
+
 template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
 __global__ void __launch_bounds__(128, 8)
 gemv_mma_quant_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
@@ -1372,6 +1536,18 @@ void launch_dp4a_gemv_wpr(const weights::Dense& w, const Q8ScratchDev& q8, bool 
 template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
 void launch_gemv_mma_quant(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
                            cudaStream_t stream, Epi epi) {
+    if constexpr (Fmt == weights::DenseFormat::q4_k && Epi::k_inputs == 1 && Epi::k_scatter) {
+        const char* env = std::getenv("SEPPIA_Q4K_FEW");
+        const bool enabled = (env == nullptr) || (env[0] != '0');
+        if (enabled && (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) {
+            constexpr auto k_few = gemv_q4k_few_kernel<M, Epi, Gather, Evict>;
+            set_smem_carveout_once(k_few, 100);
+            const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+            launch_dense(k_few, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
+                         epi);
+            return;
+        }
+    }
     constexpr auto k_fn = gemv_mma_quant_kernel<Fmt, M, Epi, Gather, Evict>;
     set_smem_carveout_once(k_fn, 100);
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
