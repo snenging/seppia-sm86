@@ -789,7 +789,7 @@ int main() {
     }
 
     {
-        static_assert(k_dense_names.size() == 30);
+        static_assert(k_dense_names.size() == 32);
         static_assert(k_expert_names.size() == 29);
         static_assert(static_cast<uint8_t>(DenseFormat::exl3) == 15);
         static_assert(static_cast<uint8_t>(ExpertFormat::exl3) == 17);

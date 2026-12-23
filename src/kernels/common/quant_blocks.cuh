@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/convert.h"
+#include "kernels/common/iq3s_grid.cuh"
 
 #include <cstddef>
 #include <cstdint>

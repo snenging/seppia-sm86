@@ -63,6 +63,53 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
 bool supports_gemv(const weights::Dense& w, int rows) noexcept;
 
 bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept;
+bool is_iq_ext_format(weights::DenseFormat fmt) noexcept;
+inline constexpr bool is_fast_iq_dp4a_format(weights::DenseFormat fmt) noexcept {
+    using weights::DenseFormat;
+    return fmt == DenseFormat::iq3_xxs || fmt == DenseFormat::iq2_xs ||
+           fmt == DenseFormat::iq2_s || fmt == DenseFormat::iq2_xxs;
+}
+bool iq_ext_dp4a_eligible(const weights::Dense& w, int m) noexcept;
+void launch_iq_ext_gemv_prepared(const weights::Dense& w, int m, const int32_t* q8_qs,
+                                 const float* q8_ds, float* out_f32, uint16_t* out_bf16,
+                                 Stream stream);
+void launch_iq_ext_gemv_add_prepared(const weights::Dense& w, int m, const int32_t* q8_qs,
+                                     const float* q8_ds, const uint16_t* residual,
+                                     uint16_t* out_bf16, Stream stream);
+bool iq_ext_swiglu_eligible(const weights::Dense& w_gate, const weights::Dense& w_up) noexcept;
+void launch_iq_ext_swiglu_prepared(const weights::Dense& w_gate, const weights::Dense& w_up,
+                                   const int32_t* q8_qs, const float* q8_ds,
+                                   uint16_t* out_bf16, Stream stream);
+
+bool iq_ext_gemv_pair_eligible(const weights::Dense& w0, const weights::Dense& w1) noexcept;
+bool iq_ext_gemv_triple_eligible(const weights::Dense& w0, const weights::Dense& w1,
+                                 const weights::Dense& w2) noexcept;
+void launch_iq_ext_gemv_pair_prepared(const weights::Dense& w0, const weights::Dense& w1,
+                                      const int32_t* q8_qs, const float* q8_ds,
+                                      uint16_t* out0, uint16_t* out1, Stream stream);
+void launch_iq_ext_gemv_triple_prepared(const weights::Dense& w0, const weights::Dense& w1,
+                                        const weights::Dense& w2, const int32_t* q8_qs,
+                                        const float* q8_ds, uint16_t* out0, uint16_t* out1,
+                                        uint16_t* out2, Stream stream);
+void launch_iq_ext_gemv(const weights::Dense& w, int m, const void* x_bf16, float* out_f32,
+                        uint16_t* out_bf16, Stream stream);
+void head_iq_ext(const weights::Dense& w, int m, const void* x_bf16, float* out, Stream stream);
+void dequant_iq_ext_rows(const weights::Dense& w, void* out_bf16, Stream stream);
+void embed_iq_ext(const int64_t* tokens, int m, const weights::Dense& table, const float* norm_w,
+                  float* out, Stream stream);
+
+// Normalized Sylvester-Hadamard transform with optional explicit +/-1 sign vector.
+// cols must be a multiple of 1024. Forward: out = H * (signs * perm(x));
+// inverse: out = signs * H(x). gdn_perm applies tiled [hd=128,nk=16,rep=3] -> grouped
+// [hd=128,rep=3,nk=16] reordering before the forward transform.
+void hadamard_transform(const void* x_bf16, int rows, int cols, const float* signs,
+                        bool gdn_perm, bool inverse, void* out_bf16, Stream stream);
+
+// Decode-only (rows == 1): fused forward Hadamard transform + Q8_1 activation quantization
+// written directly into the given Q8 scratch slot. Avoids a separate prepare_q8_1 launch and
+// the bf16 round-trip read.
+void hadamard_transform_q8(const void* x_bf16, int cols, const float* signs, bool gdn_perm,
+                           void* out_bf16, int q8_slot, Stream stream);
 
 enum class DenseEpilogueKind : uint8_t { none = 0, add_residual = 1, squared_relu_tanh = 2 };
 
@@ -79,6 +126,18 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
                DenseEpilogue epi = {});
+bool gemv_bf16_add(const void* x_bf16, int m, int k, const weights::Dense& w, void* residual_bf16,
+                   void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
+                   Stream stream);
+
+// Decode-only fused pair of row-major BF16 GEMVs sharing the same input vector:
+// out_a[r] = dot(w_a.row(r), x), out_b[r] = dot(w_b.row(r), x). Used for Qwen GDN a/b.
+bool gemv_bf16_dual_ab(const void* x_bf16, int cols, const weights::Dense& wa,
+                       const weights::Dense& wb, void* out_a, void* out_b, Stream stream);
+
+void gemv_add_bf16(const void* x_bf16, int m, int k, const weights::Dense& w,
+                   void* residual_bf16, void* out_bf16, const gpu::Facts& facts,
+                   const gpu::Paths& paths, Stream stream);
 
 void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
@@ -219,6 +278,13 @@ bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept;
 void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream,
                   int slot = 0);
 
+void norm_q8_1(const void* x_bf16, const float* weight_f32, int rows, int cols, float eps,
+               void* out_norm_bf16, bool needs_sum, Stream stream, int slot = 0);
+
+void add_norm_q8_1(void* residual_h_bf16, const void* mix_bf16, const float* weight_f32,
+                   int rows, int cols, float eps, void* out_norm_bf16, bool needs_sum,
+                   Stream stream, int slot = 0);
+
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
                         Stream stream, int q8_slot = 0);
@@ -229,6 +295,9 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
 
 bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
                       bool require_q8_out = false) noexcept;
+bool gemv_bf16_add_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
+                            void* residual_bf16, void* out_bf16, const gpu::Facts& facts,
+                            const gpu::Paths& paths, Stream stream, int q8_slot = 0);
 
 void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
                   const SiluQ8Spec& spec, bool x_q8_ready, void* silu_bf16_out, float* tail_out,
@@ -350,6 +419,14 @@ void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
 
 void dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales, Stream stream);
 
+// s8tc_16x32 only: compute the per-row int8 amax/127 scales once (weights are static) so later
+// dequant_int8_rows calls on a Dense carrying int8_row_scales run a single pass over the tiles.
+void s8tc_precompute_int8_row_scales(const weights::Dense& w, float* out_scales, Stream stream);
+
+// Row-major IQ4_XS: compute per-row amax/127 int8 scales once at load time for the fused
+// raw-weights W8A8 path.
+void precompute_iq4_xs_row_scales(const weights::Dense& w, float* out_scales, Stream stream);
+
 struct W8A8Gemm {
     const void* x_i8 = nullptr;
     int ldx = 0;
@@ -371,6 +448,43 @@ bool supports_w8a8_gemm(int m, int n, int k, int ldx, int ldw, int ldy,
                         const gpu::Facts& facts) noexcept;
 
 void w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stream);
+
+// Fused W8A8 GEMM that reads weights directly from the s8tc_16x32 layout (no int8 staging pass):
+// the per-row int8 scale must be precomputed in Dense::int8_row_scales.
+struct W8A8GemmS8tc {
+    const void* x_i8 = nullptr;
+    int ldx = 0;
+    const weights::Dense* w = nullptr;
+    const float* x_scales = nullptr;
+    void* y_bf16 = nullptr;
+    int ldy = 0;
+    int m = 0;
+};
+static_assert(std::is_trivially_copyable_v<W8A8GemmS8tc>);
+static_assert(!std::is_polymorphic_v<W8A8GemmS8tc>);
+
+bool supports_w8a8_gemm_s8tc(const weights::Dense& w, int m, int ldy,
+                             const gpu::Facts& facts) noexcept;
+
+void w8a8_gemm_s8tc(const W8A8GemmS8tc& args, const gpu::Facts& facts, Stream stream);
+
+// Fused gate+up W8A8 GEMM with in-kernel SwiGLU for row-major IQ4_XS weights.
+struct W8A8GemmGateUp {
+    const void* x_i8 = nullptr;
+    int ldx = 0;
+    const weights::Dense* gate = nullptr;
+    const weights::Dense* up = nullptr;
+    const float* x_scales = nullptr;
+    void* y_bf16 = nullptr;
+    int ldy = 0;
+    int m = 0;
+};
+static_assert(std::is_trivially_copyable_v<W8A8GemmGateUp>);
+static_assert(!std::is_polymorphic_v<W8A8GemmGateUp>);
+
+bool supports_w8a8_gemm_gate_up(const weights::Dense& gate, const weights::Dense& up, int m,
+                                int ldy, const gpu::Facts& facts) noexcept;
+void w8a8_gemm_gate_up(const W8A8GemmGateUp& args, const gpu::Facts& facts, Stream stream);
 
 struct Q8TcGemm {
     const void* x_i8 = nullptr;
@@ -718,3 +832,6 @@ void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid
                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 }  // namespace seppia::kernels::dense
+
+
+

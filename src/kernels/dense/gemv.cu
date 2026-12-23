@@ -661,6 +661,10 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         return;
     }
     if (!is_native_format(w.format)) {
+        if (is_iq_ext_format(w.format) && !is_fast_iq_dp4a_format(w.format)) {
+            launch_iq_ext_gemv(w, m, x_bf16, out_f32, out_bf16, stream);
+            return;
+        }
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
@@ -803,7 +807,7 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
         return false;
     }
     if (rows <= 0 || rows > k_max_decode_m) return false;
-    if (!is_native_format(w.format)) {
+if (!is_native_format(w.format)) {
         return w.layout != weights::DenseLayout::s8tc_16x32 || w.row_map == nullptr;
     }
     return w.layout == weights::DenseLayout::row_major && w.zeros == nullptr &&
@@ -827,6 +831,64 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
     run_gemv(x_bf16, m, k, w, out, nullptr, facts, paths, stream);
 }
 
+bool gemv_bf16_add(const void* x_bf16, int m, int k, const weights::Dense& w, void* residual_bf16,
+                   void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
+                   Stream stream) {
+    if (m != 1 || x_bf16 == nullptr || residual_bf16 == nullptr || out_bf16 == nullptr ||
+        w.cols != k) {
+        return false;
+    }
+    if (is_iq_ext_format(w.format) && !is_fast_iq_dp4a_format(w.format)) {
+        if (!iq_ext_dp4a_eligible(w, m) || residual_bf16 == nullptr || out_bf16 == nullptr) {
+            return false;
+        }
+        prepare_q8_1(x_bf16, m, k, false, stream, 2);
+        const Q8Scratch q8 = q8_1_scratch(2);
+        launch_iq_ext_gemv_add_prepared(w, m, q8.qs, q8.ds,
+                                        static_cast<const uint16_t*>(residual_bf16),
+                                        static_cast<uint16_t*>(out_bf16), stream);
+        return true;
+    }
+    if (w.format == weights::DenseFormat::exl3 ||
+        w.layout == weights::DenseLayout::s8tc_16x32 || is_native_format(w.format)) {
+        return false;
+    }
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    return detail::launch_dp4a_gemv_add_m1(w, x_bf16, static_cast<uint16_t*>(residual_bf16),
+                                          static_cast<uint16_t*>(out_bf16), facts.sms, use_pdl,
+                                          use_l2, stream);
+}
+
+bool gemv_bf16_add_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
+                            void* residual_bf16, void* out_bf16, const gpu::Facts& facts,
+                            const gpu::Paths& paths, Stream stream, int q8_slot) {
+    (void)x_bf16;
+    (void)facts;
+    (void)paths;
+    if (m != 1 || cols <= 0 || w.cols != cols || residual_bf16 == nullptr ||
+        out_bf16 == nullptr) {
+        return false;
+    }
+    if (is_iq_ext_format(w.format) && !is_fast_iq_dp4a_format(w.format)) {
+        if (!iq_ext_dp4a_eligible(w, m)) return false;
+        validate_weight(w, cols, true);
+        const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), q8_slot);
+        launch_iq_ext_gemv_add_prepared(w, m, q8.qs, reinterpret_cast<const float*>(q8.ds),
+                                        static_cast<const uint16_t*>(residual_bf16),
+                                        static_cast<uint16_t*>(out_bf16), stream);
+        return true;
+    }
+    if (!dp4a_eligible(w) || w.cols != cols || w.row_map != nullptr) return false;
+    validate_weight(w, cols, true);
+    const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), q8_slot);
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    return detail::launch_dp4a_gemv_add_m1_prepared(
+        w, q8, static_cast<uint16_t*>(residual_bf16), static_cast<uint16_t*>(out_bf16),
+        facts.sms, use_pdl, use_l2, stream);
+}
+
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
                DenseEpilogue epi) {
@@ -847,9 +909,105 @@ void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w
                                                 stream);
 }
 
+namespace {
+__device__ __forceinline__ float warp_sum_128(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ void unpack_bf16x8_dual(const uint4& raw, float (&f)[8]) {
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 q = __bfloat1622float2(b[i]);
+        f[2 * i] = q.x;
+        f[2 * i + 1] = q.y;
+    }
+}
+
+__global__ void __launch_bounds__(128)
+gemv_bf16_dual_ab_kernel(const __nv_bfloat16* __restrict__ x, int cols,
+                         const __nv_bfloat16* __restrict__ wa,
+                         const __nv_bfloat16* __restrict__ wb, int rows,
+                         __nv_bfloat16* __restrict__ out_a, __nv_bfloat16* __restrict__ out_b) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nvec = cols >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(x);
+    const uint4* av = reinterpret_cast<const uint4*>(wa + static_cast<std::size_t>(row) * cols);
+    const uint4* bv = reinterpret_cast<const uint4*>(wb + static_cast<std::size_t>(row) * cols);
+    float da = 0.0f;
+    float db = 0.0f;
+    for (int v = tid; v < nvec; v += 128) {
+        const uint4 xr = xv[v];
+        const uint4 ar = av[v];
+        const uint4 br = bv[v];
+        float xf[8], af[8], bf[8];
+        unpack_bf16x8_dual(xr, xf);
+        unpack_bf16x8_dual(ar, af);
+        unpack_bf16x8_dual(br, bf);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            da = fmaf(xf[j], af[j], da);
+            db = fmaf(xf[j], bf[j], db);
+        }
+    }
+    __shared__ float sma[4];
+    __shared__ float smb[4];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    da = warp_sum_128(da);
+    db = warp_sum_128(db);
+    if (lane == 0) {
+        sma[warp] = da;
+        smb[warp] = db;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        out_a[row] = __float2bfloat16_rn((sma[0] + sma[1]) + (sma[2] + sma[3]));
+        out_b[row] = __float2bfloat16_rn((smb[0] + smb[1]) + (smb[2] + smb[3]));
+    }
+}
+}  // namespace
+
+bool gemv_bf16_dual_ab(const void* x_bf16, int cols, const weights::Dense& wa,
+                       const weights::Dense& wb, void* out_a, void* out_b, Stream stream) {
+    if (x_bf16 == nullptr || out_a == nullptr || out_b == nullptr || cols <= 0 ||
+        (cols & 7) != 0 || wa.rows <= 0 || wa.rows != wb.rows || wa.cols != cols ||
+        wb.cols != cols) {
+        return false;
+    }
+    if (wa.format != weights::DenseFormat::bf16 || wb.format != weights::DenseFormat::bf16 ||
+        wa.layout != weights::DenseLayout::row_major ||
+        wb.layout != weights::DenseLayout::row_major || wa.data == nullptr ||
+        wb.data == nullptr) {
+        return false;
+    }
+    gemv_bf16_dual_ab_kernel<<<static_cast<unsigned>(wa.rows), 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x_bf16), cols,
+        static_cast<const __nv_bfloat16*>(wa.data), static_cast<const __nv_bfloat16*>(wb.data),
+        wa.rows, static_cast<__nv_bfloat16*>(out_a), static_cast<__nv_bfloat16*>(out_b));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
                         Stream stream, int q8_slot) {
+    if (is_iq_ext_format(w.format) && !is_fast_iq_dp4a_format(w.format)) {
+        if (w.cols != cols || !iq_ext_dp4a_eligible(w, m)) {
+            gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream);
+            return;
+        }
+        SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_bf16_prepared: null output");
+        validate_weight(w, cols, true);
+        const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), q8_slot);
+        launch_iq_ext_gemv_prepared(w, m, q8.qs, reinterpret_cast<const float*>(q8.ds),
+                                    nullptr, static_cast<uint16_t*>(out_bf16), stream);
+        return;
+    }
     if (!can_prepare_q8_1(w, m) || w.cols != cols) {
         gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream);
         return;
@@ -890,3 +1048,5 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
 }
 
 }  // namespace seppia::kernels::dense
+
+

@@ -13,6 +13,7 @@
 #include "models/nemochonk/probe.h"
 #include "models/qwen35/probe.h"
 #include "models/qwen4/probe.h"
+#include "models/qwen38/probe.h"
 #include "text/chat.h"
 
 #include <nlohmann/json.hpp>
@@ -183,6 +184,9 @@ std::span<const Family> families() noexcept {
     static const Family k_families[] = {
         inkling2::family(),
         qwen4::family(),
+        // qwen38 must precede qwen35: Qwen3.8 GGUFs declare general.architecture=qwen35 and
+        // qwen38 matches non-MoE qwen35/qwen3_5/qwen38 names; MoE names still fall through.
+        qwen38::family(),
         qwen35::family(),
         Family{
             .id = ArchFamily::qwen3,

@@ -92,6 +92,16 @@ struct Linear {
     constexpr int in_features() const noexcept { return w.cols; }
     constexpr bool has_bias() const noexcept { return bias != nullptr; }
 
+    // Qwen3.8 dense fork compatibility layer (implemented in linear_compat.cpp).
+    bool can_share_act8(int rows) const noexcept;
+    bool can_use_preq_gemv(int rows) const noexcept;
+    void forward_preq(Ctx& c, Tensor<const __nv_bfloat16> x, const QuantizedAct8& act,
+                      Tensor<__nv_bfloat16> y) const;
+    void forward_preq_gemv(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
+                           int q8_slot) const;
+    void add_to_preq_gemv(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
+                          int q8_slot) const;
+
     Tensor<__nv_bfloat16> operator()(Ctx& c, Tensor<const __nv_bfloat16> x,
                                      const QuantAct* prefill_act = nullptr) const {
         auto y = c.alloc<__nv_bfloat16>(x.rows, out_features());
@@ -132,5 +142,10 @@ struct Linear {
 
 static_assert(std::is_trivially_copyable_v<Linear>);
 static_assert(!std::is_polymorphic_v<Linear>);
+
+inline bool can_share_act8(const Linear& lin, int rows) noexcept {
+    return lin.can_share_act8(rows);
+}
+SharedAct8 quantize_shared_act8(Ctx& c, Tensor<const __nv_bfloat16> x);
 
 }  // namespace seppia::nn

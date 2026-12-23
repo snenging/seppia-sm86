@@ -29,6 +29,10 @@
 #include "seppia/engine.h"
 #include "seppia/memory_plan.h"
 
+namespace seppia::models::qwen38 {
+std::unique_ptr<Engine> open_engine(const seppia::Options& options);
+}
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -1115,6 +1119,14 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
 }
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
+    bool is_qwen38 = false;
+    try {
+        const models::DetectedModel detected = models::detect_model(options.model_path);
+        is_qwen38 = (detected.family == models::ArchFamily::qwen38);
+    } catch (...) {
+        // Fall through to the existing LiveEngine path.
+    }
+    if (is_qwen38) return models::qwen38::open_engine(options);
     return std::make_unique<LiveEngine>(options);
 }
 

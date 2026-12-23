@@ -1,4 +1,5 @@
 #include "core/memory.h"
+#include "kernels/dense/dense.h"
 #include "kernels/dense/gemv_common.cuh"
 
 #include <cuda_bf16.h>
@@ -32,6 +33,79 @@ quantize_x_q8_1_flat_kernel(const __nv_bfloat16* __restrict__ x, int m_rows, int
     quantize_x32_warp<NeedsSum>(x + static_cast<std::size_t>(m) * cols + b * 32,
                                 q8_qs + static_cast<std::size_t>(idx) * 8, d, &s, lane);
     if (lane == 0) q8_ds[idx] = make_float2(d, s);
+}
+
+// RMSNorm (optionally fused with residual add) fused with q8_1 activation quantization.
+// Grid: one 256-thread block per (row, 8-block group); each block recomputes the row's RMS
+// inverse with the same reduction order as norm::rms_norm, then its 8 warps normalize and
+// quantize one 32-element q8 block each.
+template <bool AddMix, bool NeedsSum>
+__global__ void __launch_bounds__(256)
+norm_q8_1_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ mix,
+                 __nv_bfloat16* __restrict__ residual_h, const float* __restrict__ weight,
+                 int rows, int cols, float eps, __nv_bfloat16* __restrict__ out_norm,
+                 int nblocks, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    const int blocks_per_row = nblocks >> 3;
+    const int row = static_cast<int>(blockIdx.x) / blocks_per_row;
+    if (row >= rows) return;
+    const int block_in_row = static_cast<int>(blockIdx.x) - row * blocks_per_row;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(cols);
+    const __nv_bfloat16* xr = x + row_off;
+    const __nv_bfloat16* mr = AddMix ? (mix + row_off) : nullptr;
+    __shared__ float sm[8];
+    float ss = 0.0f;
+    for (int c = tid; c < cols; c += 256) {
+        float v = __bfloat162float(__ldg(xr + c));
+        if constexpr (AddMix) {
+            v = __bfloat162float(__float2bfloat16_rn(v + __bfloat162float(__ldg(mr + c))));
+        }
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(block_reduce_sum_256(ss, sm) / static_cast<float>(cols) + eps);
+    const int b = (block_in_row << 3) + warp;
+    const int c = (b << 5) + lane;
+    float hv = __bfloat162float(__ldg(xr + c));
+    if constexpr (AddMix) {
+        hv = __bfloat162float(__float2bfloat16_rn(hv + __bfloat162float(__ldg(mr + c))));
+        residual_h[row_off + c] = __float2bfloat16_rn(hv);
+    }
+    const float y = __bfloat162float(__float2bfloat16_rn(hv * inv * __ldg(weight + c)));
+    out_norm[row_off + c] = __float2bfloat16_rn(y);
+    const std::size_t idx = static_cast<std::size_t>(row) * nblocks + b;
+    float d = 0.0f;
+    float s = 0.0f;
+    quantize_f32_warp32<NeedsSum>(y, q8_qs + idx * 8, d, &s, lane);
+    if (lane == 0) q8_ds[idx] = make_float2(d, s);
+}
+
+template <bool AddMix>
+void launch_norm_q8_1(const __nv_bfloat16* x, const __nv_bfloat16* mix,
+                      __nv_bfloat16* residual_h, const float* weight, int rows, int cols,
+                      float eps, __nv_bfloat16* out_norm, bool needs_sum, cudaStream_t stream,
+                      int slot) {
+    SEPPIA_CHECK(x != nullptr && weight != nullptr && out_norm != nullptr,
+                 "dense::norm_q8_1: null pointer");
+    SEPPIA_CHECK(rows >= 1 && cols > 0 && (cols & 255) == 0,
+                 "dense::norm_q8_1: invalid shape");
+    if constexpr (AddMix) {
+        SEPPIA_CHECK(mix != nullptr && residual_h != nullptr,
+                     "dense::add_norm_q8_1: null pointer");
+    }
+    const int nblocks = cols >> 5;
+    const int blocks_per_row = nblocks >> 3;
+    const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), slot);
+    const dim3 grid(static_cast<unsigned>(rows * blocks_per_row));
+    if (needs_sum) {
+        norm_q8_1_kernel<AddMix, true><<<grid, 256, 0, stream>>>(
+            x, mix, residual_h, weight, rows, cols, eps, out_norm, nblocks, q8.qs, q8.ds);
+    } else {
+        norm_q8_1_kernel<AddMix, false><<<grid, 256, 0, stream>>>(
+            x, mix, residual_h, weight, rows, cols, eps, out_norm, nblocks, q8.qs, q8.ds);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace
@@ -115,11 +189,15 @@ void q8_1_prewarm_scratch(Stream stream) {
 }
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
-    if (!dp4a_eligible(w) && !q8_smallk_eligible(w)) return false;
-    const int max_m = (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format))
-                          ? k_q8_max_m
-                          : k_max_decode_m;
-    return m >= 1 && m <= max_m;
+    if (m < 1 || m > k_q8_max_m) return false;
+    if (dp4a_eligible(w) || q8_smallk_eligible(w)) {
+        const int max_m =
+            (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format))
+                ? k_q8_max_m
+                : k_max_decode_m;
+        if (m <= max_m) return true;
+    }
+    return iq_ext_dp4a_eligible(w, m);
 }
 
 void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream, int slot) {
@@ -139,6 +217,22 @@ void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream st
             <<<qgrid, 128, 0, stream>>>(xp, m, cols, nblocks, q8.qs, q8.ds);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void norm_q8_1(const void* x_bf16, const float* weight_f32, int rows, int cols, float eps,
+               void* out_norm_bf16, bool needs_sum, Stream stream, int slot) {
+    launch_norm_q8_1<false>(static_cast<const __nv_bfloat16*>(x_bf16), nullptr, nullptr,
+                            weight_f32, rows, cols, eps,
+                            static_cast<__nv_bfloat16*>(out_norm_bf16), needs_sum, stream, slot);
+}
+
+void add_norm_q8_1(void* residual_h_bf16, const void* mix_bf16, const float* weight_f32,
+                   int rows, int cols, float eps, void* out_norm_bf16, bool needs_sum,
+                   Stream stream, int slot) {
+    auto* const h = static_cast<__nv_bfloat16*>(residual_h_bf16);
+    launch_norm_q8_1<true>(h, static_cast<const __nv_bfloat16*>(mix_bf16), h, weight_f32, rows,
+                           cols, eps, static_cast<__nv_bfloat16*>(out_norm_bf16), needs_sum,
+                           stream, slot);
 }
 
 }  // namespace seppia::kernels::dense

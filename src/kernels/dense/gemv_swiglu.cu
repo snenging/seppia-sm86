@@ -1,4 +1,6 @@
+#include "kernels/common/atomic.cuh"
 #include "kernels/dense/gemv_common.cuh"
+#include "kernels/dense/gemv_iq2xs_fast.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -6,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace seppia::kernels::dense {
@@ -29,6 +32,7 @@ gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
     static_assert(WarpsPerRow == 1 || WarpsPerRow == 2 || WarpsPerRow == 4);
     constexpr int k_rows_per_cta = 4 / WarpsPerRow;
     constexpr int k_wpr2 = 2 * WarpsPerRow;
+    constexpr int k_row_iters = (WarpsPerRow == 1 && M == 1) ? 4 : 1;
 
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -36,8 +40,6 @@ gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
     const int sub = warp - lr * k_wpr2;
     const int is_up = (sub >= WarpsPerRow) ? 1 : 0;
     const int sk = is_up ? (sub - WarpsPerRow) : sub;
-    const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + lr;
-    const bool valid = row < w_gate.rows;
     const int cols = w_gate.cols;
     const int nblocks = cols >> 5;
     const int nchunks = cols >> 8;
@@ -45,46 +47,220 @@ gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
 
     pdl_fence_and_launch(zero_opaque);
 
-    float acc[M];
-#pragma unroll
-    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
-
-    if (valid) {
-        weights::Dense w = w_gate;
-        if (is_up) {
-            w.data = w_up.data;
-            w.scales = w_up.scales;
-        }
-        dp4a_row_accum<Fmt, M, WarpsPerRow, Evict>(w, row, sk, nchunks, q8_qs, q8_ds, nblocks,
-                                                   wpol, lane, acc);
+    weights::Dense w = w_gate;
+    if (is_up) {
+        w.data = w_up.data;
+        w.scales = w_up.scales;
     }
 
-    __shared__ float sm_red[k_rows_per_cta][2][WarpsPerRow][M];
+    __shared__ float sm_red[k_row_iters][k_rows_per_cta][2][WarpsPerRow][M];
+#pragma unroll 1
+    for (int rr = 0; rr < k_row_iters; ++rr) {
+        const int row = static_cast<int>(blockIdx.x) * (k_rows_per_cta * k_row_iters) +
+                        rr * k_rows_per_cta + lr;
+        float acc[M];
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-        const float part = warp_reduce_sum(acc[m]);
-        if (lane == 0) sm_red[lr][is_up][sk][m] = part;
+        for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+        if (row < w_gate.rows) {
+            dp4a_row_accum<Fmt, M, WarpsPerRow, Evict>(w, row, sk, nchunks, q8_qs, q8_ds,
+                                                       nblocks, wpol, lane, acc);
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float part = warp_reduce_sum(acc[m]);
+            if (lane == 0) sm_red[rr][lr][is_up][sk][m] = part;
+        }
     }
     __syncthreads();
 
     if (static_cast<int>(threadIdx.x) < k_rows_per_cta) {
         const int r = static_cast<int>(threadIdx.x);
-        const int out_row = static_cast<int>(blockIdx.x) * k_rows_per_cta + r;
-        if (out_row < w_gate.rows) {
+#pragma unroll 1
+        for (int rr = 0; rr < k_row_iters; ++rr) {
+            const int out_row = static_cast<int>(blockIdx.x) * (k_rows_per_cta * k_row_iters) +
+                                rr * k_rows_per_cta + r;
+            if (out_row < w_gate.rows) {
 #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                float g = 0.0f;
-                float u = 0.0f;
+                for (int m = 0; m < M; ++m) {
+                    float g = 0.0f;
+                    float u = 0.0f;
 #pragma unroll
-                for (int k = 0; k < WarpsPerRow; ++k) {
-                    g += sm_red[r][0][k][m];
-                    u += sm_red[r][1][k][m];
+                    for (int k = 0; k < WarpsPerRow; ++k) {
+                        g += sm_red[rr][r][0][k][m];
+                        u += sm_red[rr][r][1][k][m];
+                    }
+                    const float y = (g / (1.0f + expf(-g))) * u;
+                    out_bf16[static_cast<std::size_t>(m) * w_gate.rows + out_row] =
+                        f32_to_bf16_bits(y);
                 }
-                const float y = (g / (1.0f + expf(-g))) * u;
-                out_bf16[static_cast<std::size_t>(m) * w_gate.rows + out_row] =
-                    f32_to_bf16_bits(y);
             }
         }
+    }
+}
+
+template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
+__global__ void __launch_bounds__(128, 8)
+gemv_swiglu_mma_quant_kernel(weights::Dense w_gate, weights::Dense w_up,
+                             const int32_t* __restrict__ q8_qs,
+                             const float2* __restrict__ q8_ds,
+                             uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {
+    static_assert(M >= 2 && M <= 8);
+    static_assert(Fmt == weights::DenseFormat::iq4_xs || Fmt == weights::DenseFormat::q4_k ||
+                  Fmt == weights::DenseFormat::iq3_s);
+    constexpr int k_hdr_words = (Fmt == weights::DenseFormat::q4_k) ? 4 : 2;
+    constexpr std::size_t k_block_bytes =
+        (Fmt == weights::DenseFormat::q4_k)
+            ? sizeof(BlockQ4_K)
+            : ((Fmt == weights::DenseFormat::iq4_xs) ? sizeof(BlockIQ4_XS)
+                                                     : sizeof(BlockIQ3_S));
+    union Smem {
+        struct {
+            uint32_t w[16][68];
+            float ds[16][8];
+            float dm[16][8];
+        } q;
+        float red[2][4][M][17];
+    };
+    __shared__ Smem sm;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * 16;
+    if (r0 >= w_gate.rows) return;
+
+    const int nblocks = w_gate.cols >> 5;
+    const int nchunks = w_gate.cols >> 8;
+    if (nchunks <= 0) return;
+    const uint64_t wpol = l2::policy<Evict>();
+    const std::size_t row_bytes = static_cast<std::size_t>(nchunks) * k_block_bytes;
+    const int row_base = warp * 4;
+
+    auto run_weight = [&](const weights::Dense& w, float (&acc)[4]) {
+        const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+        for (int c = 0; c < nchunks; ++c) {
+            if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+                Iq3sLaneRaw raw_r[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int row = r0 + row_base + k;
+                    const int phys = (row < w.rows) ? row : 0;
+                    const auto* ptr = w_bytes + static_cast<std::size_t>(phys) * row_bytes +
+                                      static_cast<std::size_t>(c) * k_block_bytes;
+                    load_iq3s_lane<Evict>(ptr, wpol, lane, raw_r[k]);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int rr = row_base + k;
+                    unpack_iq3s_to_smem(raw_r[k], lane, sm.q.w[rr], sm.q.ds[rr]);
+                }
+            } else {
+                uint32_t hdr_r[4] = {0u, 0u, 0u, 0u};
+                uint32_t v_r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int row = r0 + row_base + k;
+                    const int phys = (row < w.rows) ? row : 0;
+                    const auto* ptr = reinterpret_cast<const uint32_t*>(
+                        w_bytes + static_cast<std::size_t>(phys) * row_bytes + c * k_block_bytes);
+                    if (lane < k_hdr_words) hdr_r[k] = detail::ld_u32_stream<Evict>(ptr + lane, wpol);
+                    v_r[k] = detail::ld_u32_stream<Evict>(ptr + k_hdr_words + lane, wpol);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int rr = row_base + k;
+                    if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
+                        unpack_iq4xs_to_smem(hdr_r[k], v_r[k], lane, sm.q.w[rr], sm.q.ds[rr]);
+                    } else {
+                        unpack_q4k_to_smem(hdr_r[k], v_r[k], lane, sm.q.w[rr], sm.q.ds[rr],
+                                           sm.q.dm[rr]);
+                    }
+                }
+            }
+            __syncthreads();
+
+            const int blk_base = c << 3;
+#pragma unroll
+            for (int ws = 0; ws < 2; ++ws) {
+                const int sb = warp * 2 + ws;
+                const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + t], sm.q.w[rg + 8][sb * 8 + t],
+                                          sm.q.w[rg][sb * 8 + 4 + t],
+                                          sm.q.w[rg + 8][sb * 8 + 4 + t]};
+                const uint32_t b0 =
+                    (rg < M) ? static_cast<uint32_t>(__ldg(
+                                   q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+                             : 0u;
+                const uint32_t b1 =
+                    (rg < M) ? static_cast<uint32_t>(__ldg(
+                                   q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                             : 0u;
+                int32_t d_int[4] = {0, 0, 0, 0};
+                mma_m16n8k32_s8(d_int, a_op, b0, b1);
+                const float2 xd0 =
+                    (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb)
+                                : make_float2(0.0f, 0.0f);
+                const float2 xd1 =
+                    (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb)
+                                    : make_float2(0.0f, 0.0f);
+                const float ds_a = sm.q.ds[rg][sb];
+                const float ds_b = sm.q.ds[rg + 8][sb];
+                acc[0] = fmaf(ds_a * xd0.x, static_cast<float>(d_int[0]), acc[0]);
+                acc[1] = fmaf(ds_a * xd1.x, static_cast<float>(d_int[1]), acc[1]);
+                acc[2] = fmaf(ds_b * xd0.x, static_cast<float>(d_int[2]), acc[2]);
+                acc[3] = fmaf(ds_b * xd1.x, static_cast<float>(d_int[3]), acc[3]);
+                if constexpr (Fmt == weights::DenseFormat::q4_k) {
+                    const float dm_a = sm.q.dm[rg][sb];
+                    const float dm_b = sm.q.dm[rg + 8][sb];
+                    acc[0] = fmaf(-dm_a, xd0.y, acc[0]);
+                    acc[1] = fmaf(-dm_a, xd1.y, acc[1]);
+                    acc[2] = fmaf(-dm_b, xd0.y, acc[2]);
+                    acc[3] = fmaf(-dm_b, xd1.y, acc[3]);
+                }
+            }
+            if (c + 1 < nchunks) __syncthreads();
+        }
+    };
+
+    float acc_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    run_weight(w_gate, acc_g);
+    __syncthreads();
+    run_weight(w_up, acc_u);
+    __syncthreads();
+
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        sm.red[0][warp][m0][rg] = acc_g[0];
+        sm.red[0][warp][m0][rg + 8] = acc_g[2];
+        sm.red[1][warp][m0][rg] = acc_u[0];
+        sm.red[1][warp][m0][rg + 8] = acc_u[2];
+    }
+    if (m1 < M) {
+        sm.red[0][warp][m1][rg] = acc_g[1];
+        sm.red[0][warp][m1][rg + 8] = acc_g[3];
+        sm.red[1][warp][m1][rg] = acc_u[1];
+        sm.red[1][warp][m1][rg + 8] = acc_u[3];
+    }
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    if (pm < M && (r0 + pr) < w_gate.rows) {
+        float g = 0.0f;
+        float u = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            g += sm.red[0][k][pm][pr];
+            u += sm.red[1][k][pm][pr];
+        }
+        const int out_row = r0 + pr;
+        out_bf16[static_cast<std::size_t>(pm) * w_gate.rows + out_row] =
+            f32_to_bf16_bits((g / (1.0f + expf(-g))) * u);
     }
 }
 
@@ -343,13 +519,187 @@ void launch_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up,
     });
 }
 
+template <weights::DenseFormat Fmt, l2::Evict Evict>
+__global__ void __launch_bounds__(128) gemv_swiglu_vec_m1_kernel(
+    weights::Dense w_gate, weights::Dense w_up, const int32_t* __restrict__ q8_qs,
+    const float2* __restrict__ q8_ds, uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {
+    static_assert(k_vec_dp4a_format<Fmt>);
+    constexpr int k_warps = 4;
+    constexpr std::size_t k_block_bytes = k_vec_block_bytes<Fmt>;
+    constexpr int k_table_words = (Fmt == weights::DenseFormat::iq3_s)
+                                      ? 512
+                                      : ((Fmt == weights::DenseFormat::iq2_xs) ? 1024 : 0);
+    __shared__ __align__(16) uint32_t table[k_table_words > 0 ? k_table_words : 1];
+    if constexpr (k_table_words > 0) {
+        if constexpr (Fmt == weights::DenseFormat::iq2_xs) {
+            const auto* const src2 = reinterpret_cast<const uint2*>(iq_ext::k_iq2xs_grid);
+            for (int i = static_cast<int>(threadIdx.x); i < 512; i += k_warps * 32) {
+                const uint2 v = __ldg(&src2[i]);
+                table[i] = v.x;
+                table[512 + i] = v.y;
+            }
+        } else {
+            const uint32_t* const src = k_iq3s_grid;
+            for (int i = static_cast<int>(threadIdx.x); i < k_table_words; i += k_warps * 32) {
+                table[i] = src[i];
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t* grid = (Fmt == weights::DenseFormat::iq3_s) ? table : nullptr;
+    const uint64_t* grid64 =
+        (Fmt == weights::DenseFormat::iq2_xs) ? reinterpret_cast<const uint64_t*>(table) : nullptr;
+    pdl_fence_and_launch(zero_opaque);
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int u = lane & 7;
+    const int blk_lane = lane >> 3;
+    const int slices = w_gate.cols >> 5;
+    const int full = slices >> 5;
+    const int rem = slices & 31;
+    const auto* const wgb = static_cast<const uint8_t*>(w_gate.data);
+    const auto* const wub = static_cast<const uint8_t*>(w_up.data);
+    const std::size_t row_bytes = static_cast<std::size_t>(w_gate.cols >> 8) * k_block_bytes;
+    const int rows = w_gate.rows;
+    const int row_stride = static_cast<int>(gridDim.x) * k_warps * 2;
+
+    for (int row0 = (static_cast<int>(blockIdx.x) * k_warps + warp) * 2; row0 < rows;
+         row0 += row_stride) {
+        const int row1 = row0 + 1;
+        const bool v1 = row1 < rows;
+        const uint8_t* const gp0 = wgb + static_cast<std::size_t>(row0) * row_bytes;
+        const uint8_t* const up0 = wub + static_cast<std::size_t>(row0) * row_bytes;
+        const uint8_t* const gp1 = wgb + static_cast<std::size_t>(v1 ? row1 : row0) * row_bytes;
+        const uint8_t* const up1 = wub + static_cast<std::size_t>(v1 ? row1 : row0) * row_bytes;
+        float ag0 = 0.0f;
+        float au0 = 0.0f;
+        float ag1 = 0.0f;
+        float au1 = 0.0f;
+#pragma unroll 4
+        for (int it = 0; it < full; ++it) {
+            const int s = lane + 32 * it;
+            int32_t aw[8];
+            float ad = 0.0f, asum = 0.0f;
+            vec_load_act32(q8_qs, q8_ds, s, aw, ad, asum);
+            const int bi = blk_lane + 4 * it;
+            if constexpr (Fmt == weights::DenseFormat::q2_k) {
+                const int su0 = vec_q2k_sum16(aw, 0);
+                const int su1 = vec_q2k_sum16(aw, 1);
+                ag0 += vec_slice_dot_q2k(gp0 + static_cast<std::size_t>(bi) * k_block_bytes, u, aw,
+                                         ad, su0, su1);
+                au0 += vec_slice_dot_q2k(up0 + static_cast<std::size_t>(bi) * k_block_bytes, u, aw,
+                                         ad, su0, su1);
+                if (v1) {
+                    ag1 += vec_slice_dot_q2k(gp1 + static_cast<std::size_t>(bi) * k_block_bytes, u,
+                                             aw, ad, su0, su1);
+                    au1 += vec_slice_dot_q2k(up1 + static_cast<std::size_t>(bi) * k_block_bytes, u,
+                                             aw, ad, su0, su1);
+                }
+            } else {
+                int32_t sw[8];
+                float f0 = 0.0f, f1 = 0.0f;
+                const std::size_t boff = static_cast<std::size_t>(bi) * k_block_bytes;
+                vec_decode_slice_iq2xs<Fmt>(gp0 + boff, u, grid, sw, f0, f1, grid64);
+                ag0 += vec_slice_dot<Fmt>(sw, f0, f1, aw, ad, asum);
+                vec_decode_slice_iq2xs<Fmt>(up0 + boff, u, grid, sw, f0, f1, grid64);
+                au0 += vec_slice_dot<Fmt>(sw, f0, f1, aw, ad, asum);
+                if (v1) {
+                    vec_decode_slice_iq2xs<Fmt>(gp1 + boff, u, grid, sw, f0, f1, grid64);
+                    ag1 += vec_slice_dot<Fmt>(sw, f0, f1, aw, ad, asum);
+                    vec_decode_slice_iq2xs<Fmt>(up1 + boff, u, grid, sw, f0, f1, grid64);
+                    au1 += vec_slice_dot<Fmt>(sw, f0, f1, aw, ad, asum);
+                }
+            }
+        }
+        if (rem != 0 && lane < rem) {
+            const int s = (full << 5) + lane;
+            int32_t aw[8];
+            float ad = 0.0f, asum = 0.0f;
+            vec_load_act32(q8_qs, q8_ds, s, aw, ad, asum);
+            const int bi = s >> 3;
+            const int uu = s & 7;
+            if constexpr (Fmt == weights::DenseFormat::q2_k) {
+                const int su0 = vec_q2k_sum16(aw, 0);
+                const int su1 = vec_q2k_sum16(aw, 1);
+                ag0 += vec_slice_dot_q2k(gp0 + static_cast<std::size_t>(bi) * k_block_bytes, uu, aw,
+                                         ad, su0, su1);
+                au0 += vec_slice_dot_q2k(up0 + static_cast<std::size_t>(bi) * k_block_bytes, uu, aw,
+                                         ad, su0, su1);
+                if (v1) {
+                    ag1 += vec_slice_dot_q2k(gp1 + static_cast<std::size_t>(bi) * k_block_bytes, uu,
+                                             aw, ad, su0, su1);
+                    au1 += vec_slice_dot_q2k(up1 + static_cast<std::size_t>(bi) * k_block_bytes, uu,
+                                             aw, ad, su0, su1);
+                }
+            } else {
+                int32_t sw[8];
+                float f0 = 0.0f, f1 = 0.0f;
+                const std::size_t boff = static_cast<std::size_t>(bi) * k_block_bytes;
+                vec_decode_slice_iq2xs<Fmt>(gp0 + boff, uu, grid, sw, f0, f1, grid64);
+                ag0 += vec_slice_dot<Fmt>(sw, f0, f1, aw, ad, asum);
+                vec_decode_slice_iq2xs<Fmt>(up0 + boff, uu, grid, sw, f0, f1, grid64);
+                au0 += vec_slice_dot<Fmt>(sw, f0, f1, aw, ad, asum);
+                if (v1) {
+                    vec_decode_slice_iq2xs<Fmt>(gp1 + boff, uu, grid, sw, f0, f1, grid64);
+                    ag1 += vec_slice_dot<Fmt>(sw, f0, f1, aw, ad, asum);
+                    vec_decode_slice_iq2xs<Fmt>(up1 + boff, uu, grid, sw, f0, f1, grid64);
+                    au1 += vec_slice_dot<Fmt>(sw, f0, f1, aw, ad, asum);
+                }
+            }
+        }
+        const float g0 = warp_reduce_sum(ag0);
+        const float v0 = warp_reduce_sum(au0);
+        if (lane == 0) {
+            out_bf16[row0] = f32_to_bf16_bits((g0 / (1.0f + expf(-g0))) * v0);
+        }
+        if (v1) {
+            const float g1 = warp_reduce_sum(ag1);
+            const float u1 = warp_reduce_sum(au1);
+            if (lane == 0) {
+                out_bf16[row1] = f32_to_bf16_bits((g1 / (1.0f + expf(-g1))) * u1);
+            }
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt, l2::Evict Evict>
+void launch_swiglu_vec_m1(const weights::Dense& w_gate, const weights::Dense& w_up,
+                          const Q8ScratchDev& q8, uint16_t* out_u16, int target, bool use_pdl,
+                          cudaStream_t stream) {
+    if constexpr (Fmt == weights::DenseFormat::iq2_xs) {
+        set_smem_carveout_once(gemv_swiglu_vec_m1_kernel<Fmt, Evict>, 100);
+    }
+    static const int resident = [] {
+        int b = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &b, gemv_swiglu_vec_m1_kernel<Fmt, Evict>, 128, 0) != cudaSuccess) {
+            b = 1;
+        }
+        return b > 0 ? b : 1;
+    }();
+    static const int cap = [] {
+        const char* e = std::getenv("QWEN38_VEC_RESIDENT");
+        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    const int slots = (cap > 0 && cap < resident) ? cap : resident;
+    const int sms = (target > 0) ? (target / 4) : 82;
+    const int groups = (w_gate.rows + 7) / 8;
+    const int blocks = std::min(groups, slots * std::max(sms, 1));
+    if (blocks <= 0) return;
+    launch_dense(gemv_swiglu_vec_m1_kernel<Fmt, Evict>, dim3(static_cast<unsigned>(blocks)), 128, 0,
+                 1, false, use_pdl, stream, w_gate, w_up, q8.qs, q8.ds, out_u16, 0u);
+}
+
 template <int M, int WarpsPerRow, l2::Evict Evict>
 void launch_swiglu_dp4a_wpr(const weights::Dense& w_gate, const weights::Dense& w_up,
                             const Q8ScratchDev& q8, uint16_t* out_u16, bool use_pdl,
                             cudaStream_t stream) {
     (void)use_pdl;
     constexpr int k_rpc = 4 / WarpsPerRow;
-    const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc - 1) / k_rpc));
+    constexpr int k_row_iters = (WarpsPerRow == 1 && M == 1) ? 4 : 1;
+    const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc * k_row_iters - 1) /
+                                          (k_rpc * k_row_iters)));
     dispatch_dp4a_format(w_gate.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
         constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_swiglu_dp4a_kernel<k_fmt, M, WarpsPerRow, Evict>, grid, 256, 0, 1, false,
@@ -361,7 +711,53 @@ template <int M, l2::Evict Evict>
 void launch_swiglu_dp4a_evict(const weights::Dense& w_gate, const weights::Dense& w_up,
                               const Q8ScratchDev& q8, uint16_t* out_u16, int target, int nchunks,
                               bool use_pdl, cudaStream_t stream) {
+    if constexpr (M == 1) {
+        if (w_gate.format == w_up.format &&
+            vec_weight_aligned(w_gate.format, w_gate.data) &&
+            vec_weight_aligned(w_up.format, w_up.data)) {
+            bool launched = false;
+            dispatch_dp4a_format(w_gate.format, "dense: unsupported dp4a format",
+                                 [&](auto fmt_tag) {
+                constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+                if constexpr (k_vec_dp4a_format<k_fmt>) {
+                    launch_swiglu_vec_m1<k_fmt, Evict>(w_gate, w_up, q8, out_u16, target, use_pdl,
+                                                      stream);
+                    launched = true;
+                }
+            });
+            if (launched) return;
+        }
+    }
     if constexpr (M >= 2) {
+        if ((w_gate.cols & 255) == 0 && nchunks > 0) {
+            if (w_gate.format == weights::DenseFormat::iq4_xs) {
+                constexpr auto k_fn =
+                    gemv_swiglu_mma_quant_kernel<weights::DenseFormat::iq4_xs, M, Evict>;
+                set_smem_carveout_once(k_fn, 100);
+                const dim3 grid(static_cast<unsigned>((w_gate.rows + 15) / 16));
+                launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w_gate, w_up, q8.qs,
+                             q8.ds, out_u16, 0u);
+                return;
+            }
+            if (w_gate.format == weights::DenseFormat::q4_k && w_up.format == weights::DenseFormat::q4_k) {
+                constexpr auto k_fn =
+                    gemv_swiglu_mma_quant_kernel<weights::DenseFormat::q4_k, M, Evict>;
+                set_smem_carveout_once(k_fn, 100);
+                const dim3 grid(static_cast<unsigned>((w_gate.rows + 15) / 16));
+                launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w_gate, w_up, q8.qs,
+                             q8.ds, out_u16, 0u);
+                return;
+            }
+            if (w_gate.format == weights::DenseFormat::iq3_s && w_up.format == weights::DenseFormat::iq3_s) {
+                constexpr auto k_fn =
+                    gemv_swiglu_mma_quant_kernel<weights::DenseFormat::iq3_s, M, Evict>;
+                set_smem_carveout_once(k_fn, 100);
+                const dim3 grid(static_cast<unsigned>((w_gate.rows + 15) / 16));
+                launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w_gate, w_up, q8.qs,
+                             q8.ds, out_u16, 0u);
+                return;
+            }
+        }
         const int n_tiles = (w_gate.rows + 15) / 16;
         if (w_gate.format == weights::DenseFormat::q8_0 && w_gate.scales != nullptr &&
             w_up.scales != nullptr && (nchunks & 1) == 0 && (nchunks >> 1) >= 4 &&

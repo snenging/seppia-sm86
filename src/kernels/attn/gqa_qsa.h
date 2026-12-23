@@ -437,7 +437,11 @@ struct GqaPrefill {
     int64_t v_page_stride_bytes = 0;
     int64_t aux_page_stride_bytes = 0;
     int cc = 0;
-    int window = 0;
+int window = 0;
+    // Optional persistent bf16 K/V cache across chunked prefill calls (one layer slice).
+    uint16_t* unpack_k_bf16 = nullptr;
+    uint16_t* unpack_v_bf16 = nullptr;
+    int unpack_cap_tokens = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
@@ -704,3 +708,4 @@ std::size_t qsa_index_select_slots_scratch_bytes(int max_rows, int max_blocks) n
 void qsa_index_select_slots(const QsaIndexSelectSlots& args, Stream stream);
 
 }  // namespace seppia::kernels::attn
+

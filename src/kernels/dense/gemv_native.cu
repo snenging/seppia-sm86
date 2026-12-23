@@ -851,6 +851,10 @@ void launch_native_gemv(const void* x_bf16, int m, int k, const weights::Dense& 
         dispatch_gemv<9216, 0, 16, k_mma_u_q, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else if (k == 10240) {
         dispatch_gemv<10240, 0, 8, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 5120) {
+        dispatch_gemv<5120, 256, 8, 2, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 17408) {
+        dispatch_gemv<17408, 256, 8, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else {
         SEPPIA_CHECK(false, "dense::gemv: unsupported native k");
     }
@@ -946,6 +950,10 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
     validate_weight(w, k_h, true);
     if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
         fp8_a16_f32(x_bf16, m, w, out, w.rows, true, 30.0f, Fp8A16Workspace{}, facts, paths, stream);
+        return;
+    }
+    if (is_iq_ext_format(w.format)) {
+        head_iq_ext(w, m, x_bf16, out, stream);
         return;
     }
     if (!is_native_format(w.format)) {

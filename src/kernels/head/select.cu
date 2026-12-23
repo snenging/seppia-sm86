@@ -64,6 +64,7 @@ __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, fl
     fast_argmax(bv, bi, red);
     if (threadIdx.x == 0) {
         out[r] = bi == INT_MAX ? 0 : bi;
+        __stcg(&done[r], 0u);
     }
 }
 

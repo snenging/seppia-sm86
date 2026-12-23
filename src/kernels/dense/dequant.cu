@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace seppia::kernels::dense {
 namespace {
@@ -305,8 +306,9 @@ dequant_tile_8bit_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
         for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
     }
     amax = warp_reduce_max(amax);
-    const float scale = amax * (1.0f / k_qmax);
-    const float inv_s = amax > 0.0f ? (k_qmax / amax) : 0.0f;
+    const bool valid = (amax > 1e-30f) && isfinite(amax);
+    const float scale = valid ? (amax * (1.0f / k_qmax)) : 0.0f;
+    const float inv_s = valid ? (k_qmax / amax) : 0.0f;
     if (lane == 0) out_scales[row] = scale;
 
     auto* dst = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * w.cols);
@@ -326,12 +328,98 @@ dequant_tile_8bit_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
     }
 }
 
+__global__ void __launch_bounds__(256) iq4_xs_row_scales_kernel(weights::Dense w,
+                                                                float* __restrict__ out_scales) {
+    using Tile = WeightTile<weights::DenseFormat::iq4_xs>;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) >> 5;
+    if (row >= w.rows) return;
+    const int cols8 = w.cols >> 3;
+    float amax = 0.0f;
+    for (int i8 = lane; i8 < cols8; i8 += 32) {
+        const int col = i8 * 8;
+        const typename Tile::BlockState st = Tile::load_block(w, row, col / Tile::k_block_k);
+        float f[8];
+        Tile::decode8_f32(st, col % Tile::k_block_k, f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
+    }
+    amax = warp_reduce_max(amax);
+    if (lane == 0) out_scales[row] = amax * (1.0f / 127.0f);
+}
+
+// Single-pass IQ4_XS -> int8 using precomputed per-row amax/127 scales (no first amax pass).
+__global__ void __launch_bounds__(256)
+dequant_iq4_xs_preparam_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
+                                    float* __restrict__ out_scales) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) >> 5;
+    if (row >= w.rows) return;
+    const float scale = __ldg(w.int8_row_scales + row);
+    const float inv_s = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    if (lane == 0) out_scales[row] = scale;
+
+    const int ib = lane >> 2;
+    const int rem = (lane & 3) * 8;
+    const bool hi16 = rem >= 16;
+    const int byte_base = rem & 15;
+    const int blocks_per_row = w.cols >> 8;
+    const auto* base = static_cast<const std::uint8_t*>(w.data) +
+                       static_cast<std::size_t>(row) * blocks_per_row * sizeof(BlockIQ4_XS);
+    auto* dst = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * w.cols);
+    for (int blk = 0; blk < blocks_per_row; ++blk) {
+        const std::uint8_t* ptr = base + static_cast<std::size_t>(blk) * sizeof(BlockIQ4_XS);
+        const float d = quant_f16_to_f32(load_u16_unaligned(ptr));
+        const uint32_t scales_l = load_u32_unaligned(ptr + 4);
+        const uint16_t scales_h = load_u16_unaligned(ptr + 2);
+        const int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0x0Fu) |
+                                        (((scales_h >> (2 * ib)) & 3u) << 4));
+        const float dl = d * static_cast<float>(ls - 32);
+        const std::uint8_t* qp = ptr + 8 + ib * 16 + byte_base;
+        const uint32_t q0 = load_u32_unaligned(qp);
+        const uint32_t q1 = load_u32_unaligned(qp + 4);
+        const uint32_t n0 = hi16 ? ((q0 >> 4) & 0x0F0F0F0Fu) : (q0 & 0x0F0F0F0Fu);
+        const uint32_t n1 = hi16 ? ((q1 >> 4) & 0x0F0F0F0Fu) : (q1 & 0x0F0F0F0Fu);
+        const uint32_t s0 = static_cast<uint32_t>(iq4nl_decode4_nibbles(n0));
+        const uint32_t s1 = static_cast<uint32_t>(iq4nl_decode4_nibbles(n1));
+        const float f0 = dl * static_cast<float>(static_cast<int8_t>(s0 & 0xFFu));
+        const float f1 = dl * static_cast<float>(static_cast<int8_t>((s0 >> 8) & 0xFFu));
+        const float f2 = dl * static_cast<float>(static_cast<int8_t>((s0 >> 16) & 0xFFu));
+        const float f3 = dl * static_cast<float>(static_cast<int8_t>(s0 >> 24));
+        const float f4 = dl * static_cast<float>(static_cast<int8_t>(s1 & 0xFFu));
+        const float f5 = dl * static_cast<float>(static_cast<int8_t>((s1 >> 8) & 0xFFu));
+        const float f6 = dl * static_cast<float>(static_cast<int8_t>((s1 >> 16) & 0xFFu));
+        const float f7 = dl * static_cast<float>(static_cast<int8_t>(s1 >> 24));
+        dst[blk * 32 + lane] = make_uint2(f32x4_to_i8x4(f0, f1, f2, f3, inv_s),
+                                         f32x4_to_i8x4(f4, f5, f6, f7, inv_s));
+    }
+}
+
 }  // namespace
+
+void precompute_iq4_xs_row_scales(const weights::Dense& w, float* out_scales, Stream stream) {
+    SEPPIA_CHECK(w.rows >= 0 && w.cols > 0 && (w.cols % 256) == 0,
+                 "dense::precompute_iq4_xs_row_scales: bad shape");
+    if (w.rows == 0) return;
+    SEPPIA_CHECK(w.format == weights::DenseFormat::iq4_xs &&
+                     w.layout == weights::DenseLayout::row_major && w.row_map == nullptr,
+                 "dense::precompute_iq4_xs_row_scales: invalid descriptor");
+    SEPPIA_CHECK(w.data != nullptr && out_scales != nullptr,
+                 "dense::precompute_iq4_xs_row_scales: null pointer");
+    const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
+    iq4_xs_row_scales_kernel<<<grid, 256, 0, stream>>>(w, out_scales);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int max_source_rows) {
     SEPPIA_CHECK(w.rows >= 0 && w.cols > 0 && (w.cols % 8 == 0), "dense::dequant_rows: bad shape");
     if (w.rows == 0) return;
     SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr, "dense::dequant_rows: null pointer");
+
+    if (is_iq_ext_format(w.format)) {
+        dequant_iq_ext_rows(w, out_bf16, stream);
+        return;
+    }
 
     if (w.format == weights::DenseFormat::exl3) {
         exl3_dequant_rows_bf16(w, out_bf16, stream);
@@ -498,6 +586,15 @@ void launch_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_s
             CUDA_CHECK(cudaMemcpyAsync(out_scales, w.scales,
                                        static_cast<std::size_t>(w.rows) * sizeof(float),
                                        cudaMemcpyDeviceToDevice, stream));
+            return;
+        }
+        if (w.format == weights::DenseFormat::iq4_xs && w.row_map == nullptr &&
+            w.int8_row_scales != nullptr && (w.cols % 256) == 0 &&
+            std::getenv("QWEN38_OLD_DEQUANT") == nullptr) {
+            const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
+            dequant_iq4_xs_preparam_rows_kernel<<<grid, 256, 0, stream>>>(
+                w, static_cast<uint8_t*>(out_q), out_scales);
+            CUDA_CHECK(cudaGetLastError());
             return;
         }
     }
