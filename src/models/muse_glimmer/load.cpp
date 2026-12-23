@@ -169,7 +169,8 @@ class Loader {
           heap_(heap),
           stream_(stream),
           is_gguf_(bundle.container() == weights::Container::gguf),
-          allow_s8tc_(cfg.facts.cc_major >= 8) {
+          allow_s8tc_(cfg.facts.cc_major >= 8),
+          prefer_raw_q4k_(is_gguf_ && all_quantized_tensors_are_q4k()) {
         if (!is_gguf_) {
             const std::vector<std::string_view> all_names = bundle_.names();
             key_map_ = build_safetensors_key_map(all_names, arch_);
@@ -183,6 +184,20 @@ class Loader {
     }
 
     bool has_vision() const noexcept { return has_vision_; }
+
+    // GGUF files whose quantized tensors are all Q4_K keep the native row-major layout.
+    // Upstream's generic s8tc repack inflates Q4_K VRAM and slows Q4_K GEMV; mixed
+    // quantization and non-Q4_K formats still use the upstream s8tc path unchanged.
+    bool all_quantized_tensors_are_q4k() const {
+        bool saw_quantized = false;
+        for (std::string_view name : bundle_.names()) {
+            const checkpoint::TensorInfo* ti = bundle_.find(name);
+            if (ti == nullptr || weights::is_float_storage(ti->storage)) continue;
+            saw_quantized = true;
+            if (ti->storage != weights::Storage::q4_k) return false;
+        }
+        return saw_quantized;
+    }
 
     std::string resolve_name(std::string_view canonical_hf, std::string_view gguf_name) const {
         if (is_gguf_) return std::string(gguf_name);
@@ -458,7 +473,8 @@ class Loader {
             const std::size_t total_raw = dense_data_bytes(fmt, total_rows, cols);
             const bool do_s8tc =
                 allow_s8tc && allow_s8tc_ &&
-                kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols) > 0;
+                kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols) > 0 &&
+                !(prefer_raw_q4k_ && fmt == weights::DenseFormat::q4_k);
             if (do_s8tc) {
                 const std::size_t s8tc_b =
                     kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols);
@@ -945,6 +961,7 @@ class Loader {
     Stream stream_ = nullptr;
     bool is_gguf_ = false;
     bool allow_s8tc_ = false;
+    bool prefer_raw_q4k_ = false;
     bool has_vision_ = false;
     bool preswizzle_nvfp4_scales_ = false;
     std::unordered_map<std::string, std::string> key_map_;
