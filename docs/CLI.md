@@ -506,7 +506,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_CHECKPOINT_SLOTS` | `--checkpoint-slots` | `auto` | Recurrent checkpoint limit (`auto` or `0..32`) |
 | `SEPPIA_CACHE_ISOLATION` | `--cache-isolation` | `global` | KV prefix cache isolation mode: `global`, `tenant`, or `off` |
 | `SEPPIA_ITL_TARGET_MS` | `--itl-target-ms` | `0` (auto 100ms) | Target inter-token latency in ms for chunked prefill (`>= 0`; `0` = auto 100ms) |
-| `SEPPIA_PRUNED_UNEMBED` | — | `1` (on) | Boolean; enable (`1`) or disable (`0`) exact Tensor Core pruned unembedding |
+| `SEPPIA_PRUNED_UNEMBED` | — | `1` (on; Muse-Glimmer defaults off) | Boolean; enable (`1`) or disable (`0`) exact Tensor Core pruned unembedding (explicit value overrides the model-family default) |
 | `SEPPIA_L2_HINTS` | — | GPU default | Override L2 cache hint policy: `off` or `evict_first` (requires CUDA 13.4+ build/runtime, driver 12.4+, `sm_80+`) |
 | `SEPPIA_PDL` | — | GPU default | Override Programmatic Dependent Launch: `off` or `on` (requires `sm_90+`) |
 | `SEPPIA_MOE_MMA` | — | GPU default | Override MoE MMA kernel path: `bf16_dequant` or `block_scaled_120a` (requires `sm_120a`) |
