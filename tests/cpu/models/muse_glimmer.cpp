@@ -206,6 +206,7 @@ void test_json_and_gguf_probe() {
     const models::Family& fam = mg::family();
     SEPPIA_TEST_EQ(fam.id, models::ArchFamily::muse_glimmer);
     SEPPIA_TEST_EQ(fam.name, std::string_view("muse_glimmer"));
+    SEPPIA_TEST_CHECK(!fam.caps.default_use_pruned_unembed);
     const models::Family* found = models::find_family(models::ArchFamily::muse_glimmer);
     SEPPIA_TEST_CHECK(found != nullptr);
     SEPPIA_TEST_EQ(found->id, fam.id);

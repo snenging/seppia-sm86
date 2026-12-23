@@ -2098,6 +2098,45 @@ void test_v26_all_env_vars_models_config_and_peer_gpus() {
     }
 }
 
+void test_model_default_pruned_unembed() {
+    const gpu::Facts f4090 = make_4090_facts();
+    const models::Family* muse = models::find_family(models::ArchFamily::muse_glimmer);
+    SEPPIA_TEST_CHECK(muse != nullptr);
+    SEPPIA_TEST_CHECK(!muse->caps.default_use_pruned_unembed);
+
+    {
+        test::ScopedEnv e("SEPPIA_PRUNED_UNEMBED", "");
+        const Options opt{};
+        const ResolvedOptions resolved =
+            resolve_options(opt, f4090, {}, models::ArchFamily::muse_glimmer);
+        SEPPIA_TEST_CHECK(!resolved.options.use_pruned_unembed);
+        const ResolvedOptions other =
+            resolve_options(opt, f4090, {}, models::ArchFamily::qwen4);
+        SEPPIA_TEST_CHECK(other.options.use_pruned_unembed);
+
+        Options prog_off{};
+        prog_off.use_pruned_unembed = false;
+        SEPPIA_TEST_CHECK(
+            !resolve_options(prog_off, f4090, {}, models::ArchFamily::qwen4)
+                 .options.use_pruned_unembed);
+    }
+    {
+        test::ScopedEnv e("SEPPIA_PRUNED_UNEMBED", "1");
+        const Options opt = options_from_env();
+        SEPPIA_TEST_CHECK(opt.use_pruned_unembed_explicit);
+        const ResolvedOptions resolved =
+            resolve_options(opt, f4090, {}, models::ArchFamily::muse_glimmer);
+        SEPPIA_TEST_CHECK(resolved.options.use_pruned_unembed);
+    }
+    {
+        test::ScopedEnv e("SEPPIA_PRUNED_UNEMBED", "0");
+        const Options opt = options_from_env();
+        const ResolvedOptions resolved =
+            resolve_options(opt, f4090, {}, models::ArchFamily::qwen4);
+        SEPPIA_TEST_CHECK(!resolved.options.use_pruned_unembed);
+    }
+}
+
 void test_sidecar_mtp_auto_discovery_and_off_reasons() {
     auto write_nemochonk_base_gguf = [](const std::filesystem::path& p) {
         test::GgufWriter w;
@@ -2415,6 +2454,7 @@ int main() {
         test_auto_batch_kv_budget_and_elastic_spec_parity();
         test_zdr_kv_disk_conflict_rejected();
         test_v26_all_env_vars_models_config_and_peer_gpus();
+        test_model_default_pruned_unembed();
         test_sidecar_mtp_auto_discovery_and_off_reasons();
         test_cli_mutual_exclusion_help_parity();
     });

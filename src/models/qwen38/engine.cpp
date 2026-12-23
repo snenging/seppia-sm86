@@ -128,7 +128,8 @@ Qwen38Engine::Qwen38Engine(const Options& options) : device_index_(options.devic
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
     const DetectedModel detected = detect_model(options.model_path);
-    const ResolvedOptions resolved = resolve_options(options, facts_, detected.config);
+    const ResolvedOptions resolved =
+        resolve_options(options, facts_, detected.config, detected.family);
     profile_ = resolved.profile;
     paths_ = profile_.precision.paths;
 

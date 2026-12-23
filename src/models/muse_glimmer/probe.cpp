@@ -388,6 +388,7 @@ const Family& family() noexcept {
                 .supports_ablation = true,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
+                .default_use_pruned_unembed = false,
             },
         .drafter_for_path = &drafter_for_path,
     };

@@ -92,7 +92,7 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
         }
         const models::DetectedModel detected = models::detect_model(options.model_path);
         const ResolvedOptions resolved =
-            resolve_options(options, hw.devices[0].facts, detected.config);
+            resolve_options(options, hw.devices[0].facts, detected.config, detected.family);
         const MemoryPlanResult mem =
             plan_model_memory(resolved, detected, hw.devices, hw.host, hw.vmm_supported, true);
         gpu::MemoryPlan plan = mem.plan;

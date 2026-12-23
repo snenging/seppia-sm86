@@ -145,7 +145,8 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
 
     register_builtin_models();
     const models::DetectedModel detected = models::detect_model(options.model_path);
-    ResolvedOptions resolved = resolve_options(options, devices[0].facts, detected.config);
+    ResolvedOptions resolved =
+        resolve_options(options, devices[0].facts, detected.config, detected.family);
     const MemoryPlanResult mem = plan_model_memory(
         resolved, detected, devices, host, cuda::vmm_supported(options.device_index), enable_spec);
     const gpu::MemoryPlan& plan = mem.plan;

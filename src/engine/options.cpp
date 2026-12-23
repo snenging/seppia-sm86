@@ -567,6 +567,7 @@ Options options_from_env(Options base) {
     }
     if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
         base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
+        base.use_pruned_unembed_explicit = true;
     }
     if (const std::string v = env::str("SEPPIA_MAX_BATCH"); !v.empty()) {
         if (parse::ascii_lower(parse::trim_ascii(v)) == "auto") {
@@ -804,9 +805,14 @@ void validate_options(const Options& options) {
 }
 
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
-                                const ModelConfig& model) {
+                                const ModelConfig& model, models::ArchFamily family) {
     validate_options(options);
     const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides, model);
+    Options effective = options;
+    if (!effective.use_pruned_unembed_explicit && effective.use_pruned_unembed) {
+        const models::Family* fam = models::find_family(family);
+        if (fam != nullptr) effective.use_pruned_unembed = fam->caps.default_use_pruned_unembed;
+    }
     if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == draft::Kind::none) {
         throw std::invalid_argument(
             "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
@@ -818,7 +824,7 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
     }
     const weights::Policy policy =
         weights::resolve(profile.precision.dense, profile.is_embed_host, eff_overrides);
-    return ResolvedOptions{options, profile, policy};
+    return ResolvedOptions{std::move(effective), profile, policy};
 }
 
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
