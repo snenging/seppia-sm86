@@ -522,7 +522,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_MIN_CONFIDENCE` | `--min-confidence` | `0.8` | Minimum draft token probability threshold in `[0, 1]` |
 | `SEPPIA_DRAFT_TOKENS` | `--draft-tokens` | `7` | Maximum speculative draft tokens per round in `[1, 16]` |
 | `SEPPIA_DFLASH2_VOCAB` | — | `0` (auto) | Integer override for `DFlash2` draft unembedding vocabulary rows (clamped to `[selector_top_k, valid_vocab]`) |
-| `SEPPIA_DFLASH2_HOST_CODEBOOKS` | — | `1` (on) | Boolean; place `DFlash2` selector codebooks in pinned host RAM via zero-copy UVA (`1` = host RAM with automatic VRAM fallback, `0` = VRAM) |
+| `SEPPIA_DFLASH2_HOST_CODEBOOKS` | — | `auto` (Muse-Glimmer defaults `1`) | `auto` (VRAM when headroom allows, else host), `1` (pinned host RAM via zero-copy UVA), or `0` (VRAM); explicit `0`/`1` overrides the model-family default |
 | `SEPPIA_DFLASH2_SUFFIX` | — | `1` (on) | Boolean; wrap `DFlash2` with suffix-hybrid drafting (`1` = enabled, `0` = pure `DFlash2`) |
 | `SEPPIA_MTP_TAU` | `--min-confidence` | `0.65` | Float fallback confidence cutoff for Qwen4 Native MTP when `--min-confidence` / `SEPPIA_MIN_CONFIDENCE` is not explicitly set |
 | `SEPPIA_MTP_STEPS` | `--draft-tokens` | `6` *(when `tau > 0`)* / `2` | Integer fallback draft step count for Qwen4 Native MTP when `--draft-tokens` / `SEPPIA_DRAFT_TOKENS` is not explicitly set |

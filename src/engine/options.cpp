@@ -809,9 +809,14 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
     validate_options(options);
     const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides, model);
     Options effective = options;
-    if (!effective.use_pruned_unembed_explicit && effective.use_pruned_unembed) {
-        const models::Family* fam = models::find_family(family);
-        if (fam != nullptr) effective.use_pruned_unembed = fam->caps.default_use_pruned_unembed;
+    if (const models::Family* fam = models::find_family(family); fam != nullptr) {
+        if (!effective.use_pruned_unembed_explicit && effective.use_pruned_unembed) {
+            effective.use_pruned_unembed = fam->caps.default_use_pruned_unembed;
+        }
+        if (!effective.drafter.host_codebooks.has_value() &&
+            fam->caps.default_dflash2_host_codebooks) {
+            effective.drafter.host_codebooks = true;
+        }
     }
     if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == draft::Kind::none) {
         throw std::invalid_argument(
@@ -881,6 +886,7 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         .profile = resolved.profile,
         .has_drafter = has_drafter,
         .use_pruned_unembed = options.use_pruned_unembed,
+        .drafter_host_codebooks = options.drafter.host_codebooks,
     };
 }
 

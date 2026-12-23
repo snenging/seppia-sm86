@@ -2137,6 +2137,43 @@ void test_model_default_pruned_unembed() {
     }
 }
 
+void test_model_default_dflash2_host_codebooks() {
+    const gpu::Facts f4090 = make_4090_facts();
+    const models::Family* muse = models::find_family(models::ArchFamily::muse_glimmer);
+    SEPPIA_TEST_CHECK(muse != nullptr);
+    SEPPIA_TEST_CHECK(muse->caps.default_dflash2_host_codebooks);
+
+    {
+        test::ScopedEnv e("SEPPIA_DFLASH2_HOST_CODEBOOKS", "");
+        const Options opt{};
+        const ResolvedOptions resolved =
+            resolve_options(opt, f4090, {}, models::ArchFamily::muse_glimmer);
+        SEPPIA_TEST_CHECK(resolved.options.drafter.host_codebooks.has_value());
+        SEPPIA_TEST_CHECK(*resolved.options.drafter.host_codebooks);
+        const ResolvedOptions other =
+            resolve_options(opt, f4090, {}, models::ArchFamily::qwen4);
+        SEPPIA_TEST_CHECK(!other.options.drafter.host_codebooks.has_value());
+    }
+    {
+        test::ScopedEnv e("SEPPIA_DFLASH2_HOST_CODEBOOKS", "0");
+        const Options opt = options_from_env();
+        SEPPIA_TEST_CHECK(opt.drafter.host_codebooks.has_value());
+        SEPPIA_TEST_CHECK(!*opt.drafter.host_codebooks);
+        const ResolvedOptions resolved =
+            resolve_options(opt, f4090, {}, models::ArchFamily::muse_glimmer);
+        SEPPIA_TEST_CHECK(resolved.options.drafter.host_codebooks.has_value());
+        SEPPIA_TEST_CHECK(!*resolved.options.drafter.host_codebooks);
+    }
+    {
+        test::ScopedEnv e("SEPPIA_DFLASH2_HOST_CODEBOOKS", "1");
+        const Options opt = options_from_env();
+        const ResolvedOptions resolved =
+            resolve_options(opt, f4090, {}, models::ArchFamily::qwen4);
+        SEPPIA_TEST_CHECK(resolved.options.drafter.host_codebooks.has_value());
+        SEPPIA_TEST_CHECK(*resolved.options.drafter.host_codebooks);
+    }
+}
+
 void test_sidecar_mtp_auto_discovery_and_off_reasons() {
     auto write_nemochonk_base_gguf = [](const std::filesystem::path& p) {
         test::GgufWriter w;
@@ -2455,6 +2492,7 @@ int main() {
         test_zdr_kv_disk_conflict_rejected();
         test_v26_all_env_vars_models_config_and_peer_gpus();
         test_model_default_pruned_unembed();
+        test_model_default_dflash2_host_codebooks();
         test_sidecar_mtp_auto_discovery_and_off_reasons();
         test_cli_mutual_exclusion_help_parity();
     });

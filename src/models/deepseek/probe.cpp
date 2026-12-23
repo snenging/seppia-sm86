@@ -485,7 +485,8 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, in.config, in.profile,
                                                       in.loras, in.vision_path, in.ple_path,
                                                       in.drafter_path, in.has_drafter,
-                                                      in.use_pruned_unembed);
+                                                      in.use_pruned_unembed,
+                                                      in.drafter_host_codebooks.value_or(false));
     fp.supports_nvme_experts = true;
     fp.supports_kv_grow = false;
     if (in.config.max_position_embeddings > 0) {

@@ -134,7 +134,7 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
     gpu::ModelFootprint fp = probe_standard_footprint(
         in.model_path, cfg, in.profile, in.loras, in.vision_path, std::nullopt, in.drafter_path,
-        in.has_drafter, in.use_pruned_unembed);
+        in.has_drafter, in.use_pruned_unembed, in.drafter_host_codebooks.value_or(false));
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
     fp.prefill_peak_bytes = std::max(

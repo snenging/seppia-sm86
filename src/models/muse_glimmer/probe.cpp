@@ -138,7 +138,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = arch.to_model_config();
     gpu::ModelFootprint fp = probe_standard_footprint(
         in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
-        in.has_drafter, in.use_pruned_unembed);
+        in.has_drafter, in.use_pruned_unembed, in.drafter_host_codebooks.value_or(false));
     fp.supports_nvme_experts = false;
 
     const bool has_fp8 =
@@ -389,6 +389,7 @@ const Family& family() noexcept {
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
                 .default_use_pruned_unembed = false,
+                .default_dflash2_host_codebooks = true,
             },
         .drafter_for_path = &drafter_for_path,
     };

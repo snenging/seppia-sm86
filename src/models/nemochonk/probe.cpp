@@ -100,14 +100,16 @@ std::size_t probe_extra_mtp_bytes(const FootprintProbeInput& in, int trunk_block
     std::size_t total = 0;
     if (in.drafter_path.has_value() && !in.drafter_path->empty()) {
         if (bundle_has_mtp(*in.drafter_path, trunk_blocks)) found_mtp = true;
-        total += probe_external_drafter_bytes(*in.drafter_path, in.profile);
+        total += probe_external_drafter_bytes(*in.drafter_path, in.profile, 0,
+                                              in.drafter_host_codebooks.value_or(false));
     }
     for (const auto& ew : in.extra_weights) {
         if (ew.empty()) continue;
         if (in.drafter_path.has_value() && ew == *in.drafter_path) continue;
         if (bundle_has_mtp(ew, trunk_blocks)) {
             found_mtp = true;
-            total += probe_external_drafter_bytes(ew, in.profile);
+            total += probe_external_drafter_bytes(ew, in.profile, 0,
+                                                  in.drafter_host_codebooks.value_or(false));
         }
     }
     return total;
@@ -180,7 +182,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
 
     gpu::ModelFootprint fp =
         probe_standard_footprint(in.model_path, cfg, probe_profile, in.loras, eff_vision_path,
-                                 in.ple_path, in.drafter_path, in.has_drafter);
+                                 in.ple_path, in.drafter_path, in.has_drafter,
+                                 in.use_pruned_unembed, in.drafter_host_codebooks.value_or(false));
     fp.supports_nvme_experts = false;
 
     const bool wants_mtp_weights =

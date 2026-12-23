@@ -316,7 +316,8 @@ gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
     }
     return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
                                     eff.vision_path, eff.ple_path, eff.drafter_path,
-                                    eff.has_drafter, eff.use_pruned_unembed);
+                                    eff.has_drafter, eff.use_pruned_unembed,
+                                    eff.drafter_host_codebooks.value_or(false));
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {

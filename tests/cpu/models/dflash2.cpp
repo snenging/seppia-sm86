@@ -4,6 +4,7 @@
 #include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/footprint.h"
 #include "models/common/spec/auto_budget.h"
 #include "models/common/spec/round.h"
 #include "models/common/weight_layout.h"
@@ -950,6 +951,24 @@ void test_mixed_rings_nope_and_vram_ssot() {
         std::invalid_argument);
 }
 
+void test_drafter_footprint_host_codebooks() {
+    test::TempDir tmp("dflash2_fp_host_cb");
+    const std::filesystem::path df_dir = tmp.child("df");
+    test::write_text_file(df_dir / "config.json", k_qwen4_dflash2_json);
+    const Config cfg = parse_config_json(k_qwen4_dflash2_json);
+    const std::size_t codebook_bytes =
+        plan_codebook_layout(cfg.vocab_size, cfg.selector_rank, weights::DenseFormat::int8)
+            .total_bytes;
+    gpu::Profile profile{};
+    profile.precision.draft = weights::DenseFormat::int8;
+    const ModelConfig model_cfg{};
+    const gpu::ModelFootprint fp_vram = models::probe_standard_footprint(
+        {}, model_cfg, profile, {}, std::nullopt, std::nullopt, df_dir, true, false, false);
+    const gpu::ModelFootprint fp_host = models::probe_standard_footprint(
+        {}, model_cfg, profile, {}, std::nullopt, std::nullopt, df_dir, true, false, true);
+    SEPPIA_TEST_EQ(fp_vram.drafter_bytes - fp_host.drafter_bytes, codebook_bytes);
+}
+
 void test_concurrent_dflash2_config_and_discovery() {
     test::TempDir tmp("dflash2_mt");
     const std::array<int32_t, 5> layers{2, 14, 26, 38, 50};
@@ -1000,6 +1019,7 @@ int main() {
         test_weight_layout_modelopt_nvfp4();
         test_gguf_dflash2_config_and_discovery();
         test_mixed_rings_nope_and_vram_ssot();
+        test_drafter_footprint_host_codebooks();
         test_concurrent_dflash2_config_and_discovery();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();

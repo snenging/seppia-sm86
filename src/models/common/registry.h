@@ -44,6 +44,7 @@ struct FootprintProbeInput {
     gpu::Profile profile{};
     bool has_drafter = false;
     bool use_pruned_unembed = true;
+    std::optional<bool> drafter_host_codebooks;
     gpu::Facts facts{};
 };
 
@@ -58,6 +59,7 @@ struct FamilyCaps {
     int max_verify_nodes = 16;
     int max_dflash2_cascade_passes = 1;
     bool default_use_pruned_unembed = true;
+    bool default_dflash2_host_codebooks = false;
 };
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);

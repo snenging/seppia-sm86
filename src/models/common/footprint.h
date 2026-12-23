@@ -460,7 +460,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
     const std::optional<std::filesystem::path>& vision_path = std::nullopt,
     const std::optional<std::filesystem::path>& ple_path = std::nullopt,
     const std::optional<std::filesystem::path>& drafter_path = std::nullopt,
-    bool has_drafter = false, bool use_pruned_unembed = true) {
+    bool has_drafter = false, bool use_pruned_unembed = true,
+    bool drafter_host_codebooks = false) {
     gpu::ModelFootprint fp{};
     if (cfg.is_mla()) {
         fill_mla_kv_footprints(cfg, fp, kv::Format::fp8, true);
@@ -491,7 +492,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
             cfg.vocab_size, cfg.hidden, weights::Storage::bf16, profile.precision.dense,
             use_pruned_unembed);
         if (has_drafter && drafter_path.has_value() && !drafter_path->empty()) {
-            fp.drafter_bytes = probe_external_drafter_bytes(*drafter_path, profile);
+            fp.drafter_bytes = probe_external_drafter_bytes(*drafter_path, profile, 0,
+                                                            drafter_host_codebooks);
         }
         return fp;
     }
@@ -615,7 +617,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     if (has_drafter) {
         const std::size_t ext_drafter =
             (drafter_path.has_value() && !drafter_path->empty())
-                ? probe_external_drafter_bytes(*drafter_path, profile)
+                ? probe_external_drafter_bytes(*drafter_path, profile, 0, drafter_host_codebooks)
                 : std::size_t{0};
         if (ext_drafter > 0) {
             fp.drafter_bytes = ext_drafter;

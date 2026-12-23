@@ -174,7 +174,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp =
         probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
                                  in.ple_path, in.drafter_path, in.has_drafter,
-                                 in.use_pruned_unembed);
+                                 in.use_pruned_unembed, in.drafter_host_codebooks.value_or(false));
     fp.supports_nvme_experts = false;
     fill_gqa_kv_footprints(cfg, fp, kv::Format::k8v4, true);
     fp.has_slot_checkpoints = true;
