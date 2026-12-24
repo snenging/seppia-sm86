@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace seppia::kernels::dense {
@@ -806,7 +807,17 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
         w.format == weights::DenseFormat::fp8_block) {
         return false;
     }
-    if (rows <= 0 || rows > k_max_decode_m) return false;
+    if (rows <= 0) return false;
+    if (rows > k_max_decode_m) {
+        const char* few_env = std::getenv("SEPPIA_Q4K_FEW");
+        const bool few_enabled = (few_env == nullptr) || (few_env[0] != '0');
+        // Q4_K m=9..16 wide few-row path (Muse target verify / 16-row draft block).
+        return few_enabled && rows <= 16 && w.format == weights::DenseFormat::q4_k &&
+               w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+               w.data != nullptr && w.rows > 0 && w.cols >= 256 && (w.cols & 255) == 0 &&
+               (w.cols >> 5) <= k_q8_max_blocks &&
+               (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u;
+    }
 if (!is_native_format(w.format)) {
         return w.layout != weights::DenseLayout::s8tc_16x32 || w.row_map == nullptr;
     }

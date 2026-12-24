@@ -97,6 +97,29 @@ quantize_x_q8_1_kernel(int cols, int nblocks, int32_t* __restrict__ q8_qs,
     if (lane == 0) q8_ds[out_idx] = make_float2(d, s);
 }
 
+// Runtime-row counterpart of quantize_x_q8_1_kernel for the Q4_K m=9..16 wide path.
+template <bool NeedsSum, class Epi>
+__global__ void __launch_bounds__(128)
+quantize_x_q8_1_rows_kernel(int cols, int nblocks, int m_rows, int32_t* __restrict__ q8_qs,
+                            float2* __restrict__ q8_ds, Epi epi) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int total = m_rows * nblocks;
+    if (idx >= total) return;
+    const int in = static_cast<int>(blockIdx.y);
+    const __nv_bfloat16* x_base = epi.x_of(in);
+    if (x_base == nullptr) return;
+    const int m = idx / nblocks;
+    const int b = idx - m * nblocks;
+    const std::size_t out_idx = static_cast<std::size_t>(in) * total + idx;
+    float d = 0.0f;
+    float s = 0.0f;
+    quantize_x32_warp<NeedsSum>(x_base + static_cast<std::size_t>(m) * cols + b * 32,
+                                q8_qs + out_idx * 8, d, &s, lane);
+    if (lane == 0) q8_ds[out_idx] = make_float2(d, s);
+}
+
 template <int M>
 constexpr int k_smallk_min_blocks =
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
@@ -611,6 +634,194 @@ gemv_q4k_few_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                           sm.red[3][pm][pr];
         epi.store1(r0 + pr, pm, sum);
     }
+}
+
+// Q4_K wide few-row path for runtime m=9..16: same weight ring as the m=2..8 kernel,
+// reused across two m16n8k32 N-tiles (tokens 0..7 and 8..15).
+template <class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(128)
+gemv_q4k_few_wide_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                         const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi,
+                         int m_actual) {
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_warps = 4;
+    constexpr int k_rows_tile = 16;
+    constexpr int k_unit_bytes = sizeof(BlockQ4_K);  // 144B
+    constexpr int k_unit_chunks = k_unit_bytes / 16; // 9
+    union alignas(16) Smem {
+        uint8_t ring[k_warps][2][k_rows_tile][k_unit_bytes];
+        float red[k_warps][16][17];
+    };
+    __shared__ Smem sm;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * k_rows_tile;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nunits = w.cols >> 8;
+    if (nunits <= 0) return;
+    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const std::size_t row_bytes = static_cast<std::size_t>(nunits) * k_unit_bytes;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    auto load_stage = [&](int stage, int iu) {
+        uint8_t* dst = &sm.ring[warp][stage][0][0];
+        const uint8_t* base = w_bytes + static_cast<std::size_t>(iu) * k_unit_bytes;
+        for (int c = lane; c < k_rows_tile * k_unit_chunks; c += 32) {
+            const int lr = c / k_unit_chunks;
+            const int ch = c - lr * k_unit_chunks;
+            const int logical = min(r0 + lr, w.rows - 1);
+            const int phys = (Gather && w.row_map != nullptr) ? __ldg(w.row_map + logical) : logical;
+            const uint8_t* src = base + static_cast<std::size_t>(phys) * row_bytes +
+                                 static_cast<std::size_t>(ch) * 16;
+            l2::cp_async16<Evict>(dst + lr * k_unit_bytes + ch * 16, src, wpol);
+        }
+    };
+
+    if (warp < nunits) load_stage(0, warp);
+    cp_async_commit();
+
+    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    int iter = 0;
+    for (int iu = warp; iu < nunits; iu += k_warps, ++iter) {
+        const int next_iu = iu + k_warps;
+        if (next_iu < nunits) load_stage((iter + 1) & 1, next_iu);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncwarp();
+
+        const uint8_t* stage = &sm.ring[warp][iter & 1][0][0];
+        const uint8_t* xr[2] = {stage + static_cast<std::size_t>(rg) * k_unit_bytes,
+                                stage + static_cast<std::size_t>(rg + 8) * k_unit_bytes};
+        int qs[2][4][2];
+        int sc[2][2];
+        int mn[2][2];
+        float d[2];
+        float dmin[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const auto* bx = reinterpret_cast<const BlockQ4_K*>(xr[r]);
+            const int4 hdr = *reinterpret_cast<const int4*>(bx);
+            const int scales[3] = {hdr.y, hdr.z, hdr.w};
+            sc[r][0] = unpack_q4k_scales_few(scales, 0);
+            sc[r][1] = unpack_q4k_scales_few(scales, 1);
+            mn[r][0] = unpack_q4k_scales_few(scales, 2);
+            mn[r][1] = unpack_q4k_scales_few(scales, 3);
+            d[r] = quant_f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+            dmin[r] = quant_f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+            const int* qp = reinterpret_cast<const int*>(bx->qs);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                qs[r][j][0] = qp[8 * j + t];
+                qs[r][j][1] = qp[8 * j + 4 + t];
+            }
+        }
+
+#pragma unroll
+        for (int sb = 0; sb < 8; ++sb) {
+            const int j = sb >> 1;
+            const int shift = 4 * (sb & 1);
+            const int blk = iu * 8 + sb;
+            const int ls_a = (sc[0][sb >> 2] >> (8 * (sb & 3))) & 0xFF;
+            const int ls_b = (sc[1][sb >> 2] >> (8 * (sb & 3))) & 0xFF;
+            const int mn_a = (mn[0][sb >> 2] >> (8 * (sb & 3))) & 0xFF;
+            const int mn_b = (mn[1][sb >> 2] >> (8 * (sb & 3))) & 0xFF;
+            const uint32_t lo0 = (static_cast<uint32_t>(qs[0][j][0]) >> shift) & 0x0F0F0F0Fu;
+            const uint32_t lo1 = (static_cast<uint32_t>(qs[1][j][0]) >> shift) & 0x0F0F0F0Fu;
+            const uint32_t hi0 = (static_cast<uint32_t>(qs[0][j][1]) >> shift) & 0x0F0F0F0Fu;
+            const uint32_t hi1 = (static_cast<uint32_t>(qs[1][j][1]) >> shift) & 0x0F0F0F0Fu;
+            const uint32_t a_op[4] = {lo0, lo1, hi0, hi1};
+            const float ds_a = d[0] * static_cast<float>(ls_a);
+            const float ds_b = d[1] * static_cast<float>(ls_b);
+            const float dm_a = dmin[0] * static_cast<float>(mn_a);
+            const float dm_b = dmin[1] * static_cast<float>(mn_b);
+#pragma unroll
+            for (int cg = 0; cg < 2; ++cg) {
+                const int tbase = cg * 8;
+                uint32_t b0 = 0u, b1 = 0u;
+                if (tbase + rg < m_actual) {
+                    const int32_t* qrow =
+                        q8_qs + (static_cast<std::size_t>(tbase + rg) * nblocks + blk) * 8;
+                    b0 = static_cast<uint32_t>(__ldg(qrow + t));
+                    b1 = static_cast<uint32_t>(__ldg(qrow + 4 + t));
+                }
+                const int col0 = tbase + 2 * t;
+                const int col1 = col0 + 1;
+                const float2 xd0 =
+                    (col0 < m_actual)
+                        ? __ldg(q8_ds + static_cast<std::size_t>(col0) * nblocks + blk)
+                        : make_float2(0.0f, 0.0f);
+                const float2 xd1 =
+                    (col1 < m_actual)
+                        ? __ldg(q8_ds + static_cast<std::size_t>(col1) * nblocks + blk)
+                        : make_float2(0.0f, 0.0f);
+                int32_t c[4] = {0, 0, 0, 0};
+                mma_m16n8k32_s8(c, a_op, b0, b1);
+                acc[cg][0] = fmaf(ds_a * xd0.x, static_cast<float>(c[0]), acc[cg][0]);
+                acc[cg][1] = fmaf(ds_a * xd1.x, static_cast<float>(c[1]), acc[cg][1]);
+                acc[cg][2] = fmaf(ds_b * xd0.x, static_cast<float>(c[2]), acc[cg][2]);
+                acc[cg][3] = fmaf(ds_b * xd1.x, static_cast<float>(c[3]), acc[cg][3]);
+                acc[cg][0] = fmaf(-dm_a, xd0.y, acc[cg][0]);
+                acc[cg][1] = fmaf(-dm_a, xd1.y, acc[cg][1]);
+                acc[cg][2] = fmaf(-dm_b, xd0.y, acc[cg][2]);
+                acc[cg][3] = fmaf(-dm_b, xd1.y, acc[cg][3]);
+            }
+        }
+        __syncwarp();
+    }
+    cp_async_wait_all();
+
+    __syncthreads();
+#pragma unroll
+    for (int cg = 0; cg < 2; ++cg) {
+        const int m0 = cg * 8 + 2 * t;
+        const int m1 = m0 + 1;
+        if (m0 < m_actual) {
+            sm.red[warp][m0][rg] = acc[cg][0];
+            sm.red[warp][m0][rg + 8] = acc[cg][2];
+        }
+        if (m1 < m_actual) {
+            sm.red[warp][m1][rg] = acc[cg][1];
+            sm.red[warp][m1][rg + 8] = acc[cg][3];
+        }
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < 16 * 16; idx += 128) {
+        const int pm = idx >> 4;
+        const int pr = idx & 15;
+        if (pm < m_actual && (r0 + pr) < w.rows) {
+            const float sum = sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
+                              sm.red[3][pm][pr];
+            epi.store1(r0 + pr, pm, sum);
+        }
+    }
+}
+
+template <class Epi, bool Gather>
+void launch_q4k_few_wide(const weights::Dense& w, int m, const Q8ScratchDev& q8, bool use_pdl,
+                         bool use_l2, cudaStream_t stream, Epi epi) {
+    const int nblocks = w.cols >> 5;
+    const dim3 qgrid(static_cast<unsigned>((m * nblocks + 3) / 4),
+                     static_cast<unsigned>(Epi::k_inputs));
+    quantize_x_q8_1_rows_kernel<true, Epi><<<qgrid, 128, 0, stream>>>(
+        w.cols, nblocks, m, q8.qs, q8.ds, epi);
+    CUDA_CHECK(cudaGetLastError());
+    l2::dispatch_evict(Epi::k_allow_splitk && use_l2, [&](auto ev_c) {
+        constexpr auto k_fn =
+            gemv_q4k_few_wide_kernel<Epi, Gather, decltype(ev_c)::value>;
+        set_smem_carveout_once(k_fn, 100);
+        const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+        launch_dense(k_fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
+                     epi, m);
+    });
 }
 
 template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
@@ -1851,6 +2062,21 @@ bool launch_dp4a_gemv_add_m1_prepared(const weights::Dense& w, const Q8ScratchDe
 void launch_dp4a_or_tile_gemv(const weights::Dense& w, int m, const void* x_bf16,
                               float* out_f32, uint16_t* out_bf16, int sms, bool use_pdl,
                               bool use_l2, Stream stream, DenseEpilogue epi) {
+    const char* few_env = std::getenv("SEPPIA_Q4K_FEW");
+    const bool few_enabled = (few_env == nullptr) || (few_env[0] != '0');
+    if (few_enabled && m >= 9 && m <= 16 && w.format == weights::DenseFormat::q4_k &&
+        w.layout == weights::DenseLayout::row_major && w.data != nullptr && w.rows > 0 &&
+        w.cols >= 256 && (w.cols & 255) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u && (w.cols >> 5) <= k_q8_max_blocks) {
+        const Q8ScratchDev q8 = q8_scratch_for_current_device();
+        dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
+            constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
+            GemvEpi<16> ge{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16,
+                           epi};
+            launch_q4k_few_wide<GemvEpi<16>, k_gather>(w, m, q8, use_pdl, use_l2, stream, ge);
+        });
+        return;
+    }
     dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
         dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
             constexpr int k_m = std::decay_t<decltype(mc)>::value;
