@@ -176,13 +176,16 @@ void Runtime::bind_drafter(draft::Drafter* drafter) {
 }
 
 int Runtime::prefill_chunk_cap(bool for_init) const noexcept {
-    const bool is_nvfp4 =
-        weights_ != nullptr && !weights_->blocks.empty() &&
-        weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
-    const bool roomy_vram = cfg_.facts.vram_bytes >= (std::size_t{26} << 30);
-    const int max_chunk =
-        (roomy_vram || is_nvfp4) ? 2048 : ((!for_init && drafter_ == nullptr) ? 2048 : 512);
-    return std::clamp(cfg_.profile.prefill_chunk_tokens, 64, max_chunk);
+    // Dense model policy: prefill chunk is user-controlled, never auto-shrunk from VRAM.
+    // Default 2048; a manual setting (higher or lower) is only an upper bound. Non-prefill
+    // sizing stays <=512 so init/decode scratch does not reserve the full prefill arena.
+    constexpr int k_default_prefill_chunk_tokens = 2048;
+    constexpr int k_init_prefill_chunk_tokens = 512;
+    const int configured = cfg_.profile.prefill_chunk_tokens > 0
+                               ? cfg_.profile.prefill_chunk_tokens
+                               : k_default_prefill_chunk_tokens;
+    const int cap = std::max(configured, 64);
+    return for_init ? std::min(cap, k_init_prefill_chunk_tokens) : cap;
 }
 
 std::size_t Runtime::finalize_reserve_bytes() const noexcept {
