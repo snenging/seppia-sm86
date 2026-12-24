@@ -116,6 +116,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                             Stream stream) override {
         const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token, placeholder_id_)};
         solo_suffix().append(token_pos, anchor_arr);
+        if (external_wide_suffix_) {
+            return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
+        }
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
             const TreeSuffixPlan plan =
@@ -160,6 +163,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         SEPPIA_CHECK(!verified_tokens.empty(),
                      "draft::hybrid_dflash2::advance: verified_tokens is empty");
         solo_suffix().append(first_verified_pos, verified_tokens);
+        if (external_wide_suffix_) {
+            return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                                  first_verified_pos, temperature, seed, stream);
+        }
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
             const TreeSuffixPlan plan =

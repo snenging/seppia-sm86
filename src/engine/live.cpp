@@ -230,6 +230,7 @@ class LiveEngine final : public Engine {
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         draft::Settings draft_settings = resolved.options.drafter;
+        draft_settings.external_wide_suffix = (detected.family == models::ArchFamily::muse_glimmer);
         draft_settings.weights_path = discover_drafter_path(
             resolved, detected, enable_drafter, runtime_->has_native_mtp());
         const bool has_dflash2_path = draft_settings.weights_path.has_value() &&

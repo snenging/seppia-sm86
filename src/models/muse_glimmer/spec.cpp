@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/log.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/tree_spec.h"
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 
 namespace seppia::models::muse_glimmer {
@@ -307,6 +309,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         }
 
         constexpr int k_min_wide_draft_tokens = 15;
+        constexpr int k_wide_verify_max_rows = 16;  // ordinary decode verify width (m <= k_max_decode_m)
         const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
             constraint, rem_gen, 8, k_min_wide_draft_tokens,
             draft::DraftPolicy::k_cascade_bucket_rows);
@@ -350,6 +353,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
 
         int k_draft = 0;
         bool used_wide_suffix = false;
+        int wide_proposed = 0;
         bool used_device_handoff = false;
         bool is_tree = false;
         draft::Proposal prop{};
@@ -357,25 +361,39 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         const bool fast_greedy_eligible =
             (sampling.temperature <= 0.0f) && !modifier.is_active() && !pre_gate.constrain_round &&
             st.pruned_unembed.ready;
+        const bool wide_suffix_eligible =
+            (sampling.temperature <= 0.0f) && !modifier.is_active() && !pre_gate.constrain_round &&
+            pre_gate.allow_wide && !kv::is_sealed(st.kv_fmt);
         const int max_linear_draft =
             fast_greedy_eligible ? (max_verify - 1)
                                  : std::min(max_verify - 1, kernels::head::k_fast_max_rows - 1);
 
-        if (max_draft > 0 && fast_greedy_eligible && pre_gate.allow_wide &&
-            !kv::is_sealed(st.kv_fmt)) {
-            const WideVerifyPolicy wide_policy{
-                .max_decode_m = k_max_decode_m,
-                .min_wide_draft_tokens = k_min_wide_draft_tokens,
-                .max_wide_draft_tokens = max_wide_rows - 1,
-                .allow_sampled = false,
-            };
-            const int wide_k = wide_policy.plan(drafter, wide_probe, max_wide_rows, rem_ctx,
-                                                pre_gate.rem_spec, sampling.temperature, constraint);
-            if (wide_k >= k_min_wide_draft_tokens) {
-                k_draft = wide_k;
-                std::copy_n(wide_probe.data(), k_draft, draft_host.data());
-                used_wide_suffix = true;
-                perf::state().record_wide_suffix(true);
+        if (max_draft > 0 && wide_suffix_eligible) {
+            const int cap = std::min({k_wide_verify_max_rows - 1, max_verify - 1, max_draft,
+                                      max_wide_rows - 1, rem_ctx - 1, pre_gate.rem_spec - 1,
+                                      static_cast<int>(wide_probe.size())});
+            if (cap >= k_min_wide_draft_tokens &&
+                (constraint == nullptr || !constraint->may_activate_within(cap))) {
+                int raw = drafter.wide_draft_tokens(
+                    std::span<int32_t>(wide_probe.data(), static_cast<std::size_t>(cap)), 0.0f);
+                if (constraint != nullptr && raw > 0) {
+                    raw = clip_constrained_draft(
+                        constraint,
+                        std::span<const int32_t>(wide_probe.data(),
+                                                 static_cast<std::size_t>(raw)));
+                }
+                raw = std::min(raw, cap);
+                if (raw >= k_min_wide_draft_tokens) {
+                    k_draft = raw;
+                    std::copy_n(wide_probe.data(), k_draft, draft_host.data());
+                    used_wide_suffix = true;
+                    wide_proposed = raw;
+                    perf::state().record_wide_suffix(true);
+                    if (std::getenv("MUSE_SPEC_DEBUG") != nullptr) {
+                        log::info("muse suffix wide probe pos=" + std::to_string(pos) +
+                                  " n=" + std::to_string(raw));
+                    }
+                }
             }
         }
 
@@ -495,13 +513,14 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         key.kv_generation = st.kv_generation;
         key.edit_plan_hash = edit_plan_.hash;
 
-        run_or_replay_step(key, [&](nn::Ctx& c) {
+        auto run_step_body = [&](nn::Ctx& c) {
             forward_step(c, key, m, pos, st.step_in_dev->pos, st.step_in_dev->tokens,
                          weights_->embed_on_host ? st.dev_embed_stage : nullptr, nullptr, 1, false,
                          defer_swa, bt, bt != nullptr ? st.max_pages_per_slot : 0, st.dev_logits,
                          st.dev_y_final, 0, use_taps ? st.dev_taps : nullptr,
                          is_tree ? st.dev_tree_spec : nullptr);
-        });
+        };
+        run_or_replay_step(key, run_step_body);
 
         int accepted_drafts = 0;
         int32_t bonus_tok = 0;
@@ -726,7 +745,15 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             }
         }
         if (used_wide_suffix) {
-            drafter.on_wide_round(k_draft, accepted_drafts);
+            drafter.on_wide_round(wide_proposed, accepted_drafts);
+            if (std::getenv("MUSE_SPEC_DEBUG") != nullptr) {
+                log::info("muse suffix wide done pos=" + std::to_string(round_pos_start) +
+                          " gen=" + std::to_string(stats.generated_tokens) +
+                          " k=" + std::to_string(k_draft) +
+                          " acc=" + std::to_string(accepted_drafts) +
+                          " bonus=" + std::to_string(bonus_tok) +
+                          " ms=" + std::to_string(round_ms));
+            }
         }
 
         const int round_pos = pos;

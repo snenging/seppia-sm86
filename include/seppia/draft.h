@@ -140,6 +140,9 @@ struct Settings {
     bool weight_format_explicit = false;
     std::optional<bool> host_codebooks;
     bool has_dflash2_suffix = true;
+    // Model loop handles wide suffix itself; hybrid drafter still tracks suffix history and
+    // exposes wide_draft_tokens, but skips internal narrow suffix proposal overrides.
+    bool external_wide_suffix = false;
     int max_active_experts = 0;
     std::optional<std::filesystem::path> expert_profile_path;
     std::size_t vram_reserve_bytes = 0;

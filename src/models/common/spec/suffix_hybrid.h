@@ -51,6 +51,18 @@ class SuffixHybridMixin : public Base {
 
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
+        if (external_wide_suffix_) {
+            if (temperature > 0.0f) return 0;
+            const int cap = static_cast<int>(
+                std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(wide_max_tokens_)));
+            if (cap < draft::k_suffix_aimd_min_tokens) return 0;
+            const draft::SuffixWideMatch m = solo_suffix().lookup_wide(out_tokens.first(cap));
+            if (m.count < draft::k_suffix_aimd_min_tokens || m.match_len < 12 ||
+                m.support * 2 < m.total_ties) {
+                return 0;
+            }
+            return std::min(m.count, cap);
+        }
         return draft::lookup_wide_suffix(solo_suffix(), aimd_, wide_max_tokens_, out_tokens,
                                          temperature);
     }
@@ -282,7 +294,8 @@ class SuffixHybridMixin : public Base {
           suffix_pool_(placeholder_id, std::max(max_ctx_tokens, draft::k_suffix_hist_cap)),
           placeholder_id_(placeholder_id),
           wide_max_tokens_(draft::wide_max_tokens(settings.max_tokens_explicit,
-                                                  settings.max_tokens)) {
+                                                  settings.max_tokens)),
+          external_wide_suffix_(settings.external_wide_suffix) {
         if (settings.suffix_corpus_path.has_value()) {
             solo_suffix().load_corpus(*settings.suffix_corpus_path);
         }
@@ -308,6 +321,7 @@ class SuffixHybridMixin : public Base {
     draft::SuffixAimd aimd_{};
     int32_t placeholder_id_ = 0;
     int wide_max_tokens_ = draft::k_suffix_wide_max_tokens;
+    bool external_wide_suffix_ = false;
     uint64_t fingerprint_hash_ = 0;
     bool tree_mode_enabled_ = false;
 };
