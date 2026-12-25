@@ -1,10 +1,10 @@
 # seppia-sm86
 
-Seppia 的 `sm_86` 分支，面向 RTX 3080 20G。当前主线基于上游 **v0.8.4**（本地 sm86 迁移版源码，预编译发布包待打包；最新发布仍为 [`sm86-v0.8.3`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.3)），保留 Qwen3.8 适配；针对 **Muse-Glimmer-1.5-30B 的 INT4-Q4_K、UD-IQ4_XS** 两种量化格式写了定制路径，速度比上游的通用策略更快，但相对 llama.cpp 没有领先太多。同一二进制继续支持 Qwen4-35B-A3B 等上游模型。`dense` 分支已冻结为历史参考。
+Seppia 的 `sm_86` 分支，面向 RTX 3080 20G。当前主线基于上游 **v0.8.4**，预编译包见 [`sm86-v0.8.4`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.4)，保留 Qwen3.8 适配；针对 **Muse-Glimmer-1.5-30B 的 INT4-Q4_K、UD-IQ4_XS** 两种量化格式写了定制路径，速度比上游的通用策略更快，但相对 llama.cpp 没有领先太多。同一二进制继续支持 Qwen4-35B-A3B 等上游模型。`dense` 分支已冻结为历史参考。
 
 | 项目 | 说明 |
 | --- | --- |
-| 最新发布 | [`sm86-v0.8.3`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.3)（Windows 预编译包） |
+| 最新发布 | [`sm86-v0.8.4`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.4)（Windows 预编译包） |
 | 平台 | Windows x64 · CUDA 13.3 · `sm_86` |
 | 实机环境 | RTX 3080 20G（20479 MiB）/ 32 GB RAM / Windows 11 |
 | 许可证 | BUSL-1.1，见 [LICENSE](LICENSE)；预编译包附带 `THIRD_PARTY_NOTICES.txt` |
