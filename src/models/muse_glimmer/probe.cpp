@@ -143,14 +143,34 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
 
     FootprintProbeInput eff = in;
     eff.config = arch.to_model_config();
-    auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
-                     const checkpoint::Bundle&) {
+    bool raw_q4k_checked = false;
+    bool prefer_raw_q4k = false;
+    auto select = [&](DenseTensor& tensor, const FootprintProbeInput& input,
+                      const checkpoint::Bundle& bundle) {
         if (tensor.role == DenseRole::embed) return tensor.encoded();
         if (f32_vector(tensor.src.name)) return model::vector_planes<float>(tensor.src.numel());
         if (tensor.floating() && tensor.role == DenseRole::dense) {
             return tensor.row_quant(input.profile.precision.dense);
         }
-        return tensor.encoded(input.facts.cc_major >= 8, true);
+        if (!raw_q4k_checked) {
+            raw_q4k_checked = true;
+            bool saw_quantized = false;
+            prefer_raw_q4k = true;
+            for (std::string_view name : bundle.names()) {
+                const checkpoint::TensorInfo* ti = bundle.find(name);
+                if (ti == nullptr || weights::is_float_storage(ti->storage)) continue;
+                saw_quantized = true;
+                if (ti->storage != weights::Storage::q4_k) {
+                    prefer_raw_q4k = false;
+                    break;
+                }
+            }
+            prefer_raw_q4k = prefer_raw_q4k && saw_quantized;
+        }
+        const bool allow_tiles =
+            input.facts.cc_major >= 8 &&
+            !(prefer_raw_q4k && tensor.weight.format == weights::DenseFormat::q4_k);
+        return tensor.encoded(allow_tiles, true);
     };
     const auto adapters = [&](const checkpoint::Bundle& bundle) {
         return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
