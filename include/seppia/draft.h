@@ -160,6 +160,9 @@ struct Settings {
     bool weight_format_explicit = false;
     std::optional<bool> host_codebooks;
     bool has_dflash2_suffix = true;
+    // Model loop handles wide suffix itself; hybrid drafter still tracks suffix history and
+    // exposes wide_draft_tokens, but skips internal narrow suffix proposal overrides.
+    bool external_wide_suffix = false;
     int max_active_experts = 0;
     std::optional<std::filesystem::path> expert_profile_path;
     std::size_t vram_reserve_bytes = 0;
@@ -257,6 +260,8 @@ class Drafter {
     virtual Proposal proposal_buffers() const noexcept = 0;
 
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
+    virtual void set_rope_pos_offset(int64_t /*offset*/, Stream /*stream*/) {}
+    virtual void append_suffix_tokens(int /*start_pos*/, std::span<const int32_t> /*tokens*/) {}
     virtual bool supports_tree_mode() const noexcept { return false; }
     virtual void set_tree_config(const TreeConfig& /*cfg*/) noexcept {}
     virtual void set_max_verify_nodes(int /*max_nodes*/) noexcept {}

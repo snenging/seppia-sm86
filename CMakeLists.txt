@@ -323,6 +323,14 @@ seppia_static_library(seppia_model_qwen4_host
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
+seppia_static_library(seppia_model_qwen38_host
+  src/models/qwen38/probe.cpp
+  src/models/qwen38/prompt.cpp
+  src/models/qwen38/vision_prompt.cpp
+)
+target_link_libraries(seppia_model_qwen38_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text seppia_model_qwen4_host)
+target_link_libraries(seppia_model_qwen38_host PRIVATE nlohmann_json::nlohmann_json)
+
 seppia_static_library(seppia_model_deepseek_host
   src/models/deepseek/engram_host.cpp
   src/models/deepseek/names.cpp
@@ -350,6 +358,10 @@ seppia_static_library(seppia_model_muse_glimmer_host
 target_link_libraries(seppia_model_muse_glimmer_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_muse_glimmer_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
+# qwen38 不是通用 runtime 家族（engine/live.cpp 特判打开），只注册 family/probe 供检测与规划。
+list(APPEND seppia_family_hosts seppia_model_qwen38_host)
+string(APPEND probe_headers "#include \"models/qwen38/probe.h\"\n")
+string(APPEND probe_entries "qwen38::family(),\n")
 set(SEPPIA_RUNTIME_FAMILIES inkling2 qwen4 qwen35 deepseek nemochonk muse_glimmer)
 foreach(family IN LISTS SEPPIA_RUNTIME_FAMILIES)
   list(APPEND seppia_family_hosts seppia_model_${family}_host)
@@ -530,6 +542,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/gemv_swiglu.cu
     src/kernels/dense/gemv_topk.cu
     src/kernels/dense/grouped_proj.cu
+    src/kernels/dense/hadamard.cu
+    src/kernels/dense/iq_ext.cu
     src/kernels/dense/mix.cu
     src/kernels/dense/mix_fused_l2.cu
     src/kernels/dense/mx_decode.cu
@@ -639,6 +653,7 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_kernels_gdn
     src/kernels/gdn/conv1d.cu
     src/kernels/gdn/norm_gated.cu
+    src/kernels/gdn/norm_gated_silu.cu
     src/kernels/gdn/prefill.cu
     src/kernels/gdn/recurrent.cu
     src/kernels/gdn/slots.cu
@@ -882,6 +897,31 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_image
   )
 
+  seppia_static_library(seppia_model_qwen38
+    src/models/qwen38/dense_linear.cpp
+    src/models/qwen38/engine.cpp
+    src/models/qwen38/forward.cpp
+    src/models/qwen38/kernels.cu
+    src/models/qwen38/load.cpp
+    src/models/qwen38/prof.cpp
+  )
+  target_link_libraries(seppia_model_qwen38 PUBLIC
+    seppia_model_qwen38_host
+    seppia_models_common
+    seppia_models_registry_host
+    seppia_lora
+    seppia_nn
+    seppia_image
+    seppia_kernels_gdn
+    seppia_kernels_attn
+    seppia_kernels_rope
+    seppia_kernels_norm
+    seppia_kernels_dense
+    seppia_kernels_head
+    seppia_kernels_blas
+    seppia_kernels_control
+  )
+
   seppia_static_library(seppia_engine_cuda
     src/engine/live.cpp
     src/engine/validate.cpp
@@ -894,6 +934,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_gpu_cuda
     seppia_models_common
     ${seppia_family_runtimes}
+    seppia_model_qwen38
   )
 
   if(SEPPIA_BUILD_CLI)
@@ -1157,6 +1198,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_qwen35 tests/cpu/models/qwen35.cpp seppia_model_qwen35_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models/qwen4.cpp seppia_model_qwen4_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qwen4_ple tests/cpu/models/qwen4_ple.cpp seppia_model_qwen4_host seppia_models_common_host)
+  seppia_add_test(cpu models_qwen38 tests/cpu/models/qwen38.cpp seppia_model_qwen38_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qsa_164k_contracts tests/cpu/models/qsa_164k_contracts.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_nemochonk tests/cpu/models/nemochonk.cpp seppia_model_nemochonk_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_muse_glimmer tests/cpu/models/muse_glimmer.cpp seppia_model_muse_glimmer_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text nlohmann_json::nlohmann_json)
@@ -1200,6 +1242,8 @@ if(SEPPIA_BUILD_TESTS)
                  "${PROJECT_SOURCE_DIR}/src/cli/models_preset.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/warm.cpp" "${PROJECT_SOURCE_DIR}/src/cli/opencode.cpp")
+  # Debug/RelWithDebInfo 下该聚合用例本机约 95s，默认 60s 会误报超时。
+  set_tests_properties(engine_options PROPERTIES TIMEOUT 180)
   seppia_add_test(cpu cli_sampling_defaults tests/cpu/cli/sampling_defaults.cpp seppia_core_host nlohmann_json::nlohmann_json)
   target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")
   seppia_add_test(cpu engine_sources tests/cpu/engine/sources.cpp seppia_engine_host)
@@ -1485,6 +1529,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_vision_vit tests/l0/kernels_vision_vit.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 inkling2_wide_verify_oom tests/l0/inkling2_wide_verify_oom.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_qwen4_vision tests/l0/kernels_qwen4_vision.cpp seppia_model_qwen4 seppia_gpu_cuda)
+    seppia_add_test(l0 models_qwen38_vision tests/l0/models_qwen38_vision.cpp seppia_model_qwen38 seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_deferred_gdn_tree_and_slot_lifecycle tests/l0/qwen4_deferred_gdn_tree_and_slot_lifecycle.cpp seppia_kernels_gdn seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_step_graph_key_and_mapped_fallback tests/l0/qwen4_step_graph_key_and_mapped_fallback.cpp seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_wide_seal tests/l0/qwen4_wide_seal.cpp seppia_model_qwen4 seppia_gpu_cuda)

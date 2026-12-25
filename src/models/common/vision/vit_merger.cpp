@@ -35,8 +35,8 @@ void validate_config(const VitMergerConfig& cfg) {
                      cfg.heads == vk::k_heads && cfg.head_dim == vk::k_head_dim &&
                      cfg.patch_px == vk::k_patch_px &&
                      cfg.merge_size == vk::k_tile_px / vk::k_patch_px &&
-                     cfg.mlp_dim == vk::k_mlp_dim && cfg.llm_hidden == vk::k_llm_hidden &&
-                     cfg.pos_grid == vk::k_pos_grid,
+                     cfg.mlp_dim == vk::k_mlp_dim && cfg.llm_hidden > 0 &&
+                     (cfg.llm_hidden % 128) == 0 && cfg.pos_grid == vk::k_pos_grid,
                  "vit_merger: unsupported vision geometry");
 }
 
@@ -93,7 +93,7 @@ VitMergerWeights load_vision_weights(const std::filesystem::path& path, gpu::Vis
     const std::string vp = detect_hf_visual_prefix(bundle);
 
     VitMergerWeights w{};
-    w.layout = plan_vision_weights(fmt);
+    w.layout = plan_vision_weights(fmt, cfg.llm_hidden);
     vision_host::verify_layout(w.layout.footprint(), grant);
     w.config = cfg;
     for (int i = 0; i < vk::k_rope_freqs; ++i) {
@@ -169,12 +169,13 @@ VitMergerWeights load_vision_weights(const std::filesystem::path& path, gpu::Vis
                 w.layout.epilogue.proj_in_row_scale, w.layout.epilogue.proj_in_inv_row_scale);
         put_vec(eb, w.layout.epilogue.proj_in_bias, {vp + "merger.linear_fc1.bias", "mm.0.bias"},
                 vk::k_merged, vk::k_merged);
-        put_mat(eb, {vp + "merger.linear_fc2.weight", "mm.2.weight"}, vk::k_llm_hidden,
-                vk::k_merged, vk::k_llm_hidden, vk::k_merged, w.layout.epilogue.proj_out,
+        const std::size_t llm_hidden = static_cast<std::size_t>(cfg.llm_hidden);
+        put_mat(eb, {vp + "merger.linear_fc2.weight", "mm.2.weight"}, llm_hidden,
+                vk::k_merged, llm_hidden, vk::k_merged, w.layout.epilogue.proj_out,
                 w.layout.epilogue.proj_out_scale, w.layout.epilogue.proj_out_row_scale,
                 w.layout.epilogue.proj_out_inv_row_scale);
-        put_vec(eb, w.layout.epilogue.proj_out_bias, {vp + "merger.linear_fc2.bias", "mm.2.bias"},
-                vk::k_llm_hidden, vk::k_llm_hidden);
+        put_vec(eb, w.layout.epilogue.proj_out_bias,
+                {vp + "merger.linear_fc2.bias", "mm.2.bias"}, llm_hidden, llm_hidden);
     };
 
     vh::run_parallel_load(vk::k_layers, load_layer, load_epilogue);
@@ -203,6 +204,7 @@ std::size_t VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_sr
                                         int width_px, uint16_t* out_dev,
                                         vision_host::LayerStreamer* streamer) const {
     const VitMergerWeights& w = weights_;
+    const int llm_hidden = w.config.llm_hidden > 0 ? w.config.llm_hidden : vk::k_llm_hidden;
     const auto [rows, cols, n_tiles, sp, tiles_padded] =
         vh::tile_grid(height_px, width_px, vk::k_tile_px, false);
     (void)vh::area(sp, vk::k_hidden);
@@ -233,10 +235,12 @@ std::size_t VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_sr
         static_cast<std::size_t>(ck) * vk::k_mlp_dim_pad,
         static_cast<std::size_t>(sp) * vk::k_hidden,
         static_cast<std::size_t>(merge_ck) * vk::k_merged,
+        static_cast<std::size_t>(merge_ck) * static_cast<std::size_t>(llm_hidden),
     });
     auto gemm_f32 = c.alloc<float>(1, vh::dimension(gemm_elems));
+    const int w_scratch_rows = std::max(vk::k_merged, llm_hidden);
     auto w_bf16 = need_w_scratch
-                      ? c.alloc<uint16_t>(vk::k_merged, vk::k_merged)
+                      ? c.alloc<uint16_t>(w_scratch_rows, vk::k_merged)
                       : nn::Tensor<uint16_t>{};
 
     const vh::StageBuffer stage{
@@ -375,10 +379,10 @@ std::size_t VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_sr
             vk::MergeScratch mgs{in_bf16.data, x_fp8.data, x_scale.data, w_bf16.data,
                                  gemm_f32.data, mid_bf16.data};
             vk::merge_project(h.data, n_tiles, tiles_padded, w.layout.format, mgw, mgs, out_dev, blas,
-                              c.stream);
+                              c.stream, llm_hidden);
         }
     }
-    return vh::embedding_bytes(tiles_padded, vk::k_llm_hidden);
+    return vh::embedding_bytes(tiles_padded, llm_hidden);
 }
 
 vh::ImageMemory VitMergerEncoder::measure_image(int height_px, int width_px) const {

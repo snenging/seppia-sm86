@@ -32,6 +32,10 @@
 
 #include "runtime_headers.inc"
 
+namespace seppia::models::qwen38 {
+std::unique_ptr<Engine> open_engine(const seppia::Options& options);
+}
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -194,6 +198,8 @@ class LiveEngine final : public Engine {
             selection, runtime_->has_native_mtp(), shared_weights.embed.data != nullptr);
         const draft::Kind drafter_kind = drafter_res.kind;
         draft::Settings draft_settings = resolved.options.drafter;
+        draft_settings.external_wide_suffix =
+            (selection.detected.family == models::ArchFamily::muse_glimmer);
         const int draft_ctx = plan.fitted_ctx_tokens;
         if (drafter_kind != draft::Kind::none && !draft_settings.placement) {
             auto& reserve = draft_settings.vram_reserve_bytes;
@@ -1163,6 +1169,14 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
 }
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
+    bool is_qwen38 = false;
+    try {
+        const models::DetectedModel detected = models::detect_model(options.model_path);
+        is_qwen38 = (detected.family == models::ArchFamily::qwen38);
+    } catch (...) {
+        // Fall through to the existing LiveEngine path.
+    }
+    if (is_qwen38) return models::qwen38::open_engine(options);
     validate_options(options);
     CUDA_CHECK(cudaSetDevice(options.device_index));
     std::optional<Sources> sources;

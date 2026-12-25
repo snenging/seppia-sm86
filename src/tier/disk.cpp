@@ -22,10 +22,10 @@ namespace seppia::tier::disk {
 namespace {
 
 constexpr std::array<char, 4> k_magic = {'S', 'P', 'K', 'V'};
-constexpr uint32_t k_version = 5;
-constexpr std::size_t k_header_bytes = 128;
-constexpr std::size_t k_header_meta_bytes = 112;
-static_assert(k_header_bytes == 128);
+constexpr uint32_t k_version = 6;
+constexpr std::size_t k_header_bytes = 136;
+constexpr std::size_t k_header_meta_bytes = 120;
+static_assert(k_header_bytes == 136);
 constexpr std::size_t k_image_digest_bytes = 40;
 constexpr char k_warm_prefix_suffix[] = ".warm.kv";
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
@@ -67,8 +67,9 @@ struct FileHeader {
     uint64_t payload_bytes = 0;
     uint64_t last_used_tick = 0;
     uint64_t tenant_ns = 0;
-    uint64_t meta_checksum = 0;
+uint64_t meta_checksum = 0;
     uint64_t payload_checksum = 0;
+    bool checkpoint = false;
 };
 
 template <class T>
@@ -106,8 +107,9 @@ std::array<std::byte, k_header_bytes> encode_header(const FileHeader& h) noexcep
     write_le<uint64_t>(buf.data() + 88, h.payload_bytes);
     write_le<uint64_t>(buf.data() + 96, h.last_used_tick);
     write_le<uint64_t>(buf.data() + 104, h.tenant_ns);
-    write_le<uint64_t>(buf.data() + 112, h.meta_checksum);
-    write_le<uint64_t>(buf.data() + 120, h.payload_checksum);
+write_le<uint32_t>(buf.data() + 112, h.checkpoint ? 1u : 0u);
+    write_le<uint64_t>(buf.data() + 120, h.meta_checksum);
+    write_le<uint64_t>(buf.data() + 128, h.payload_checksum);
     return buf;
 }
 
@@ -135,8 +137,9 @@ std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_byte
     h.payload_bytes = read_le<uint64_t>(buf.data() + 88);
     h.last_used_tick = read_le<uint64_t>(buf.data() + 96);
     h.tenant_ns = read_le<uint64_t>(buf.data() + 104);
-    h.meta_checksum = read_le<uint64_t>(buf.data() + 112);
-    h.payload_checksum = read_le<uint64_t>(buf.data() + 120);
+h.checkpoint = read_le<uint32_t>(buf.data() + 112) != 0;
+    h.meta_checksum = read_le<uint64_t>(buf.data() + 120);
+    h.payload_checksum = read_le<uint64_t>(buf.data() + 128);
     return h;
 }
 
@@ -236,7 +239,7 @@ std::vector<std::byte> serialize_meta_prefix(const FileHeader& hdr, const Entry&
         off += raw_img.size();
     }
     write_le<uint64_t>(
-        out.data() + 112,
+        out.data() + 120,
         compute_meta_checksum(out.data(), {out.data() + k_header_bytes, out.size() - k_header_bytes}));
     return out;
 }
@@ -483,6 +486,7 @@ class DiskStore final : public Store {
         hdr.payload_bytes = static_cast<uint64_t>(blob.size());
         hdr.last_used_tick = tick;
         hdr.tenant_ns = entry.tenant_ns;
+hdr.checkpoint = entry.checkpoint;
         hdr.payload_checksum = payload_cs;
 
         const uint64_t payload_offset =
@@ -592,30 +596,25 @@ class DiskStore final : public Store {
         math::Checksum64 checksum{};
         bool io_failed = false;
         if (total_bytes > 0) {
-            FileHandleGuard fh{};
-            try {
-                fh.handle = os::open_readonly(file_path);
-            } catch (const std::exception&) {
-                io_failed = true;
-            }
-            if (!io_failed) {
-                const std::size_t chunk_cap = std::min(total_bytes, k_restore_chunk_bytes);
-                std::vector<std::byte> chunk_buf(chunk_cap);
-                for (std::size_t off = 0; off < total_bytes;) {
-                    if (cancel.is_requested()) return false;
-                    const std::size_t take = std::min(chunk_cap, total_bytes - off);
+            const std::size_t chunk_cap = std::min(total_bytes, k_restore_chunk_bytes);
+            std::vector<std::byte> chunk_buf(chunk_cap);
+            for (std::size_t off = 0; off < total_bytes;) {
+                if (cancel.is_requested()) return false;
+                const std::size_t take = std::min(chunk_cap, total_bytes - off);
+                {
+                    // 每个分块读完即关闭句柄：Windows 下回调里替换源文件（put/rename）不会因共享句柄冲突失败。
                     try {
-                        os::pread_all(fh.handle, payload_offset_bytes + off, take,
-                                      chunk_buf.data());
+                        FileHandleGuard fh(os::open_readonly(file_path));
+                        os::pread_all(fh.handle, payload_offset_bytes + off, take, chunk_buf.data());
                     } catch (const std::exception&) {
                         io_failed = true;
                         break;
                     }
-                    checksum.update(chunk_buf.data(), take);
-                    if (cancel.is_requested()) return false;
-                    if (!read_chunk(off, take, chunk_buf.data(), false, stream)) return false;
-                    off += take;
                 }
+                checksum.update(chunk_buf.data(), take);
+                if (cancel.is_requested()) return false;
+                if (!read_chunk(off, take, chunk_buf.data(), false, stream)) return false;
+                off += take;
             }
         }
         if (cancel.is_requested()) return false;
@@ -1003,6 +1002,7 @@ class DiskStore final : public Store {
             Entry entry{};
             entry.warmed_prefix = os::path_utf8(p.filename()).ends_with(k_warm_prefix_suffix);
             entry.tenant_ns = hdr->tenant_ns;
+            entry.checkpoint = hdr->checkpoint;
             std::size_t off = 0;
             entry.tokens.resize(static_cast<std::size_t>(hdr->token_count));
             if (tok_bytes > 0) {

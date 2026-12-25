@@ -1518,6 +1518,19 @@ void test_mixed_rings_nope_and_vram_ssot() {
         std::invalid_argument);
 }
 
+void test_drafter_footprint_layout() {
+    // v0.8.4 的草稿器足迹改为 DrafterLayout，host codebooks 改由 options/resolve_options
+    // 的家族默认值决定（见 tests/cpu/engine/options.cpp）；这里只校验布局估算可用。
+    test::TempDir tmp("dflash2_fp_layout");
+    const std::filesystem::path df_dir = tmp.child("df");
+    test::write_text_file(df_dir / "config.json", k_qwen4_dflash2_json);
+    gpu::Profile profile{};
+    profile.precision.draft = weights::DenseFormat::int8;
+    const gpu::DrafterLayout layout = models::probe_external_drafter_footprint(df_dir, profile);
+    SEPPIA_TEST_CHECK(layout.storage.preferred_bytes > 0);
+    SEPPIA_TEST_CHECK(layout.storage.minimum_bytes <= layout.storage.preferred_bytes);
+}
+
 void test_concurrent_dflash2_config_and_discovery() {
     test::TempDir tmp("dflash2_mt");
     const std::array<int32_t, 5> layers{2, 14, 26, 38, 50};
@@ -1572,6 +1585,7 @@ int main() {
         test_ring_slot_layout();
         test_external_ring_cap();
         test_mixed_rings_nope_and_vram_ssot();
+        test_drafter_footprint_layout();
         test_concurrent_dflash2_config_and_discovery();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();

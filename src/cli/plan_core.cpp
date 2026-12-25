@@ -28,7 +28,8 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             return 2;
         }
         models::DetectedModel detected = models::detect_model(options.model_path);
-        if (!models::has_runtime(detected.family)) {
+        // 通用 registry runtime 或专用引擎分派（FamilyCaps::has_specialized_runtime）均可规划。
+        if (!models::supports_runtime(detected.family)) {
             const std::string label = detected.arch_name.empty()
                                           ? std::string(models::name_of(detected.family))
                                           : detected.arch_name;

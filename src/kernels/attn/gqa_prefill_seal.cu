@@ -26,7 +26,7 @@ __global__ void __launch_bounds__(k_unpack_nt, 4)
 seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restrict__ v_cache,
                            const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
                            const void* __restrict__ v_sink, const void* __restrict__ k_win,
-                           const void* __restrict__ v_win, int kv_heads, int kv_len, int boundary,
+                           const void* __restrict__ v_win, int kv_heads, int kv_len, int boundary, int bi_start,
                            const int32_t* __restrict__ block_table, int max_pages,
                            uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out) {
     constexpr int k_halves = HeadDim / 128;
@@ -41,7 +41,7 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
     const int h = idx % k_halves;
     const int tmp = idx / k_halves;
     const int g = tmp % kv_heads;
-    const int bi = tmp / kv_heads;
+    const int bi = bi_start + tmp / kv_heads;
     const int t0 = bi * k_seal_blk;
     if (t0 >= kv_len) return;
 
@@ -198,7 +198,7 @@ void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, in
     const int boundary = kv::seal_boundary(kv_len);
     seal_unpack_to_bf16_kernel<Tag, HeadDim><<<grid, k_unpack_nt, 0, stream>>>(
         args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
-        args.v_win, args.shape.kv_heads, kv_len, boundary, args.block_table, args.max_pages,
+args.v_win, args.shape.kv_heads, kv_len, boundary, 0, args.block_table, args.max_pages,
         k_bf16, v_bf16);
     CUDA_CHECK(cudaGetLastError());
 
@@ -206,6 +206,34 @@ void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, in
     bf16_args.format = kv::Format::bf16;
     bf16_args.k_cache = k_bf16;
     bf16_args.v_cache = v_bf16;
+    bf16_args.block_table = nullptr;
+    bf16_args.max_pages = 0;
+    launch_gqa_prefill_bf16_rot(bf16_args, kv_len, gate_hs, gate_rs, scale_log2e, stream);
+}
+
+template <class Tag, int HeadDim>
+void run_seal_unpack_cached_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
+                                    float scale_log2e, cudaStream_t stream) {
+    constexpr int k_halves = HeadDim / 128;
+    // The sealed cache is immutable for blocks already below the previous chunk's boundary;
+    // only the newly matured tail and the new chunk tokens need to be unpacked.
+    const int start = args.pos0 > 0 ? std::min(kv::seal_boundary(args.pos0), kv_len) : 0;
+    const int n_blocks = (kv_len - start + k_seal_blk - 1) / k_seal_blk;
+    const int boundary = kv::seal_boundary(kv_len);
+    if (n_blocks > 0) {
+        const unsigned grid =
+            static_cast<unsigned>(n_blocks * args.shape.kv_heads * k_halves);
+        seal_unpack_to_bf16_kernel<Tag, HeadDim><<<grid, k_unpack_nt, 0, stream>>>(
+            args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
+            args.v_win, args.shape.kv_heads, kv_len, boundary, start / k_seal_blk,
+            args.block_table, args.max_pages, args.unpack_k_bf16, args.unpack_v_bf16);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    GqaPrefill bf16_args = args;
+    bf16_args.format = kv::Format::bf16;
+    bf16_args.k_cache = args.unpack_k_bf16;
+    bf16_args.v_cache = args.unpack_v_bf16;
     bf16_args.block_table = nullptr;
     bf16_args.max_pages = 0;
     launch_gqa_prefill_bf16_rot(bf16_args, kv_len, gate_hs, gate_rs, scale_log2e, stream);
@@ -509,6 +537,19 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
 
 bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                  float scale_log2e, cudaStream_t stream) {
+    if (args.format != kv::Format::bf16 && args.unpack_k_bf16 != nullptr &&
+        args.unpack_v_bf16 != nullptr && args.unpack_cap_tokens >= kv_len &&
+        kv_len <= k_gqa_prefill_unpack_max_kv) {
+        dispatch_gqa_head_dim(args.shape.head_dim, [&](auto hd) {
+            dispatch_gqa_format(args.format, [&](auto tag) {
+                if constexpr (decltype(tag)::k_is_seal) {
+                    run_seal_unpack_cached_prefill<decltype(tag), decltype(hd)::value>(
+                        args, kv_len, gate_hs, gate_rs, scale_log2e, stream);
+                }
+            });
+        });
+        return true;
+    }
     const std::size_t need_bytes = gqa_prefill_scratch_bytes(args.format, kv_len, args.shape);
     void* scratch_ptr = nullptr;
     if (need_bytes > 0) {

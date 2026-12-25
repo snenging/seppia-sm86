@@ -3770,6 +3770,11 @@ int main(int argc, char** argv) {
             }
             ok &= test_gemv_any(ctx, rng, 1, 1, 2048, fmt, false);
         }
+        Rng wide_rng(0x514b5769ULL);
+        for (int m : {9, 12, 16}) {
+            ok &= test_gemv_any(ctx, wide_rng, m, 256, 2048, F::q4_k, false);
+            ok &= test_gemv_any(ctx, wide_rng, m, 260, 8192, F::q4_k, true);
+        }
         for (F fmt : {F::bf16, F::fp8, F::int8}) {
             for (int m : {1, 8}) {
                 for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{{256, 2048}, {128, 4096}}) {

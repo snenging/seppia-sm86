@@ -58,6 +58,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         inner_.set_sampling(top_k, top_p);
     }
 
+    void set_rope_pos_offset(int64_t offset, Stream stream) override {
+        inner_.set_rope_pos_offset(offset, stream);
+    }
+
     std::optional<draft::SuffixMatch> lookup_override(float temperature) const noexcept {
         if (temperature <= 0.0f) return strong_suffix_match(0.0f);
         const draft::SuffixMatch m =
@@ -112,6 +116,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                             Stream stream) override {
         const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token, placeholder_id_)};
         solo_suffix().append(token_pos, anchor_arr);
+        if (external_wide_suffix_) {
+            return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
+        }
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
             const TreeSuffixPlan plan =
@@ -156,6 +163,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         SEPPIA_CHECK(!verified_tokens.empty(),
                      "draft::hybrid_dflash2::advance: verified_tokens is empty");
         solo_suffix().append(first_verified_pos, verified_tokens);
+        if (external_wide_suffix_) {
+            return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                                  first_verified_pos, temperature, seed, stream);
+        }
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
             const TreeSuffixPlan plan =
@@ -438,8 +449,9 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                 kernels::fused_kv_norm_rope_store(
                     kv, ly.k_norm.weight, ly.k_ring, ly.v_ring, rows, cfg_.num_kv_heads,
                     cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta, nullptr,
-                    static_cast<int64_t>(start_pos),
-                    layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l));
+static_cast<int64_t>(start_pos),
+                    layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l),
+                    &params_dev_->rope_pos_offset);
             }
         }
         length_ = start_pos + rows;
@@ -514,7 +526,7 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), raw_temp, stream, sampling_top_k_,
                         sampling_top_p_, seed, use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                        tree_max_width_, hint, 0, cfg_.vocab_size, target_nodes, evict_nodes);
+tree_max_width_, hint, rope_pos_offset_, cfg_.vocab_size, target_nodes, evict_nodes);
     if (use_tree) {
         const int max_nodes_tier = (target_nodes <= 16) ? 0 : 1;
         if (use_cuda_graphs_ && graph_ready_) {
@@ -592,6 +604,12 @@ void DFlash2::reset(Stream stream) {
         rebuild_hot_mask();
     }
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
+}
+
+void DFlash2::set_rope_pos_offset(int64_t offset, Stream stream) {
+    last_stream_ = stream;
+    rope_pos_offset_ = offset;
+    if (params_dev_ != nullptr) kernels::set_rope_pos_offset(params_dev_, offset, stream);
 }
 
 void DFlash2::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
@@ -689,7 +707,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         static_cast<int64_t>(next_pos), raw_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                                        tree_max_width_, hint, 0, cfg_.vocab_size, target_nodes,
+tree_max_width_, hint, rope_pos_offset_, cfg_.vocab_size, target_nodes,
                                         evict_nodes);
         } else {
             const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back(), cfg_.mask_token_id);
@@ -709,7 +727,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         static_cast<int64_t>(next_pos), raw_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                                        tree_max_width_, hint, 0, cfg_.vocab_size, target_nodes,
+tree_max_width_, hint, rope_pos_offset_, cfg_.vocab_size, target_nodes,
                                         evict_nodes);
         }
         sync_active_shortlist(stream);

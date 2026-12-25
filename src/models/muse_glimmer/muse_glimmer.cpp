@@ -151,7 +151,13 @@ void Runtime::bind_drafter(draft::Drafter* drafter) {
 }
 
 int Runtime::effective_prefill_chunk_tokens() const noexcept {
-    return std::max(1, cfg_.profile.prefill_chunk_tokens);
+    // Dense model policy: prefill chunk is user-controlled, never auto-shrunk from VRAM.
+    // Default 2048; a manual setting (higher or lower) is only an upper bound.
+    constexpr int k_default_prefill_chunk_tokens = 2048;
+    const int configured = cfg_.profile.prefill_chunk_tokens > 0
+                               ? cfg_.profile.prefill_chunk_tokens
+                               : k_default_prefill_chunk_tokens;
+    return std::max(configured, 64);
 }
 
 }  // namespace seppia::models::muse_glimmer

@@ -63,7 +63,8 @@ std::pair<int, int> parse_control_layer_range(std::string_view key, std::string_
 Options options_from_env(Options base = {});
 void validate_options(const Options& options);
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
-                                const ModelConfig& model = {});
+                                const ModelConfig& model = {},
+                                models::ArchFamily family = models::ArchFamily::unknown);
 weights::Policy resolve_weight_policy(const Options& options, weights::DenseFormat base_dense,
                                       bool is_embed_host, const ModelConfig& model = {});
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,

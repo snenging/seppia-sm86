@@ -882,7 +882,7 @@ void Runtime::measure_and_alloc_decode_scratch() {
             peak = std::max(peak, m.total_bytes());
         }
     }
-    const int chunk_sz = effective_prefill_chunk_tokens();
+    const int chunk_sz = std::min(effective_prefill_chunk_tokens(), 512);
     peak = std::max(peak, measure_prefill_scratch_bytes(chunk_sz));
     if (state_->decode_scratch.capacity_bytes() < peak) {
         invalidate_step_graphs();

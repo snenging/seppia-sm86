@@ -282,6 +282,7 @@ struct EncodedRow {
     Storage storage;
     std::size_t bytes_per_256;
     std::size_t tile_16x32 = 0;
+    bool dense_only = false;
 
     constexpr std::size_t dense_rows() const { return storage == Storage::nvfp4_ggml ? 17u : 33u; }
 
@@ -312,6 +313,7 @@ constexpr auto k_gguf_rows = std::to_array<EncodedRow>({
     {27, Storage::i64, 2048},      {29, Storage::iq1_m, 56},      k_bf16,
     k_mxfp4,                       {40, Storage::nvfp4_ggml, 144},
     {42, Storage::q2_0, 72},       {43, Storage::fp8_e4m3, 256},  {46, Storage::mxfp8_ggml, 264},
+    {142, Storage::pq2_0, 68, 0, true}, {143, Storage::ptq1_0, 56, 0, true},
 });
 
 void test_weight_axes() {
@@ -751,6 +753,7 @@ void test_encoded_checkpoint_matrix() {
         if (!fam.caps.has_runtime) continue;
         const FamilyFixtureSpec spec = fixture_for(fam.id);
         for (const auto& row : k_gguf_rows) {
+            if (row.dense_only) continue;  // pq2_0/ptq1_0 仅稠密权重，没有专家格式
             write_family_gguf(path, spec, row);
             const auto detected = detect_model(path);
             SEPPIA_TEST_EQ(detected.family, fam.id);
@@ -816,15 +819,19 @@ void test_encoded_checkpoint_matrix() {
             }
         }
     }
-    const std::size_t cross = k_gguf_rows.size() * devices.size();
+    const std::size_t runtime_rows =
+        static_cast<std::size_t>(std::count_if(k_gguf_rows.begin(), k_gguf_rows.end(),
+                                               [](auto r) { return !r.dense_only; }));
+    const std::size_t cross = runtime_rows * devices.size();
     SEPPIA_TEST_EQ(counts.probes, 6u * kv::k_format_count * cross);
     SEPPIA_TEST_EQ(counts.resident, (4u * 7u + 2u + 12u) * cross * k_host_gib.size());
     SEPPIA_TEST_EQ(counts.unsupported, (4u * 5u + 10u) * cross * k_host_gib.size());
     SEPPIA_TEST_EQ(counts.no_vram, counts.resident / k_host_gib.size());
     SEPPIA_TEST_EQ(counts.auto_fit, 3u * counts.no_vram);
-    const auto host_rows = std::count_if(k_gguf_rows.begin(), k_gguf_rows.end(),
-                                         [](auto r) { return qwen_host_embedding(r.storage); });
-    SEPPIA_TEST_EQ(counts.no_pin, 2u * ((2u * 7u + 12u) * k_gguf_rows.size() + 2u * 7u * host_rows));
+    const auto host_rows = std::count_if(k_gguf_rows.begin(), k_gguf_rows.end(), [](auto r) {
+        return !r.dense_only && qwen_host_embedding(r.storage);
+    });
+    SEPPIA_TEST_EQ(counts.no_pin, 2u * ((2u * 7u + 12u) * runtime_rows + 2u * 7u * host_rows));
     std::printf("GGUF probes=%zu resident=%zu unsupported=%zu auto_fit=%zu vram_refused=%zu pin_refused=%zu\n",
                 counts.probes, counts.resident, counts.unsupported, counts.auto_fit, counts.no_vram,
                 counts.no_pin);

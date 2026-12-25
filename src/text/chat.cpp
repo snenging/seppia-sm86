@@ -709,6 +709,22 @@ std::string_view four_tier_lmhx_effort(const Json& effort, bool thinking) {
     return "xhigh";
 }
 
+// Qwen3.8 templates accept xhigh / medium / low (default xhigh) and reject high.
+std::string_view three_tier_xhigh_medium_low_effort(const Json& effort, bool thinking) {
+    if (!thinking) return "off";
+    if (effort.is_number()) {
+        const double v = effort.get<double>();
+        return v <= 0.0 ? "off" : v < 0.4 ? "low" : v < 0.8 ? "medium" : "xhigh";
+    }
+    if (!effort.is_string()) return "xhigh";
+    const std::string& level = effort.get_ref<const std::string&>();
+    if (level == "none") return "off";
+    if (level == "minimal" || level == "low") return "low";
+    if (level == "medium") return "medium";
+    if (level == "high" || level == "xhigh" || level == "max") return "xhigh";
+    return "xhigh";
+}
+
 void append_structural(RenderedParts& out, std::string_view suffix) {
     if (suffix.empty()) return;
     out.text.append(suffix);
@@ -1283,6 +1299,12 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
             break;
         case EffortPolicy::four_tier_lmhx:
             tier_level = four_tier_lmhx_effort(effort, py::truthy(options.enable_thinking));
+            context["reasoning_effort"] = std::string(tier_level);
+            break;
+        case EffortPolicy::three_tier_xhigh_medium_low:
+            tier_level =
+                three_tier_xhigh_medium_low_effort(effort, py::truthy(options.enable_thinking));
+            context["enable_thinking"] = tier_level != "off";
             context["reasoning_effort"] = std::string(tier_level);
             break;
     }

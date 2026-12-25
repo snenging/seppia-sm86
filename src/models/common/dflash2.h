@@ -192,6 +192,7 @@ class DFlash2 final : public draft::Drafter {
     draft::Proposal proposal_buffers() const noexcept override;
 
     void reset(Stream stream) override;
+    void set_rope_pos_offset(int64_t offset, Stream stream) override;
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
@@ -315,6 +316,7 @@ class DFlash2 final : public draft::Drafter {
     int length_ = 0;
     int checkpoint_length_ = 0;
     bool has_checkpoint_ = false;
+    int64_t rope_pos_offset_ = 0;
     int32_t sampling_top_k_ = 0;
     float sampling_top_p_ = 1.0f;
     uint64_t fingerprint_hash_ = 0;

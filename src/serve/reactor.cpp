@@ -1181,6 +1181,14 @@ struct AsyncServer::Impl {
                             continue;
                         }
                     }
+                    // Windows WSAPoll 对端关闭时可能只报 POLLHUP 不带可读；空闲等待请求头的连接直接清理。
+                    if (os::has_mask(ev.mask, os::NetEventMask::hangup) &&
+                        !os::has_mask(ev.mask, os::NetEventMask::readable) &&
+                        (c.phase == ConnState::Phase::reading_headers ||
+                         c.phase == ConnState::Phase::reading_body)) {
+                        close_conn(shard, ev.tag);
+                        continue;
+                    }
                     if (os::has_mask(ev.mask, os::NetEventMask::readable)) {
                         handle_readable(shard, c);
                         if (!shard.conns.contains(ev.tag)) continue;

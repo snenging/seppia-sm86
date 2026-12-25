@@ -565,7 +565,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
 
     cuda::sync_setup(stream_.get());
     measure_and_alloc_decode_scratch();
-    ensure_prefill_scratch(effective_prefill_chunk_tokens());
+    ensure_prefill_scratch(std::min(effective_prefill_chunk_tokens(), 512));
 }
 
 void Runtime::ensure_mapped_ctx(int needed_tokens) {

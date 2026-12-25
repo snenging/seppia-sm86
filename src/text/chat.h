@@ -37,6 +37,7 @@ enum class EffortPolicy : uint8_t {
     quantized_four_tier,
     three_tier_lhm,
     four_tier_lmhx,
+    three_tier_xhigh_medium_low,
 };
 
 enum class ToolFraming : uint8_t {

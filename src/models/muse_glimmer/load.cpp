@@ -84,7 +84,22 @@ class Loader {
           cfg_(cfg),
           heap_(heap),
           stream_(stream),
-          allow_s8tc_(cfg.facts.cc_major >= 8) {}
+          allow_s8tc_(cfg.facts.cc_major >= 8),
+          prefer_raw_q4k_(sources.gguf && all_quantized_tensors_are_q4k()) {}
+
+    // GGUF files whose quantized tensors are all Q4_K keep the native row-major layout.
+    // Upstream's generic s8tc repack inflates Q4_K VRAM and slows Q4_K GEMV; mixed
+    // quantization and non-Q4_K formats still use the upstream s8tc path unchanged.
+    bool all_quantized_tensors_are_q4k() const {
+        bool saw_quantized = false;
+        for (std::string_view name : bundle_.names()) {
+            const checkpoint::TensorInfo* ti = bundle_.find(name);
+            if (ti == nullptr || weights::is_float_storage(ti->storage)) continue;
+            saw_quantized = true;
+            if (ti->storage != weights::Storage::q4_k) return false;
+        }
+        return saw_quantized;
+    }
 
     std::optional<model::ModelOptNvfp4Names> find_modelopt_nvfp4(std::string_view weight_name) const {
         if (sources.gguf) return std::nullopt;
@@ -410,13 +425,16 @@ class Loader {
             const std::size_t total_raw = dense_data_bytes(fmt, total_rows, cols);
             const bool do_s8tc =
                 allow_s8tc && allow_s8tc_ &&
-                kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols) > 0;
+                kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols) > 0 &&
+                !(prefer_raw_q4k_ && fmt == weights::DenseFormat::q4_k);
             if (do_s8tc) {
                 const std::size_t s8tc_b =
                     kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols);
                 const std::vector<model::TensorUploadPart> parts =
                     build_upload_parts(names, part_rows, cols, fmt);
                 void* dst = heap_.alloc(s8tc_b, k_align);
+                float* row_scales = static_cast<float*>(heap_.alloc(
+                    static_cast<std::size_t>(total_rows) * sizeof(float), k_align));
                 model::upload_repack_s8tc_chunked(parts, total_rows, cols, fmt, dst, uploader_,
                                                   stream_);
                 weights::Dense out{};
@@ -425,6 +443,8 @@ class Loader {
                 out.cols = cols;
                 out.format = fmt;
                 out.layout = weights::DenseLayout::s8tc_16x32;
+                out.int8_row_scales = row_scales;
+                kernels::dense::s8tc_precompute_int8_row_scales(out, row_scales, stream_);
                 record_format(fmt);
                 return out;
             }
@@ -866,6 +886,7 @@ class Loader {
     cuda::Heap& heap_;
     Stream stream_ = nullptr;
     bool allow_s8tc_ = false;
+    bool prefer_raw_q4k_ = false;
     bool preswizzle_nvfp4_scales_ = false;
     cuda::Uploader uploader_;
     cuda::DeviceBuffer raw_stage_;

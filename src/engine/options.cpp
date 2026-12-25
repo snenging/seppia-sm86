@@ -646,6 +646,7 @@ Options options_from_env(Options base) {
     }
     if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
         base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
+        base.use_pruned_unembed_explicit = true;
     }
     if (const std::string v = env::str("SEPPIA_MAX_BATCH"); !v.empty()) {
         if (parse::ascii_lower(parse::trim_ascii(v)) == "auto") {
@@ -927,17 +928,27 @@ weights::Policy resolve_weight_policy(const Options& options, weights::DenseForm
 }
 
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
-                                const ModelConfig& model) {
+                                const ModelConfig& model, models::ArchFamily family) {
     validate_options(options);
     const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides, model);
-    if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == draft::Kind::none) {
+    Options effective = options;
+    if (const models::Family* fam = models::find_family(family); fam != nullptr) {
+        if (!effective.use_pruned_unembed_explicit && effective.use_pruned_unembed) {
+            effective.use_pruned_unembed = fam->caps.default_use_pruned_unembed;
+        }
+        if (!effective.drafter.host_codebooks.has_value() &&
+            fam->caps.default_dflash2_host_codebooks) {
+            effective.drafter.host_codebooks = true;
+        }
+    }
+    if (effective.drafter.suffix_corpus_path.has_value() && profile.drafter == draft::Kind::none) {
         throw std::invalid_argument(
             "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
             "not --drafter none or --profile none");
     }
     const weights::Policy policy =
-        resolve_weight_policy(options, profile.precision.dense, profile.is_embed_host, model);
-    return ResolvedOptions{options, profile, policy};
+        resolve_weight_policy(effective, profile.precision.dense, profile.is_embed_host, model);
+    return ResolvedOptions{std::move(effective), profile, policy};
 }
 
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
@@ -1295,11 +1306,12 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     out.vmm_supported = hardware.vmm_supported;
     const ModelConfig& model = out.detected.config;
     ResolvedOptions& resolved = out.resolved;
-    resolved = resolve_options(options, out.facts, model);
+    resolved = resolve_options(options, out.facts, model, out.detected.family);
     draft::Settings& settings = resolved.options.drafter;
     settings.max_tokens_explicit =
         settings.max_tokens_explicit || settings.max_tokens != draft::Settings{}.max_tokens;
-    out.drafter_required = enable_spec && requires_drafter(resolved.options);
+    // 用调用方原始 options 判断“用户是否点名要草稿”，避免家族默认 host_codebooks 被算成显式请求。
+    out.drafter_required = enable_spec && requires_drafter(options);
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
     auto probe = build_footprint_probe_input(resolved, out.detected, wants_drafter);
     probe.facts = out.facts;
@@ -1467,7 +1479,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     if (plan.vision_mode != gpu::VisionMode::off) resolved.options.vision_path = vision.path;
     resolved.profile.precision.kv = plan.resolved_kv_format;
     resolved.weight_policy = resolve_weight_policy(
-        options, resolved.profile.precision.dense, plan.is_embed_host, model);
+        resolved.options, resolved.profile.precision.dense, plan.is_embed_host, model);
     resolved.weight_policy.dense_fp8_repack = plan.dense_fp8_repack;
     models::validate_family_plan(out.detected.family, plan, resolved.weight_policy,
                                  resolved.profile.precision.dense);

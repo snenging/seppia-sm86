@@ -464,6 +464,7 @@ struct Options {
     bool use_cuda_graphs = true;
     bool strict_fastpath = false;
     bool use_pruned_unembed = true;
+    bool use_pruned_unembed_explicit = false;
     bool kv_grow = true;
     bool allow_prompt_skip = true;
     int max_batch_slots = 0;

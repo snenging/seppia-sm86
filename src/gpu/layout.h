@@ -231,6 +231,7 @@ struct ModelFootprint {
 
     bool supports_embed_host = true;
     bool supports_tier_parking = true;
+    bool prefers_embed_host = false;
     int max_position_embeddings = 0;
     int num_layers = 0;
 };

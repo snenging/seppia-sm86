@@ -201,6 +201,6 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
 
 void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
                    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
-                   const BlasScratch& blas, Stream stream);
+                   const BlasScratch& blas, Stream stream, int llm_hidden);
 
 }  // namespace seppia::models::vision_kernels

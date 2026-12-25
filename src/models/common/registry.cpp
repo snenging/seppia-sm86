@@ -218,6 +218,12 @@ bool has_runtime(ArchFamily id) noexcept {
     return fam != nullptr && fam->caps.has_runtime;
 }
 
+bool supports_runtime(ArchFamily id) noexcept {
+    if (has_runtime(id)) return true;
+    const Family* family = find_family(id);
+    return family != nullptr && family->caps.has_specialized_runtime;
+}
+
 ArchFamily classify_arch(std::string_view name) noexcept {
     const Family* fam = probe_family(name);
     return fam != nullptr ? fam->id : ArchFamily::unknown;

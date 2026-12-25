@@ -239,6 +239,187 @@ void launch_swiglu_split(const T* gate, const T* up, T* out, std::size_t count,
     CUDA_CHECK(cudaGetLastError());
 }
 
+
+
+__device__ __forceinline__ float block_reduce_sum_512(float v, float* smem) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float total = (lane < 16) ? smem[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        if (lane == 0) smem[0] = total;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* p, float (&f)[8]) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 q = __bfloat1622float2(b[i]);
+        f[2 * i] = q.x;
+        f[2 * i + 1] = q.y;
+    }
+}
+
+__device__ __forceinline__ void load_f32x8(const float* p, float (&f)[8]) {
+    const float4* q = reinterpret_cast<const float4*>(p);
+    const float4 a = q[0];
+    const float4 b = q[1];
+    f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w;
+    f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
+}
+
+__device__ __forceinline__ void store_bf16x8(__nv_bfloat16* p, const float (&f)[8]) {
+    uint4 raw;
+    __nv_bfloat162* b = reinterpret_cast<__nv_bfloat162*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        b[i] = __floats2bfloat162_rn(f[2 * i], f[2 * i + 1]);
+    *reinterpret_cast<uint4*>(p) = raw;
+}
+
+__global__ void __launch_bounds__(k_block_threads)
+add_rms_norm_bf16_kernel(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ mix,
+                         const float* __restrict__ weight, int rows, int cols, float eps,
+                         __nv_bfloat16* __restrict__ out) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    __nv_bfloat16* dr = dst + static_cast<std::size_t>(row) * cols;
+    const __nv_bfloat16* mr = mix + static_cast<std::size_t>(row) * cols;
+    __nv_bfloat16* yr = out + static_cast<std::size_t>(row) * cols;
+    __shared__ float shared[k_block_threads / k_warp_size];
+    float ss = 0.0f;
+    for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
+        const float v = __bfloat162float(dr[c]) + __bfloat162float(mr[c]);
+        const __nv_bfloat16 h = __float2bfloat16_rn(v);
+        dr[c] = h;
+        const float hv = __bfloat162float(h);
+        ss = fmaf(hv, hv, ss);
+    }
+    const float inv = rsqrtf(block_reduce_sum_256(ss, shared) / static_cast<float>(cols) + eps);
+    for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
+        yr[c] = __float2bfloat16_rn(__bfloat162float(dr[c]) * inv * weight[c]);
+    }
+}
+
+__global__ void __launch_bounds__(512)
+add_rms_norm_bf16_f32w_vec8_kernel(__nv_bfloat16* __restrict__ dst,
+                                   const __nv_bfloat16* __restrict__ mix,
+                                   const float* __restrict__ weight, int cols, float eps,
+                                   __nv_bfloat16* __restrict__ out) {
+    __shared__ float smem[16];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nvec = cols >> 3;
+    float h0[8], h1[8], w0[8], w1[8];
+    float ss = 0.0f;
+    const bool has0 = tid < nvec;
+    const bool has1 = tid + 512 < nvec;
+    if (has0) {
+        float a[8], b[8];
+        load_bf16x8(dst + tid * 8, a);
+        load_bf16x8(mix + tid * 8, b);
+        load_f32x8(weight + tid * 8, w0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            h0[j] = __bfloat162float(__float2bfloat16_rn(a[j] + b[j]));
+            ss = fmaf(h0[j], h0[j], ss);
+        }
+        store_bf16x8(dst + tid * 8, h0);
+    }
+    if (has1) {
+        float a[8], b[8];
+        load_bf16x8(dst + (tid + 512) * 8, a);
+        load_bf16x8(mix + (tid + 512) * 8, b);
+        load_f32x8(weight + (tid + 512) * 8, w1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            h1[j] = __bfloat162float(__float2bfloat16_rn(a[j] + b[j]));
+            ss = fmaf(h1[j], h1[j], ss);
+        }
+        store_bf16x8(dst + (tid + 512) * 8, h1);
+    }
+    const float inv =
+        rsqrtf(block_reduce_sum_512(ss, smem) / static_cast<float>(cols) + eps);
+    if (has0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) h0[j] = h0[j] * inv * w0[j];
+        store_bf16x8(out + tid * 8, h0);
+    }
+    if (has1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) h1[j] = h1[j] * inv * w1[j];
+        store_bf16x8(out + (tid + 512) * 8, h1);
+    }
+}
+// --- Qwen3.8 dense fork: MTP embedding+hidden dual RMSNorm concatenation (cols % 8 == 0, <= 8192).
+
+
+__global__ void __launch_bounds__(512)
+mtp_embed_norms_cat_kernel(const __nv_bfloat16* __restrict__ e,
+                           const __nv_bfloat16* __restrict__ h,
+                           const float* __restrict__ we, const float* __restrict__ wh, int cols,
+                           float eps, __nv_bfloat16* __restrict__ cat) {
+    __shared__ float smem[16];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nvec = cols >> 3;
+    float e0[8], e1[8], h0[8], h1[8], we0[8], we1[8], wh0[8], wh1[8];
+    float sse = 0.0f, ssh = 0.0f;
+    const bool has0 = tid < nvec;
+    const bool has1 = tid + 512 < nvec;
+    if (has0) {
+        load_bf16x8(e + tid * 8, e0);
+        load_bf16x8(h + tid * 8, h0);
+        load_f32x8(we + tid * 8, we0);
+        load_f32x8(wh + tid * 8, wh0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sse = fmaf(e0[j], e0[j], sse);
+            ssh = fmaf(h0[j], h0[j], ssh);
+        }
+    }
+    if (has1) {
+        load_bf16x8(e + (tid + 512) * 8, e1);
+        load_bf16x8(h + (tid + 512) * 8, h1);
+        load_f32x8(we + (tid + 512) * 8, we1);
+        load_f32x8(wh + (tid + 512) * 8, wh1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sse = fmaf(e1[j], e1[j], sse);
+            ssh = fmaf(h1[j], h1[j], ssh);
+        }
+    }
+    const float inv_e = rsqrtf(block_reduce_sum_512(sse, smem) / static_cast<float>(cols) + eps);
+    const float inv_h = rsqrtf(block_reduce_sum_512(ssh, smem) / static_cast<float>(cols) + eps);
+    __nv_bfloat16* ce = cat;
+    __nv_bfloat16* ch = cat + cols;
+    if (has0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            e0[j] = e0[j] * inv_e * we0[j];
+            h0[j] = h0[j] * inv_h * wh0[j];
+        }
+        store_bf16x8(ce + tid * 8, e0);
+        store_bf16x8(ch + tid * 8, h0);
+    }
+    if (has1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            e1[j] = e1[j] * inv_e * we1[j];
+            h1[j] = h1[j] * inv_h * wh1[j];
+        }
+        store_bf16x8(ce + (tid + 512) * 8, e1);
+        store_bf16x8(ch + (tid + 512) * 8, h1);
+    }
+}
 }  // namespace
 
 #define SEPPIA_DEFINE_RMS_NORM(ActT, WeightT)                                                   \
@@ -394,4 +575,30 @@ void swiglu_split(const float* gate, const float* up, float* out, std::size_t co
     launch_swiglu_split(gate, up, out, count, stream);
 }
 
+
+void add_rms_norm(__nv_bfloat16* dst, const __nv_bfloat16* mix, const float* weight, int rows,
+                  int cols, float eps, __nv_bfloat16* out, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(dst != nullptr && mix != nullptr && weight != nullptr && out != nullptr,
+                 "norm::add_rms_norm: null pointer");
+    if (rows == 1 && cols <= 8192 && (cols & 7) == 0) {
+        add_rms_norm_bf16_f32w_vec8_kernel<<<1, 512, 0, stream>>>(dst, mix, weight, cols, eps,
+                                                                  out);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    add_rms_norm_bf16_kernel<<<static_cast<unsigned>(rows), k_block_threads, 0, stream>>>(
+        dst, mix, weight, rows, cols, eps, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+void mtp_embed_norms_cat(const __nv_bfloat16* e, const __nv_bfloat16* h, const float* w_e,
+                         const float* w_h, int cols, float eps, __nv_bfloat16* cat,
+                         cudaStream_t stream) {
+    SEPPIA_CHECK(e != nullptr && h != nullptr && w_e != nullptr && w_h != nullptr && cat != nullptr,
+                 "norm::mtp_embed_norms_cat: null pointer");
+    SEPPIA_CHECK(cols > 0 && cols <= 8192 && (cols & 7) == 0,
+                 "norm::mtp_embed_norms_cat: unsupported cols");
+    mtp_embed_norms_cat_kernel<<<1, 512, 0, stream>>>(e, h, w_e, w_h, cols, eps, cat);
+    CUDA_CHECK(cudaGetLastError());
+}
 }  // namespace seppia::kernels::norm

@@ -158,6 +158,9 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp =
         probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
+    // token_embd is lookup-only (not a hot GEMM weight): keep it in host shared RAM by
+    // default for every Muse quantization variant, matching the INT4-Q4_K policy.
+    fp.prefers_embed_host = true;
 
     const bool has_fp8 =
         in.facts.cc_major > 0
@@ -419,6 +422,8 @@ const Family& family() noexcept {
                 .max_verify_nodes = 16,
                 .batch = {.max_slots = 32, .recommended_max_slots = 32,
                           .checkpoint_slots = 16, .max_spec_verify_rows = 128},
+                .default_use_pruned_unembed = false,
+                .default_dflash2_host_codebooks = true,
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

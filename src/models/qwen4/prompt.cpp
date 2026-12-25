@@ -90,8 +90,8 @@ inline constexpr std::string_view k_qwen4_default_template = R"jinja({%- macro r
     {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
 {%- endif -%}
 {%- set reasoning_effort = reasoning_effort | default(none) -%}
-{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
-    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'medium', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, medium, low and off.') -}}
 {%- endif -%}
 {%- if enable_thinking is none -%}
     {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}

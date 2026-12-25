@@ -69,6 +69,11 @@ set_commit_pos_kernel(DeviceParams* __restrict__ params, int64_t commit_start_po
 }
 
 __global__ void __launch_bounds__(32)
+set_rope_pos_offset_kernel(DeviceParams* __restrict__ params, int64_t rope_pos_offset) {
+    if (threadIdx.x == 0) params->rope_pos_offset = rope_pos_offset;
+}
+
+__global__ void __launch_bounds__(32)
 override_draft_tokens_kernel(DeviceParams* __restrict__ params, DraftTokenPack pack, int count) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < count) {
@@ -698,6 +703,12 @@ void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream s
     SEPPIA_CHECK(params_dev != nullptr && commit_start_pos >= 0,
                  "dflash2::set_commit_pos: invalid arguments");
     set_commit_pos_kernel<<<1, 32, 0, stream>>>(params_dev, commit_start_pos);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void set_rope_pos_offset(DeviceParams* params_dev, int64_t rope_pos_offset, Stream stream) {
+    SEPPIA_CHECK(params_dev != nullptr, "dflash2::set_rope_pos_offset: null params");
+    set_rope_pos_offset_kernel<<<1, 32, 0, stream>>>(params_dev, rope_pos_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 

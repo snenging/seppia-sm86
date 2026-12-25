@@ -60,6 +60,7 @@ struct CommitView {
     nn::RmsNorm<__nv_bfloat16> hidden_norm{};
     std::span<const LayerWeights> layers;
     BatchCommitRings* commit_rings_dev = nullptr;
+    DeviceParams* params = nullptr;
 };
 
 weights::Dense dispatch_weight(weights::Dense w) noexcept {
@@ -1025,7 +1026,10 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
                 kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
                                                   rows, cfg.num_kv_heads, cfg.head_dim,
                                                   cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
-                                                  start_pos, layer_ring, c.stream, layer_rope);
+                                                  start_pos, layer_ring, c.stream, layer_rope,
+                                                  v.params != nullptr
+                                                      ? &v.params->rope_pos_offset
+                                                      : nullptr);
             }
         }
     }
@@ -1036,7 +1040,7 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
 Scratch measure_scratch(const Config& cfg, const WeightSet& core, const PlacementInput& in,
                         const ShortlistTierPlan& plan, CompactQ4 compact) {
     Scratch out{};
-    const CommitView cv{&cfg, 0, {}, core.fc, core.hidden_norm, core.layers, nullptr};
+    const CommitView cv{&cfg, 0, {}, core.fc, core.hidden_norm, core.layers, nullptr, nullptr};
     for (int rows = 1; rows <= k_ctx_chunk_rows; ++rows) {
         auto c = nn::Ctx::measure();
         run_commit_graph(cv, c, nullptr, rows, nullptr, 0, nullptr, 0, [](int, BatchCommitRings&) {});
@@ -1289,7 +1293,7 @@ bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream)
                         kv, ly.k_norm.weight, ly.k_ring, ly.v_ring, io.max_rows, cfg_.num_kv_heads,
                         cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta, io.commit_start_pos_dev,
                         0, layer_ring_slots_[static_cast<std::size_t>(l)], stream,
-                        cfg_.uses_rope(l));
+                        cfg_.uses_rope(l), &params_dev_->rope_pos_offset);
                 }
             } else {
                 run_commit(c, reinterpret_cast<const __nv_bfloat16*>(io.taps_bf16_dev), io.max_rows,
@@ -1361,7 +1365,7 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                          const int64_t* start_pos_dev, int64_t start_pos) const {
     const CommitView cv{&cfg_,   ring_slots_, layer_ring_slots_, fc_, hidden_norm_,
-                        layers_, nullptr};
+                        layers_, nullptr, params_dev_};
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
                      [](int, BatchCommitRings&) {});
 }
@@ -1374,7 +1378,8 @@ void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int tot
                         fc_,
                         hidden_norm_,
                         layers_,
-                        batch_params_dev_ ? batch_params_dev_->commit_rings : nullptr};
+                        batch_params_dev_ ? batch_params_dev_->commit_rings : nullptr,
+                        params_dev_};
     run_commit_graph(cv, c, taps_bf16_dev, total_rows, nullptr, 0, segments, segment_count,
                      [this, segments, segment_count](int layer, BatchCommitRings& rings) {
                          for (int i = 0; i < segment_count; ++i) {

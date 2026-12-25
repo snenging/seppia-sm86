@@ -513,9 +513,39 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
     }
 }
 
+__device__ __forceinline__ void emit_q8_warp32(uint16_t bf_bits, int32_t* q8_qs_out,
+                                               float2* q8_ds_out, std::size_t blk, int lane) {
+    const float v = bf16_bits_to_f32(bf_bits);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const bool valid = (amax > 1e-30f) && isfinite(amax);
+    const float d = valid ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_d = valid ? (127.0f / amax) : 0.0f;
+    const int32_t q = max(-127, min(127, __float2int_rn(v * inv_d)));
+    int32_t sum_q = q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+    }
+    const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
+    const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
+    const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
+    const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
+    if ((lane & 3) == 0) {
+        q8_qs_out[blk * 8u + static_cast<std::size_t>(lane >> 2)] =
+            static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    if (lane == 0) {
+        q8_ds_out[blk] = make_float2(d, d * static_cast<float>(sum_q));
+    }
+}
+
 __device__ __forceinline__ uint32_t splitk_arrive_last(uint32_t* split_done, int tile_idx,
                                                        int split_k) {
-    return splitk_arrive_last_u32(split_done, tile_idx, split_k);
+    return seppia::kernels::splitk_arrive_last_u32(split_done, tile_idx, split_k);
 }
 
 __device__ __forceinline__ float sum_splitk_partials_cg(const float* base, int split_k,
@@ -654,3 +684,8 @@ void launch_s8tc_q6k_topk_stage1(const uint8_t* w_tiles, int cols, int valid_voc
                                  bool use_l2, Stream stream);
 
 }  // namespace seppia::kernels::dense::detail
+
+
+
+
+

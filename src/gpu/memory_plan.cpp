@@ -1228,7 +1228,8 @@ struct PlannerState {
         }
         std::vector<bool> embed_modes{request.is_embed_host.value_or(false)};
         if (!request.is_embed_host && footprint.supports_embed_host && footprint.embed_bytes > 0) {
-            if (primary.is_unified_memory || footprint.moe_layers.empty()) {
+            if (primary.is_unified_memory || footprint.moe_layers.empty() ||
+                footprint.prefers_embed_host) {
                 embed_modes.push_back(true);
             } else {
                 embed_modes.insert(embed_modes.begin(), true);

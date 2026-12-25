@@ -266,6 +266,8 @@ constexpr std::optional<weights::DenseFormat> storage_to_dense(weights::Storage 
         case weights::Storage::iq4_xs: return weights::DenseFormat::iq4_xs;
         case weights::Storage::iq4_nl: return weights::DenseFormat::iq4_nl;
         case weights::Storage::mxfp4: return weights::DenseFormat::mxfp4;
+        case weights::Storage::pq2_0: return weights::DenseFormat::pq2_0;
+        case weights::Storage::ptq1_0: return weights::DenseFormat::ptq1_0;
         default: return std::nullopt;
     }
 }

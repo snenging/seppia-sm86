@@ -74,6 +74,10 @@ struct FamilyCaps {
     int max_verify_nodes = 16;
     int max_dflash2_cascade_passes = 1;
     BatchSpec batch{};
+    bool default_use_pruned_unembed = true;
+    bool default_dflash2_host_codebooks = false;
+    // 由 engine/live.cpp 等外部入口分派、未注册通用 RuntimeFactory，但 CLI plan 应放行。
+    bool has_specialized_runtime = false;
 };
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);
@@ -102,6 +106,7 @@ std::span<const Family> families() noexcept;
 const Family* find_family(ArchFamily id) noexcept;
 const Family* probe_family(std::string_view arch_name) noexcept;
 bool has_runtime(ArchFamily id) noexcept;
+bool supports_runtime(ArchFamily id) noexcept;
 
 ArchFamily classify_arch(std::string_view name) noexcept;
 DetectedModel detect_model(const std::filesystem::path& model_path);

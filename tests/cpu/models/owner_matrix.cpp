@@ -91,6 +91,8 @@ constexpr auto k_encodings = std::to_array<Encoding>({
     {"mxfp8_block32", Dense::mxfp8_block32, Expert::mxfp8_block32, 32, 32, true},
     {"fp8_block", Dense::fp8_block, Expert::fp8_block, 128, 128, true},
     {"exl3", Dense::exl3, Expert::exl3, 128, 0, true},
+    {"pq2_0", Dense::pq2_0, std::nullopt, 128, 34},
+    {"ptq1_0", Dense::ptq1_0, std::nullopt, 128, 28},
 });
 
 constexpr std::array k_kv{Kv::bf16, Kv::fp8, Kv::int8, Kv::k8v4, Kv::int4, Kv::fp4,
@@ -148,7 +150,8 @@ void check_registry() {
 
 void check_encodings() {
     static_assert(k_encodings.size() == weights::k_dense_names.size());
-    static_assert(k_encodings.size() - 1 == weights::k_expert_names.size());
+    // int4、pq2_0、ptq1_0 只用于稠密权重，没有对应专家格式。
+    static_assert(k_encodings.size() - 3 == weights::k_expert_names.size());
     static_assert(k_kv.size() == kv::k_format_names.size());
     static_assert(k_drafts.size() == draft::k_kind_names.size());
     static_assert(k_towers.size() == gpu::k_vision_mode_names.size());
@@ -319,8 +322,9 @@ void check_profiles() {
             }
         }
     }
-    SEPPIA_TEST_EQ(hits + unsupported, 6u * 4u * 30u * 12u * 6u * 15u * 5u * 2u);
-    SEPPIA_TEST_EQ(unsupported, 6u * (15u + 29u * 2u) * 12u * 6u * 5u * 2u);
+    SEPPIA_TEST_EQ(hits + unsupported, 6u * 4u * k_encodings.size() * 12u * 6u * 15u * 5u * 2u);
+    SEPPIA_TEST_EQ(unsupported,
+                   6u * (15u + (k_encodings.size() - 1u) * 2u) * 12u * 6u * 5u * 2u);
     std::printf("owner_matrix profile_hits=%zu profile_rejections=%zu\n", hits, unsupported);
 }
 

@@ -57,6 +57,8 @@ enum class Storage : uint8_t {
     iq3_xxs,
     iq3_s,
     mxfp8_ggml,
+    pq2_0,
+    ptq1_0,
 };
 
 static_assert(static_cast<uint8_t>(Storage::nvfp4_ggml) == 21);
@@ -100,6 +102,8 @@ enum class DenseFormat : uint8_t {
     iq2_s,
     iq3_xxs,
     iq3_s,
+    pq2_0,
+    ptq1_0,
 };
 
 static_assert(static_cast<uint8_t>(DenseFormat::exl3) == 15);
@@ -135,8 +139,10 @@ inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, 
     {"iq2_s", DenseFormat::iq2_s},
     {"iq3_xxs", DenseFormat::iq3_xxs},
     {"iq3_s", DenseFormat::iq3_s},
+    {"pq2_0", DenseFormat::pq2_0},
+    {"ptq1_0", DenseFormat::ptq1_0},
 });
-static_assert(k_dense_names.size() == 30);
+static_assert(k_dense_names.size() == 32);
 
 using kernels::ExpertFormat;
 static_assert(static_cast<uint8_t>(ExpertFormat::exl3) == 17);
@@ -226,8 +232,11 @@ struct Dense {
     int map_strips = 0;
     float global_scale = 1.0f;
     const void* swizzled_scales = nullptr;
-    Nvfp4ActMode nvfp4_act_mode = Nvfp4ActMode::auto_pick;
+Nvfp4ActMode nvfp4_act_mode = Nvfp4ActMode::auto_pick;
     float act_scale = 0.0f;
+    // s8tc_16x32 weights only: precomputed per-row amax/127 scales for dequant_int8_rows
+    // (optional, set once at load by s8tc_precompute_int8_row_scales).
+    const float* int8_row_scales = nullptr;
 };
 
 using kernels::Expert;
@@ -279,6 +288,8 @@ constexpr FormatSpec dense_spec(DenseFormat fmt) noexcept {
         case DenseFormat::iq2_s:         return {256, 1,   82,  false, false, false, 0};
         case DenseFormat::iq3_xxs:       return {256, 1,   98,  false, false, false, 256};
         case DenseFormat::iq3_s:         return {256, 1,   110, false, false, false, 288};
+        case DenseFormat::pq2_0:         return {128, 1,   34,  false, false, false, 0};
+        case DenseFormat::ptq1_0:        return {128, 1,   28,  false, false, false, 0};
     }
     return {};
 }
@@ -622,6 +633,8 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
         case Storage::iq3_xxs:    qk = 256; block_bytes = 98;  break;
         case Storage::iq3_s:      qk = 256; block_bytes = 110; break;
         case Storage::mxfp8_ggml: qk = 128; block_bytes = 132; break;
+        case Storage::pq2_0:      qk = 128; block_bytes = 34;  break;
+        case Storage::ptq1_0:     qk = 128; block_bytes = 28;  break;
     }
     if (block_bytes == 0 || (row_elems % qk) != 0) return std::nullopt;
     if (rows == 0) return std::size_t{0};

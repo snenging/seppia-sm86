@@ -2,6 +2,7 @@
 
 #include "kernels/common/atomic.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/iq_grids.cuh"
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/reduce.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
@@ -187,6 +188,26 @@ struct GemvEpi {
         const std::size_t off = static_cast<std::size_t>(m) * rows + row;
         if (out_bf16 != nullptr) store_dense_bf16(out_bf16, off, v, epi);
         else out_f32[off] = round_bf16(v);
+    }
+};
+
+template <int M>
+struct GemvAddEpi {
+    static constexpr int k_inputs = 1;
+    static constexpr bool k_scatter = true;
+    static constexpr bool k_allow_splitk = true;
+    const __nv_bfloat16* x;
+    int rows;
+    const uint16_t* residual;
+    uint16_t* out_bf16;
+
+    __device__ __forceinline__ int input_of(int) const { return 0; }
+    __device__ __forceinline__ const __nv_bfloat16* x_of(int) const { return x; }
+
+    __device__ __forceinline__ void store1(int row, int m, float v) const {
+        const std::size_t off = static_cast<std::size_t>(m) * rows + row;
+        const float rv = __bfloat162float(__ushort_as_bfloat16(residual[off]));
+        out_bf16[off] = f32_to_bf16_bits(round_bf16(v) + rv);
     }
 };
 
@@ -459,6 +480,371 @@ __device__ __forceinline__ void dp4a_row_accum(const weights::Dense& w, int phys
                                                int nchunks, const int32_t* __restrict__ q8_qs,
                                                const float2* __restrict__ q8_ds, int nblocks,
                                                uint64_t wpol, int lane, float (&acc)[M]) {
+    if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
+        // Decode 4 independent 256-value blocks per loop iteration. Issuing the four block
+        // loads before consuming any of them raises per-warp memory-level parallelism, which
+        // matters here because each row is only ~2.5-9 KiB of raw IQ4_XS bytes.
+        const auto* const w_bytes = static_cast<const uint8_t*>(w.data);
+        const int ib = lane >> 2;
+        const int g = lane & 3;
+        const std::size_t row_block_base =
+            static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
+        auto block_ptr = [&](int cb) {
+            const std::size_t gb = row_block_base + static_cast<std::size_t>(cb);
+            return reinterpret_cast<const uint32_t*>(w_bytes + gb * sizeof(BlockIQ4_XS));
+        };
+        auto load_v = [&](int cb, uint32_t& vv) {
+            vv = detail::ld_u32_stream<Evict>(block_ptr(cb) + 2 + lane, wpol);
+        };
+        auto load_headers = [&](int cb, int count) -> uint32_t {
+            // Two u32 header words per block, loaded together by lanes 0..2*count-1.
+            if (lane < 2 * count) {
+                const int bi = lane >> 1;
+                return detail::ld_u32_stream<Evict>(block_ptr(cb + bi * WarpsPerRow) + (lane & 1),
+                                                    wpol);
+            }
+            return 0u;
+        };
+        auto decode_block = [&](uint32_t hdr_w, int h_lane, uint32_t vv, uint32_t& q_lo,
+                                uint32_t& q_hi, float& dl) {
+            const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane);
+            const uint32_t scales_l = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane + 1);
+            const float d = quant_f16_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+            const uint32_t scales_h = h0 >> 16;
+            const int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0x0Fu) |
+                                            (((scales_h >> (2 * ib)) & 3u) << 4));
+            dl = d * static_cast<float>(ls - 32);
+            q_lo = static_cast<uint32_t>(iq4nl_decode4_nibbles(vv & 0x0F0F0F0Fu));
+            q_hi = static_cast<uint32_t>(iq4nl_decode4_nibbles((vv >> 4) & 0x0F0F0F0Fu));
+        };
+        auto accum_block = [&](int cb, uint32_t q_lo, uint32_t q_hi, float dl, float (&a)[M]) {
+            const int blk_base = cb << 3;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const std::size_t b =
+                    static_cast<std::size_t>(m) * static_cast<std::size_t>(nblocks) +
+                    static_cast<std::size_t>(blk_base + ib);
+                const int32_t dp = __dp4a(static_cast<int32_t>(q_hi), __ldg(q8_qs + b * 8 + g + 4),
+                                          __dp4a(static_cast<int32_t>(q_lo),
+                                                 __ldg(q8_qs + b * 8 + g), 0));
+                a[m] = fmaf(dl * __ldg(q8_ds + b).x, static_cast<float>(dp), a[m]);
+            }
+        };
+        int cb = sk;
+        for (; cb + 3 * WarpsPerRow < nchunks; cb += 4 * WarpsPerRow) {
+            uint32_t v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) load_v(cb + i * WarpsPerRow, v[i]);
+            const uint32_t hdr_w = load_headers(cb, 4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t q_lo, q_hi;
+                float dl;
+                decode_block(hdr_w, 2 * i, v[i], q_lo, q_hi, dl);
+                accum_block(cb + i * WarpsPerRow, q_lo, q_hi, dl, acc);
+            }
+        }
+        for (; cb < nchunks; cb += WarpsPerRow) {
+            uint32_t v, q_lo, q_hi;
+            float dl;
+            load_v(cb, v);
+            const uint32_t hdr_w = load_headers(cb, 1);
+            decode_block(hdr_w, 0, v, q_lo, q_hi, dl);
+            accum_block(cb, q_lo, q_hi, dl, acc);
+        }
+        return;
+    }
+    if constexpr (Fmt == weights::DenseFormat::q4_k) {
+        const auto* const w_bytes = static_cast<const uint8_t*>(w.data);
+        const int chunk64 = lane >> 3;
+        const int g = lane & 7;
+        const int sb_lo = 2 * chunk64;
+        const int sb_hi = sb_lo + 1;
+        const std::size_t row_block_base =
+            static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
+        auto block_ptr = [&](int cb) {
+            const std::size_t gb = row_block_base + static_cast<std::size_t>(cb);
+            return reinterpret_cast<const uint32_t*>(w_bytes + gb * sizeof(BlockQ4_K));
+        };
+        auto load_v = [&](int cb, uint32_t& vv) {
+            vv = detail::ld_u32_stream<Evict>(block_ptr(cb) + 4 + lane, wpol);
+        };
+        auto load_headers = [&](int cb, int count) -> uint32_t {
+            if (lane < 4 * count) {
+                const int bi = lane >> 2;
+                return detail::ld_u32_stream<Evict>(block_ptr(cb + bi * WarpsPerRow) + (lane & 3),
+                                                    wpol);
+            }
+            return 0u;
+        };
+        auto decode_block = [&](uint32_t hdr_w, int h_lane, uint32_t vv, uint32_t& q_lo,
+                                uint32_t& q_hi, float& ds_lo, float& dm_lo, float& ds_hi,
+                                float& dm_hi) {
+            const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane);
+            const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane + 1);
+            const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane + 2);
+            const uint32_t s2 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane + 3);
+            const float d = quant_f16_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+            const float dmin = quant_f16_to_f32(static_cast<uint16_t>(h0 >> 16));
+            uint32_t sc_lo = 0, m_lo = 0, sc_hi = 0, m_hi = 0;
+            detail::decode_k4_sc_m_u32(sb_lo, s0, s1, s2, sc_lo, m_lo);
+            detail::decode_k4_sc_m_u32(sb_hi, s0, s1, s2, sc_hi, m_hi);
+            ds_lo = d * static_cast<float>(sc_lo);
+            dm_lo = dmin * static_cast<float>(m_lo);
+            ds_hi = d * static_cast<float>(sc_hi);
+            dm_hi = dmin * static_cast<float>(m_hi);
+            q_lo = vv & 0x0F0F0F0Fu;
+            q_hi = (vv >> 4) & 0x0F0F0F0Fu;
+        };
+        auto accum_block = [&](int cb, uint32_t q_lo, uint32_t q_hi, float ds_lo, float dm_lo,
+                               float ds_hi, float dm_hi, float (&a)[M]) {
+            const int blk_base = cb << 3;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const std::size_t b_lo =
+                    static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
+                const std::size_t b_hi =
+                    static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
+                const int32_t dp_lo =
+                    __dp4a(static_cast<int32_t>(q_lo), __ldg(q8_qs + b_lo * 8 + g), 0);
+                const int32_t dp_hi =
+                    __dp4a(static_cast<int32_t>(q_hi), __ldg(q8_qs + b_hi * 8 + g), 0);
+                const float2 xd_lo = __ldg(q8_ds + b_lo);
+                const float2 xd_hi = __ldg(q8_ds + b_hi);
+                a[m] = fmaf(ds_lo * xd_lo.x, static_cast<float>(dp_lo), a[m]);
+                a[m] = fmaf(ds_hi * xd_hi.x, static_cast<float>(dp_hi), a[m]);
+                if (g == 0) {
+                    a[m] = fmaf(-dm_lo, xd_lo.y, a[m]);
+                    a[m] = fmaf(-dm_hi, xd_hi.y, a[m]);
+                }
+            }
+        };
+        int cb = sk;
+        for (; cb + 3 * WarpsPerRow < nchunks; cb += 4 * WarpsPerRow) {
+            uint32_t v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) load_v(cb + i * WarpsPerRow, v[i]);
+            const uint32_t hdr_w = load_headers(cb, 4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t q_lo, q_hi;
+                float ds_lo, dm_lo, ds_hi, dm_hi;
+                decode_block(hdr_w, 4 * i, v[i], q_lo, q_hi, ds_lo, dm_lo, ds_hi, dm_hi);
+                accum_block(cb + i * WarpsPerRow, q_lo, q_hi, ds_lo, dm_lo, ds_hi, dm_hi, acc);
+            }
+        }
+        for (; cb < nchunks; cb += WarpsPerRow) {
+            uint32_t v, q_lo, q_hi;
+            float ds_lo, dm_lo, ds_hi, dm_hi;
+            load_v(cb, v);
+            const uint32_t hdr_w = load_headers(cb, 1);
+            decode_block(hdr_w, 0, v, q_lo, q_hi, ds_lo, dm_lo, ds_hi, dm_hi);
+            accum_block(cb, q_lo, q_hi, ds_lo, dm_lo, ds_hi, dm_hi, acc);
+        }
+        return;
+    }
+    if constexpr (Fmt == weights::DenseFormat::q5_k) {
+        const auto* const w_bytes = static_cast<const uint8_t*>(w.data);
+        const int chunk64 = lane >> 3;
+        const int g = lane & 7;
+        const int sb_lo = 2 * chunk64;
+        const int sb_hi = sb_lo + 1;
+        const std::size_t row_block_base =
+            static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
+        auto block_ptr = [&](int cb) {
+            const std::size_t gb = row_block_base + static_cast<std::size_t>(cb);
+            return reinterpret_cast<const uint32_t*>(w_bytes + gb * sizeof(BlockQ5_K));
+        };
+        auto load_v = [&](int cb, uint32_t& vv) {
+            vv = detail::ld_u32_stream<Evict>(block_ptr(cb) + 12 + lane, wpol);
+        };
+        auto load_qh = [&](int cb, uint32_t& qh) {
+            qh = detail::ld_u32_stream<Evict>(block_ptr(cb) + 4 + g, wpol);
+        };
+        auto load_headers = [&](int cb, int count) -> uint32_t {
+            if (lane < 4 * count) {
+                const int bi = lane >> 2;
+                return detail::ld_u32_stream<Evict>(block_ptr(cb + bi * WarpsPerRow) + (lane & 3),
+                                                    wpol);
+            }
+            return 0u;
+        };
+        auto decode_block = [&](uint32_t hdr_w, int h_lane, uint32_t vv, uint32_t qh_w,
+                                uint32_t& q_lo, uint32_t& q_hi, float& ds_lo, float& dm_lo,
+                                float& ds_hi, float& dm_hi) {
+            const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane);
+            const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane + 1);
+            const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane + 2);
+            const uint32_t s2 = __shfl_sync(0xFFFFFFFFu, hdr_w, h_lane + 3);
+            const float d = quant_f16_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+            const float dmin = quant_f16_to_f32(static_cast<uint16_t>(h0 >> 16));
+            uint32_t sc_lo = 0, m_lo = 0, sc_hi = 0, m_hi = 0;
+            detail::decode_k4_sc_m_u32(sb_lo, s0, s1, s2, sc_lo, m_lo);
+            detail::decode_k4_sc_m_u32(sb_hi, s0, s1, s2, sc_hi, m_hi);
+            ds_lo = d * static_cast<float>(sc_lo);
+            dm_lo = dmin * static_cast<float>(m_lo);
+            ds_hi = d * static_cast<float>(sc_hi);
+            dm_hi = dmin * static_cast<float>(m_hi);
+            const uint32_t hi_lo = ((chunk64 < 3) ? (qh_w << (4 - 2 * chunk64))
+                                                  : (qh_w >> 2)) & 0x10101010u;
+            const uint32_t hi_hi = ((chunk64 < 2) ? (qh_w << (3 - 2 * chunk64))
+                                                  : (qh_w >> (2 * chunk64 - 3))) & 0x10101010u;
+            q_lo = (vv & 0x0F0F0F0Fu) | hi_lo;
+            q_hi = ((vv >> 4) & 0x0F0F0F0Fu) | hi_hi;
+        };
+        auto accum_block = [&](int cb, uint32_t q_lo, uint32_t q_hi, float ds_lo, float dm_lo,
+                               float ds_hi, float dm_hi, float (&a)[M]) {
+            const int blk_base = cb << 3;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const std::size_t b_lo =
+                    static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
+                const std::size_t b_hi =
+                    static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
+                const int32_t dp_lo =
+                    __dp4a(static_cast<int32_t>(q_lo), __ldg(q8_qs + b_lo * 8 + g), 0);
+                const int32_t dp_hi =
+                    __dp4a(static_cast<int32_t>(q_hi), __ldg(q8_qs + b_hi * 8 + g), 0);
+                const float2 xd_lo = __ldg(q8_ds + b_lo);
+                const float2 xd_hi = __ldg(q8_ds + b_hi);
+                a[m] = fmaf(ds_lo * xd_lo.x, static_cast<float>(dp_lo), a[m]);
+                a[m] = fmaf(ds_hi * xd_hi.x, static_cast<float>(dp_hi), a[m]);
+                if (g == 0) {
+                    a[m] = fmaf(-dm_lo, xd_lo.y, a[m]);
+                    a[m] = fmaf(-dm_hi, xd_hi.y, a[m]);
+                }
+            }
+        };
+        int cb = sk;
+        for (; cb + 3 * WarpsPerRow < nchunks; cb += 4 * WarpsPerRow) {
+            uint32_t v[4], qh[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                load_v(cb + i * WarpsPerRow, v[i]);
+                load_qh(cb + i * WarpsPerRow, qh[i]);
+            }
+            const uint32_t hdr_w = load_headers(cb, 4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t q_lo, q_hi;
+                float ds_lo, dm_lo, ds_hi, dm_hi;
+                decode_block(hdr_w, 4 * i, v[i], qh[i], q_lo, q_hi, ds_lo, dm_lo, ds_hi, dm_hi);
+                accum_block(cb + i * WarpsPerRow, q_lo, q_hi, ds_lo, dm_lo, ds_hi, dm_hi, acc);
+            }
+        }
+        for (; cb < nchunks; cb += WarpsPerRow) {
+            uint32_t v, qh, q_lo, q_hi;
+            float ds_lo, dm_lo, ds_hi, dm_hi;
+            load_v(cb, v);
+            load_qh(cb, qh);
+            const uint32_t hdr_w = load_headers(cb, 1);
+            decode_block(hdr_w, 0, v, qh, q_lo, q_hi, ds_lo, dm_lo, ds_hi, dm_hi);
+            accum_block(cb, q_lo, q_hi, ds_lo, dm_lo, ds_hi, dm_hi, acc);
+        }
+        return;
+    }
+    if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+        const auto* const w_bytes = static_cast<const uint8_t*>(w.data);
+        const int chunk64 = lane >> 3;
+        const int g = lane & 7;
+        const int sb_lo = 2 * chunk64;
+        const int sb_hi = sb_lo + 1;
+        const std::size_t row_block_base =
+            static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
+        auto load_block = [&](int cb, Iq3sLaneRaw& raw) {
+            const std::size_t gb = row_block_base + static_cast<std::size_t>(cb);
+            const auto* ptr = w_bytes + gb * sizeof(BlockIQ3_S);
+            load_iq3s_lane<Evict>(ptr, wpol, lane, raw);
+        };
+        auto accum_block = [&](int cb, uint32_t q_lo, uint32_t q_hi, float ds_lo, float ds_hi,
+                               float (&a)[M]) {
+            const int blk_base = cb << 3;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const std::size_t b_lo =
+                    static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
+                const std::size_t b_hi =
+                    static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
+                const int32_t dp_lo =
+                    __dp4a(static_cast<int32_t>(q_lo), __ldg(q8_qs + b_lo * 8 + g), 0);
+                const int32_t dp_hi =
+                    __dp4a(static_cast<int32_t>(q_hi), __ldg(q8_qs + b_hi * 8 + g), 0);
+                a[m] = fmaf(ds_lo * __ldg(q8_ds + b_lo).x, static_cast<float>(dp_lo), a[m]);
+                a[m] = fmaf(ds_hi * __ldg(q8_ds + b_hi).x, static_cast<float>(dp_hi), a[m]);
+            }
+        };
+        int cb = sk;
+        for (; cb + 3 * WarpsPerRow < nchunks; cb += 4 * WarpsPerRow) {
+            Iq3sLaneRaw raw[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) load_block(cb + i * WarpsPerRow, raw[i]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t q_lo = 0, q_hi = 0;
+                float ds_lo = 0.0f, ds_hi = 0.0f;
+                decode_iq3s_lane(raw[i], lane, q_lo, q_hi, ds_lo, ds_hi);
+                accum_block(cb + i * WarpsPerRow, q_lo, q_hi, ds_lo, ds_hi, acc);
+            }
+        }
+        for (; cb < nchunks; cb += WarpsPerRow) {
+            Iq3sLaneRaw raw{};
+            load_block(cb, raw);
+            uint32_t q_lo = 0, q_hi = 0;
+            float ds_lo = 0.0f, ds_hi = 0.0f;
+            decode_iq3s_lane(raw, lane, q_lo, q_hi, ds_lo, ds_hi);
+            accum_block(cb, q_lo, q_hi, ds_lo, ds_hi, acc);
+        }
+        return;
+    }
+    if constexpr (Fmt == weights::DenseFormat::q6_k) {
+        const auto* const w_bytes = static_cast<const uint8_t*>(w.data);
+        const std::size_t row_block_base =
+            static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
+        auto load_block = [&](int cb, uint32_t& u0, uint32_t& u1, bool& odd) {
+            load_q6k_raw_warp<Evict>(w_bytes, row_block_base + static_cast<std::size_t>(cb), wpol,
+                                     lane, u0, u1, odd);
+        };
+        auto accum_block = [&](int cb, int32_t q_lo, int32_t q_hi, float ds_lo, float ds_hi,
+                               int sb_lo, int sb_hi, int g, float (&a)[M]) {
+            const int blk_base = cb << 3;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const std::size_t b_lo = static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
+                const std::size_t b_hi = static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
+                const int32_t dp_lo = __dp4a(q_lo, __ldg(q8_qs + b_lo * 8 + g), 0);
+                const int32_t dp_hi = __dp4a(q_hi, __ldg(q8_qs + b_hi * 8 + g), 0);
+                a[m] = fmaf(ds_lo * __ldg(q8_ds + b_lo).x, static_cast<float>(dp_lo), a[m]);
+                a[m] = fmaf(ds_hi * __ldg(q8_ds + b_hi).x, static_cast<float>(dp_hi), a[m]);
+            }
+        };
+        int cb = sk;
+        for (; cb + 3 * WarpsPerRow < nchunks; cb += 4 * WarpsPerRow) {
+            uint32_t u0[4], u1[4];
+            bool odd[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) load_block(cb + i * WarpsPerRow, u0[i], u1[i], odd[i]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int32_t q_lo = 0, q_hi = 0;
+                float ds_lo = 0.0f, ds_hi = 0.0f;
+                int sb_lo = 0, sb_hi = 0, g = 0;
+                decode_q6k_warp(u0[i], u1[i], odd[i], lane, q_lo, q_hi, ds_lo, ds_hi, sb_lo,
+                                sb_hi, g);
+                accum_block(cb + i * WarpsPerRow, q_lo, q_hi, ds_lo, ds_hi, sb_lo, sb_hi, g, acc);
+            }
+        }
+        for (; cb < nchunks; cb += WarpsPerRow) {
+            uint32_t u0 = 0u, u1 = 0u;
+            bool odd = false;
+            load_block(cb, u0, u1, odd);
+            int32_t q_lo = 0, q_hi = 0;
+            float ds_lo = 0.0f, ds_hi = 0.0f;
+            int sb_lo = 0, sb_hi = 0, g = 0;
+            decode_q6k_warp(u0, u1, odd, lane, q_lo, q_hi, ds_lo, ds_hi, sb_lo, sb_hi, g);
+            accum_block(cb, q_lo, q_hi, ds_lo, ds_hi, sb_lo, sb_hi, g, acc);
+        }
+        return;
+    }
     if constexpr (Fmt == weights::DenseFormat::q8_0) {
         const bool use_512 = (w.scales != nullptr) && ((nchunks & 1) == 0) &&
                              ((nchunks >> 1) >= WarpsPerRow) &&
@@ -476,6 +862,331 @@ __device__ __forceinline__ void dp4a_row_accum(const weights::Dense& w, int phys
         dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol, lane,
                                    acc);
     }
+}
+
+__device__ __forceinline__ uint32_t vec_u32_a2(const uint8_t* p) {
+    const auto* h = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16);
+}
+
+__device__ __forceinline__ float vec_half_at(const uint8_t* p) {
+    return quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(p));
+}
+
+__device__ __forceinline__ int vec_negate_bytes(uint32_t g, uint32_t bits) {
+    const uint32_t ones = ((bits & 0xFu) * 0x00204081u) & 0x01010101u;
+    return static_cast<int>((g ^ (ones * 0xFFu)) + ones);
+}
+
+__device__ __forceinline__ void vec_scale_min_k4(const uint8_t* s, int j, int& sc, int& m) {
+    if (j < 4) {
+        sc = s[j] & 63;
+        m = s[j + 4] & 63;
+    } else {
+        sc = (s[j + 4] & 0x0F) | ((s[j - 4] >> 6) << 4);
+        m = (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
+    }
+}
+
+template <weights::DenseFormat Fmt>
+inline constexpr bool k_vec_dp4a_format = Fmt == weights::DenseFormat::iq4_xs ||
+                                           Fmt == weights::DenseFormat::q2_k ||
+                                           Fmt == weights::DenseFormat::q4_k ||
+                                           Fmt == weights::DenseFormat::q5_k ||
+                                           Fmt == weights::DenseFormat::q6_k ||
+                                           Fmt == weights::DenseFormat::iq3_s ||
+                                           Fmt == weights::DenseFormat::iq3_xxs ||
+                                           Fmt == weights::DenseFormat::iq2_xs ||
+                                           Fmt == weights::DenseFormat::iq2_s ||
+                                           Fmt == weights::DenseFormat::iq2_xxs;
+
+template <weights::DenseFormat Fmt>
+inline constexpr std::size_t k_vec_block_bytes =
+    (Fmt == weights::DenseFormat::iq4_xs)
+        ? sizeof(BlockIQ4_XS)
+        : ((Fmt == weights::DenseFormat::q2_k)
+               ? sizeof(BlockQ2_K)
+               : ((Fmt == weights::DenseFormat::q4_k)
+               ? sizeof(BlockQ4_K)
+               : ((Fmt == weights::DenseFormat::q5_k)
+                      ? sizeof(BlockQ5_K)
+                      : ((Fmt == weights::DenseFormat::q6_k)
+                             ? sizeof(BlockQ6_K)
+                             : ((Fmt == weights::DenseFormat::iq3_s)
+                                    ? sizeof(BlockIQ3_S)
+                                    : ((Fmt == weights::DenseFormat::iq3_xxs)
+                                           ? 98u
+                                           : ((Fmt == weights::DenseFormat::iq2_xs)
+                                                  ? 74u
+                                                  : ((Fmt == weights::DenseFormat::iq2_s)
+                                                         ? 82u
+                                                         : 66u))))))));
+
+inline bool vec_weight_aligned(weights::DenseFormat fmt, const void* data) noexcept {
+    const auto p = reinterpret_cast<std::uintptr_t>(data);
+    if (fmt == weights::DenseFormat::q2_k) return (p & 3u) == 0u;
+    if (fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k) {
+        return (p & 15u) == 0u;
+    }
+    if (fmt == weights::DenseFormat::iq4_xs) return (p & 7u) == 0u;
+    if (fmt == weights::DenseFormat::q6_k || fmt == weights::DenseFormat::iq3_s) {
+        return (p & 1u) == 0u;
+    }
+    if (fmt == weights::DenseFormat::iq3_xxs || fmt == weights::DenseFormat::iq2_xs ||
+        fmt == weights::DenseFormat::iq2_s || fmt == weights::DenseFormat::iq2_xxs) {
+        return (p & 1u) == 0u;
+    }
+    return false;
+}
+
+// Decodes one 32-value slice (sub-block u of a 256-value super-block) into eight
+// int8x4 words in value order plus its scale factors. Matches ggml's dequantize.
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ void vec_decode_slice(const uint8_t* b, int u, const uint32_t* grid,
+                                                 int32_t (&w)[8], float& f0, float& f1,
+                                                 const uint64_t* grid64 = nullptr) {
+    if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
+        const uint32_t sh = *reinterpret_cast<const uint16_t*>(b + 2);
+        const int ls =
+            ((b[4 + (u >> 1)] >> (4 * (u & 1))) & 0x0F) | (((sh >> (2 * u)) & 3u) << 4);
+        f0 = vec_half_at(b) * static_cast<float>(ls - 32);
+        f1 = 0.0f;
+        const uint2 lo = __ldg(reinterpret_cast<const uint2*>(b + 8 + 16 * u));
+        const uint2 hi = __ldg(reinterpret_cast<const uint2*>(b + 16 + 16 * u));
+        const uint32_t q[4] = {lo.x, lo.y, hi.x, hi.y};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            w[j] = iq4nl_decode4_nibbles(q[j] & 0x0F0F0F0Fu);
+            w[j + 4] = iq4nl_decode4_nibbles((q[j] >> 4) & 0x0F0F0F0Fu);
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(b));
+        int sc = 0, m = 0;
+        vec_scale_min_k4(b + 4, u, sc, m);
+        f0 = dm.x * static_cast<float>(sc);
+        f1 = dm.y * static_cast<float>(m);
+        const uint4* qs = reinterpret_cast<const uint4*>(b + 16 + 32 * (u >> 1));
+        const uint4 a0 = __ldg(&qs[0]);
+        const uint4 a1 = __ldg(&qs[1]);
+        const uint32_t v[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const int shift = 4 * (u & 1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            w[i] = static_cast<int32_t>((v[i] >> shift) & 0x0F0F0F0Fu);
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::q5_k) {
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(b));
+        int sc = 0, m = 0;
+        vec_scale_min_k4(b + 4, u, sc, m);
+        f0 = dm.x * static_cast<float>(sc);
+        f1 = dm.y * static_cast<float>(m);
+        const uint4* qh = reinterpret_cast<const uint4*>(b + 16);
+        const uint4* ql = reinterpret_cast<const uint4*>(b + 48 + 32 * (u >> 1));
+        const uint4 h0 = __ldg(&qh[0]), h1 = __ldg(&qh[1]);
+        const uint4 l0 = __ldg(&ql[0]), l1 = __ldg(&ql[1]);
+        const uint32_t hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+        const uint32_t lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+        const int shift = 4 * (u & 1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t qv = ((lv[i] >> shift) & 0x0F0F0F0Fu) |
+                                (((hv[i] >> u) << 4) & 0x10101010u);
+            w[i] = static_cast<int32_t>(qv);
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::q6_k) {
+        const int h = u >> 2;
+        const int q = u & 3;
+        const float d = vec_half_at(b + 208);
+        const auto* sc = reinterpret_cast<const int8_t*>(b + 192 + 8 * h);
+        f0 = d * static_cast<float>(sc[2 * q]);
+        f1 = d * static_cast<float>(sc[2 * q + 1]);
+        const uint8_t* ql = b + 64 * h + 32 * (q & 1);
+        const uint8_t* qh = b + 128 + 32 * h;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t v =
+                ((vec_u32_a2(ql + 4 * i) >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
+                (((vec_u32_a2(qh + 4 * i) >> (2 * q)) << 4) & 0x30303030u);
+            w[i] = static_cast<int32_t>(v ^ 0xE0E0E0E0u ^ ((v & 0x20202020u) * 6u));
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+        const uint32_t q0 = vec_u32_a2(b + 2 + 8 * u);
+        const uint32_t q1 = vec_u32_a2(b + 6 + 8 * u);
+        const uint32_t qh = b[66 + u];
+        const uint32_t sg = vec_u32_a2(b + 74 + 4 * u);
+        const int sc = (b[106 + (u >> 1)] >> (4 * (u & 1))) & 0x0F;
+        f0 = vec_half_at(b) * static_cast<float>(1 + 2 * sc);
+        f1 = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const uint32_t idx =
+                (((e < 4 ? q0 : q1) >> (8 * (e & 3))) & 0xFFu) | ((qh << (8 - e)) & 0x100u);
+            w[e] = vec_negate_bytes(grid[idx], sg >> (4 * e));
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+        const float d0 = vec_half_at(b);
+        const uint32_t aux = vec_u32_a2(b + 66 + 4 * u);
+        f0 = d0 * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        f1 = 0.0f;
+        const uint32_t* const g = grid ? grid : iq_ext::k_iq3xxs_grid;
+        const uint32_t qlo = vec_u32_a2(b + 2 + 8 * u);
+        const uint32_t qhi = vec_u32_a2(b + 6 + 8 * u);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t word = (l < 2) ? qlo : qhi;
+            const int sh = (l & 1) ? 16 : 0;
+            const uint8_t signs = iq_ext::k_ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            w[2 * l] = vec_negate_bytes(g[(word >> sh) & 0xFFu], signs & 0x0Fu);
+            w[2 * l + 1] = vec_negate_bytes(g[(word >> (sh + 8)) & 0xFFu], signs >> 4);
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::iq2_xs) {
+        const float d0 = vec_half_at(b);
+        const uint32_t sc = b[66 + u];
+        f0 = d0 * (0.5f + static_cast<float>(sc & 15u)) * 0.25f;
+        f1 = d0 * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+        const uint64_t* const g = grid64 ? grid64 : iq_ext::k_iq2xs_grid;
+        const uint32_t q01 = vec_u32_a2(b + 2 + 8 * u);
+        const uint32_t q23 = vec_u32_a2(b + 6 + 8 * u);
+        const uint32_t qw[4] = {q01 & 0xFFFFu, q01 >> 16, q23 & 0xFFFFu, q23 >> 16};
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q2 = qw[l];
+            const uint64_t grid = g[q2 & 511u];
+            const uint8_t signs = iq_ext::k_ksigns_iq2xs[q2 >> 9];
+            w[2 * l] = vec_negate_bytes(static_cast<uint32_t>(grid), signs & 0x0Fu);
+            w[2 * l + 1] = vec_negate_bytes(static_cast<uint32_t>(grid >> 32), signs >> 4);
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::iq2_s) {
+        const float d0 = vec_half_at(b);
+        const uint8_t* const qs = b + 2;
+        const uint32_t qh = b[66 + u];
+        const uint32_t sc = b[74 + u];
+        f0 = d0 * (0.5f + static_cast<float>(sc & 15u)) * 0.25f;
+        f1 = d0 * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+        const uint64_t* const g = grid64 ? grid64 : iq_ext::k_iq2s_grid;
+        const uint32_t qb = vec_u32_a2(qs + 4 * u);
+        const uint32_t sb = vec_u32_a2(qs + 32 + 4 * u);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((qb >> (8 * l)) & 0xFFu) |
+                                 ((qh << (8 - 2 * l)) & 0x300u);
+            const uint32_t signs = (sb >> (8 * l)) & 0xFFu;
+            const uint64_t grid = g[idx];
+            w[2 * l] = vec_negate_bytes(static_cast<uint32_t>(grid), signs & 0x0Fu);
+            w[2 * l + 1] = vec_negate_bytes(static_cast<uint32_t>(grid >> 32), signs >> 4);
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::iq2_xxs) {
+        const float d0 = vec_half_at(b);
+        const uint32_t a0 = vec_u32_a2(b + 2 + 8 * u);
+        const uint32_t a1 = vec_u32_a2(b + 6 + 8 * u);
+        f0 = d0 * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+        f1 = 0.0f;
+        const uint64_t* const g = grid64 ? grid64 : iq_ext::k_iq2xxs_grid;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t grid = g[(a0 >> (8 * l)) & 0xFFu];
+            const uint8_t signs = iq_ext::k_ksigns_iq2xs[(a1 >> (7 * l)) & 127u];
+            w[2 * l] = vec_negate_bytes(static_cast<uint32_t>(grid), signs & 0x0Fu);
+            w[2 * l + 1] = vec_negate_bytes(static_cast<uint32_t>(grid >> 32), signs >> 4);
+        }
+    }
+}
+
+__device__ __forceinline__ float vec_slice_dot_q2k(const uint8_t* b, int u, const int32_t (&a)[8],
+                                                   float ad, int su0, int su1) {
+    const float d = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(b + 80));
+    const float dmin = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(b + 82));
+    const uint32_t sc0 = b[2 * u];
+    const uint32_t sc1 = b[2 * u + 1];
+    const float ds0 = d * static_cast<float>(sc0 & 0x0Fu);
+    const float dm0 = dmin * static_cast<float>(sc0 >> 4);
+    const float ds1 = d * static_cast<float>(sc1 & 0x0Fu);
+    const float dm1 = dmin * static_cast<float>(sc1 >> 4);
+    const uint32_t* qs = reinterpret_cast<const uint32_t*>(b + 16);
+    const int half = u >> 2;
+    const int shift = 2 * (u & 3);
+    int32_t dp0 = 0;
+    int32_t dp1 = 0;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t w0 = (qs[half * 8 + g] >> shift) & 0x03030303u;
+        const uint32_t w1 = (qs[half * 8 + 4 + g] >> shift) & 0x03030303u;
+        dp0 = __dp4a(static_cast<int32_t>(w0), a[g], dp0);
+        dp1 = __dp4a(static_cast<int32_t>(w1), a[4 + g], dp1);
+    }
+    return ad * ((ds0 * static_cast<float>(dp0) - dm0 * static_cast<float>(su0)) +
+                 (ds1 * static_cast<float>(dp1) - dm1 * static_cast<float>(su1)));
+}
+
+__device__ __forceinline__ int vec_q2k_sum16(const int32_t (&a)[8], int half) {
+    int s = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s = __dp4a(0x01010101, a[half * 4 + i], s);
+    return s;
+}
+
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ float vec_slice_dot(const int32_t (&w)[8], float f0, float f1,
+                                               const int32_t (&a)[8], float ad, float asum) {
+    if constexpr (Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::q5_k) {
+        int32_t dp = __dp4a(w[0], a[0], 0);
+        dp = __dp4a(w[1], a[1], dp);
+        dp = __dp4a(w[2], a[2], dp);
+        dp = __dp4a(w[3], a[3], dp);
+        dp = __dp4a(w[4], a[4], dp);
+        dp = __dp4a(w[5], a[5], dp);
+        dp = __dp4a(w[6], a[6], dp);
+        dp = __dp4a(w[7], a[7], dp);
+        return fmaf(f0 * ad, static_cast<float>(dp), -f1 * asum);
+    } else if constexpr (Fmt == weights::DenseFormat::q6_k) {
+        int32_t dlo = __dp4a(w[0], a[0], 0);
+        dlo = __dp4a(w[1], a[1], dlo);
+        dlo = __dp4a(w[2], a[2], dlo);
+        dlo = __dp4a(w[3], a[3], dlo);
+        int32_t dhi = __dp4a(w[4], a[4], 0);
+        dhi = __dp4a(w[5], a[5], dhi);
+        dhi = __dp4a(w[6], a[6], dhi);
+        dhi = __dp4a(w[7], a[7], dhi);
+        return fmaf(f0 * ad, static_cast<float>(dlo), (f1 * ad) * static_cast<float>(dhi));
+    } else if constexpr (Fmt == weights::DenseFormat::iq2_xs || Fmt == weights::DenseFormat::iq2_s) {
+        int32_t dlo = __dp4a(w[0], a[0], 0);
+        dlo = __dp4a(w[1], a[1], dlo);
+        dlo = __dp4a(w[2], a[2], dlo);
+        dlo = __dp4a(w[3], a[3], dlo);
+        int32_t dhi = __dp4a(w[4], a[4], 0);
+        dhi = __dp4a(w[5], a[5], dhi);
+        dhi = __dp4a(w[6], a[6], dhi);
+        dhi = __dp4a(w[7], a[7], dhi);
+        return fmaf(f0 * ad, static_cast<float>(dlo), (f1 * ad) * static_cast<float>(dhi));
+    } else {
+        int32_t dp = __dp4a(w[0], a[0], 0);
+        dp = __dp4a(w[1], a[1], dp);
+        dp = __dp4a(w[2], a[2], dp);
+        dp = __dp4a(w[3], a[3], dp);
+        dp = __dp4a(w[4], a[4], dp);
+        dp = __dp4a(w[5], a[5], dp);
+        dp = __dp4a(w[6], a[6], dp);
+        dp = __dp4a(w[7], a[7], dp);
+        return (f0 * ad) * static_cast<float>(dp);
+    }
+}
+
+__device__ __forceinline__ void vec_load_act32(const int32_t* q8_qs, const float2* q8_ds, int s,
+                                               int32_t (&a)[8], float& ad, float& asum) {
+    const int4* qp = reinterpret_cast<const int4*>(q8_qs + s * 8);
+    const int4 a0 = qp[0];
+    const int4 a1 = qp[1];
+    a[0] = a0.x;
+    a[1] = a0.y;
+    a[2] = a0.z;
+    a[3] = a0.w;
+    a[4] = a1.x;
+    a[5] = a1.y;
+    a[6] = a1.z;
+    a[7] = a1.w;
+    const float2 ds = __ldg(q8_ds + s);
+    ad = ds.x;
+    asum = ds.y;
 }
 
 // Stride 132 (4 mod 32, 16B aligned) prevents SMEM bank conflicts on STS.128 and MMA loads.
@@ -649,9 +1360,18 @@ void launch_dp4a_or_tile_head(const weights::Dense& w, int m, const void* x_bf16
 void launch_dp4a_or_tile_gemv(const weights::Dense& w, int m, const void* x_bf16,
                               float* out_f32, uint16_t* out_bf16, int sms, bool use_pdl,
                               bool use_l2, Stream stream, DenseEpilogue epi = {});
+void launch_dp4a_or_tile_gemv_add(const weights::Dense& w, int m, const void* x_bf16,
+                                  const uint16_t* residual, uint16_t* out_bf16, int sms,
+                                  bool use_pdl, bool use_l2, Stream stream);
 void launch_dp4a_gemv_prepared(const weights::Dense& w, int m, const Q8ScratchDev& q8,
                                const void* x_bf16, uint16_t* out_bf16, int sms, bool use_pdl,
                                bool use_l2, Stream stream);
+bool launch_dp4a_gemv_add_m1(const weights::Dense& w, const void* x_bf16, uint16_t* residual,
+                             uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2,
+                             Stream stream);
+bool launch_dp4a_gemv_add_m1_prepared(const weights::Dense& w, const Q8ScratchDev& q8,
+                                      uint16_t* residual, uint16_t* out_bf16, int sms,
+                                      bool use_pdl, bool use_l2, Stream stream);
 
 void launch_native_gemv(const void* x_bf16, int m, int k, const weights::Dense& w,
                         float* out_f32, uint16_t* out_bf16, const gpu::Facts& facts,
@@ -665,3 +1385,4 @@ void fp8_a16_proj_conv(const void* x_bf16, int m, const weights::Dense& w, const
                        const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 }  // namespace seppia::kernels::dense::detail
+
