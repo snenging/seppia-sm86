@@ -177,15 +177,20 @@ void test_split_gguf_and_hf_symlinks() {
 #else
     std::error_code ec;
     fs::create_symlink(fs::path("..") / ".." / "blobs" / "b1", l1, ec);
+    if (!ec) fs::create_symlink(fs::path("..") / ".." / "blobs" / "b2", l2, ec);
+    if (!ec) fs::create_symlink(fs::path("..") / ".." / "blobs" / "b3", l3, ec);
     if (!ec) {
-        fs::create_symlink(fs::path("..") / ".." / "blobs" / "b2", l2);
-        fs::create_symlink(fs::path("..") / ".." / "blobs" / "b3", l3);
         const checkpoint::Bundle b_sym(l2);
         SEPPIA_TEST_EQ(b_sym.size(), std::size_t{3});
     } else {
-        fs::copy_file(blobs / "b1", l1);
-        fs::copy_file(blobs / "b2", l2);
-        fs::copy_file(blobs / "b3", l3);
+        // NTFS without symlink privilege can leave a partial entry; clear it before copying.
+        std::error_code cleanup_ec;
+        fs::remove(l1, cleanup_ec);
+        fs::remove(l2, cleanup_ec);
+        fs::remove(l3, cleanup_ec);
+        fs::copy_file(blobs / "b1", l1, fs::copy_options::overwrite_existing);
+        fs::copy_file(blobs / "b2", l2, fs::copy_options::overwrite_existing);
+        fs::copy_file(blobs / "b3", l3, fs::copy_options::overwrite_existing);
         const checkpoint::Bundle b_rel(snap / "." / "hf-00002-of-00003.gguf");
         SEPPIA_TEST_EQ(b_rel.size(), std::size_t{3});
     }

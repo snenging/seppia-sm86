@@ -32,6 +32,8 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
+void set_rope_pos_offset(DeviceParams* params_dev, int64_t rope_pos_offset, Stream stream);
+
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
@@ -88,7 +90,8 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
                               int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
-                              Stream stream, bool apply_rope = true);
+Stream stream, bool apply_rope = true,
+                              const int64_t* rope_offset_dev = nullptr);
 
 void fused_kv_norm_rope_store_dev(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                                   const BatchCommitRings* rings_dev, int total_rows, int kv_heads,

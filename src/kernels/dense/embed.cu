@@ -203,7 +203,12 @@ void embed(const int64_t* tokens, int m, const weights::Dense& table, const floa
                      out,
                  "dense::embed(Dense): invalid argument");
     if (table.format == weights::DenseFormat::bf16) {
-        embed(tokens, m, table.data, table.rows, norm_w, out, paths, stream, table.cols);
+embed(tokens, m, table.data, static_cast<int>(table.rows), norm_w, out, paths, stream,
+              table.cols);
+        return;
+    }
+    if (is_iq_ext_format(table.format)) {
+        embed_iq_ext(tokens, m, table, norm_w, out, stream);
         return;
     }
     SEPPIA_CHECK(table.cols == k_h, "dense::embed(Dense): quantized table requires cols == 2304");

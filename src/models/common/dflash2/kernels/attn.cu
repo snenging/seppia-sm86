@@ -341,11 +341,13 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
                                 const BatchCommitRings* __restrict__ rings_dev,
                                 int kv_heads, float rms_norm_eps, float neg_2_log_theta_over_d,
                                 const int64_t* __restrict__ start_pos_dev,
-                                int64_t start_pos_scalar, int ring_slots, uint32_t zero_opaque) {
+                                int64_t start_pos_scalar, int ring_slots,
+                                const int64_t* __restrict__ rope_offset_dev, uint32_t zero_opaque) {
     const int token = static_cast<int>(blockIdx.x);
     const int h_idx = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
     int64_t pos = 0;
+    int64_t rope_offset = 0;
     __nv_bfloat16* dst_k_ring = k_ring;
     __nv_bfloat16* dst_v_ring = v_ring;
     pdl_wait_fenced(zero_opaque);
@@ -381,9 +383,11 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         (void)rings_dev;
         pos = (start_pos_dev != nullptr ? load_dep_i64(start_pos_dev) : start_pos_scalar) +
               static_cast<int64_t>(token);
+        if (rope_offset_dev != nullptr) rope_offset = load_dep_i64(rope_offset_dev);
     }
     const int kv_dim = kv_heads * HeadDim;
     const int64_t slot = pos % static_cast<int64_t>(ring_slots);
+    const int64_t rope_pos = pos + rope_offset;
     const __nv_bfloat16* src_row =
         kv + static_cast<std::size_t>(token) * static_cast<std::size_t>(2 * kv_dim);
 
@@ -426,10 +430,10 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         const __nv_bfloat16 hb1 =
             __float2bfloat16_rn(b1 * inv * __bfloat162float(k_norm_w[lane + 96]));
         pdl_launch_dependents();
-        if constexpr (ApplyRope) {
-            apply_neox_rope_pair(__bfloat162float(ha0), __bfloat162float(ha1), lane, pos,
+if constexpr (ApplyRope) {
+            apply_neox_rope_pair(__bfloat162float(ha0), __bfloat162float(ha1), lane, rope_pos,
                                  neg_2_log_theta_over_d, dst[lane], dst[lane + 64]);
-            apply_neox_rope_pair(__bfloat162float(hb0), __bfloat162float(hb1), lane + 32, pos,
+            apply_neox_rope_pair(__bfloat162float(hb0), __bfloat162float(hb1), lane + 32, rope_pos,
                                  neg_2_log_theta_over_d, dst[lane + 32], dst[lane + 96]);
         } else {
             dst[lane] = ha0;
@@ -446,8 +450,8 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         const __nv_bfloat16 ha1 =
             __float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 32]));
         pdl_launch_dependents();
-        if constexpr (ApplyRope) {
-            apply_neox_rope_pair(__bfloat162float(ha0), __bfloat162float(ha1), lane, pos,
+if constexpr (ApplyRope) {
+            apply_neox_rope_pair(__bfloat162float(ha0), __bfloat162float(ha1), lane, rope_pos,
                                  neg_2_log_theta_over_d, dst[lane], dst[lane + 32]);
         } else {
             dst[lane] = ha0;
@@ -1101,7 +1105,8 @@ void launch_fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat1
                                      const BatchCommitRings* rings_dev, int total_rows,
                                      int kv_heads, int head_dim, float rms_norm_eps,
                                      float rope_theta, const int64_t* start_pos_dev,
-                                     int64_t start_pos, int ring_slots, Stream stream) {
+                                     int64_t start_pos, int ring_slots, Stream stream,
+                                     const int64_t* rope_offset_dev) {
     SEPPIA_CHECK(kv != nullptr && k_norm_w != nullptr &&
                      (Segmented ? (rings_dev != nullptr) : (k_ring != nullptr && v_ring != nullptr)),
                  "dflash2::fused_kv_norm_rope_store: null pointer");
@@ -1117,12 +1122,12 @@ void launch_fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat1
         CUDA_CHECK(pdl_launch(fused_kv_norm_rope_store_kernel<128, Segmented, ApplyRope>, grid,
                               dim3(32), 0, stream, pdl, kv, k_norm_w, k_ring, v_ring, rings_dev,
                               kv_heads, rms_norm_eps, neg_2_log_theta_over_d, start_pos_dev,
-                              start_pos, ring_slots, 0u));
+                              start_pos, ring_slots, rope_offset_dev, 0u));
     } else if (head_dim == 64) {
         CUDA_CHECK(pdl_launch(fused_kv_norm_rope_store_kernel<64, Segmented, ApplyRope>, grid,
                               dim3(32), 0, stream, pdl, kv, k_norm_w, k_ring, v_ring, rings_dev,
                               kv_heads, rms_norm_eps, neg_2_log_theta_over_d, start_pos_dev,
-                              start_pos, ring_slots, 0u));
+                              start_pos, ring_slots, rope_offset_dev, 0u));
     } else {
         throw std::invalid_argument("dflash2::fused_kv_norm_rope_store: unsupported head_dim");
     }
@@ -1221,16 +1226,18 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
                               int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
-                              Stream stream, bool apply_rope) {
+                              Stream stream, bool apply_rope, const int64_t* rope_offset_dev) {
     if (tokens <= 0) return;
     if (apply_rope) {
         launch_fused_kv_norm_rope_store<false, true>(kv, k_norm_w, k_ring, v_ring, nullptr, tokens,
                                                      kv_heads, head_dim, rms_norm_eps, rope_theta,
-                                                     start_pos_dev, start_pos, ring_slots, stream);
+                                                     start_pos_dev, start_pos, ring_slots, stream,
+                                                     rope_offset_dev);
     } else {
         launch_fused_kv_norm_rope_store<false, false>(kv, k_norm_w, k_ring, v_ring, nullptr, tokens,
                                                       kv_heads, head_dim, rms_norm_eps, rope_theta,
-                                                      start_pos_dev, start_pos, ring_slots, stream);
+                                                      start_pos_dev, start_pos, ring_slots, stream,
+                                                      rope_offset_dev);
     }
 }
 
@@ -1242,11 +1249,13 @@ void fused_kv_norm_rope_store_dev(const __nv_bfloat16* kv, const __nv_bfloat16* 
     if (apply_rope) {
         launch_fused_kv_norm_rope_store<true, true>(kv, k_norm_w, nullptr, nullptr, rings_dev,
                                                     total_rows, kv_heads, head_dim, rms_norm_eps,
-                                                    rope_theta, nullptr, 0, ring_slots, stream);
+                                                    rope_theta, nullptr, 0, ring_slots, stream,
+                                                    nullptr);
     } else {
         launch_fused_kv_norm_rope_store<true, false>(kv, k_norm_w, nullptr, nullptr, rings_dev,
                                                      total_rows, kv_heads, head_dim, rms_norm_eps,
-                                                     rope_theta, nullptr, 0, ring_slots, stream);
+                                                     rope_theta, nullptr, 0, ring_slots, stream,
+                                                     nullptr);
     }
 }
 

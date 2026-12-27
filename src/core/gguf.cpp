@@ -198,6 +198,8 @@ std::optional<weights::Storage> storage_from_ggml_type(uint32_t ggml_type) noexc
         case 42: return weights::Storage::q2_0;
         case 43: return weights::Storage::fp8_e4m3;
         case 46: return weights::Storage::mxfp8_ggml;
+        case 142: return weights::Storage::pq2_0;
+        case 143: return weights::Storage::ptq1_0;
         default: return std::nullopt;
     }
 }

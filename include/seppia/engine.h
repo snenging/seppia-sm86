@@ -480,6 +480,7 @@ struct Options {
     bool use_cuda_graphs = true;
     bool strict_fastpath = false;
     bool use_pruned_unembed = true;
+    bool use_pruned_unembed_explicit = false;
     bool kv_grow = true;
     gpu::KvResidentMode kv_resident_mode = gpu::KvResidentMode::auto_pick;
     int kv_resident_tokens = 0;

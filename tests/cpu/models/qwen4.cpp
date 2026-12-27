@@ -140,6 +140,74 @@ void test_classify_and_detect() {
     verify_qwen4_config(gg.config);
 }
 
+void test_probe_mixed_gate_up_footprint() {
+    constexpr uint64_t hidden = 256;
+    constexpr uint64_t inter = 256;
+    constexpr uint64_t experts = 4;
+    constexpr uint32_t k_ggml_q4_k = 12;
+    constexpr uint32_t k_ggml_q5_k = 13;
+    const auto q4_bytes = static_cast<std::size_t>(hidden * inter * experts / 256 * 144);
+    const auto q5_bytes = static_cast<std::size_t>(hidden * inter * experts / 256 * 176);
+    test::GgufWriter w;
+    w.header(7, 11);
+    w.kv_str("general.architecture", "qwen4exp");
+    w.kv_u32("qwen4exp.embedding_length", static_cast<uint32_t>(hidden));
+    w.kv_u32("qwen4exp.block_count", 2);
+    w.kv_u32("qwen4exp.attention.head_count", 2);
+    w.kv_u32("qwen4exp.attention.head_count_kv", 2);
+    w.kv_u32("qwen4exp.attention.key_length", 128);
+    w.kv_u32("qwen4exp.expert_feed_forward_length", static_cast<uint32_t>(inter));
+    w.kv_u32("qwen4exp.expert_count", static_cast<uint32_t>(experts));
+    w.kv_u32("qwen4exp.expert_used_count", 2);
+    w.kv_u32("qwen4exp.full_attention_interval", 2);
+    w.kv_u32("qwen4exp.vocab_size", 256);
+    const std::array<uint64_t, 2> emb_ne{hidden, 256};
+    const std::vector<std::byte> emb_payload(static_cast<std::size_t>(hidden * 256 / 32 * 34));
+    w.add_tensor("token_embd.weight", emb_ne, test::GgufWriter::k_ggml_q8_0, emb_payload);
+    const std::array<uint64_t, 3> up_ne{hidden, inter, experts};
+    const std::array<uint64_t, 3> down_ne{inter, hidden, experts};
+    const std::vector<std::byte> q4_payload(q4_bytes);
+    const std::vector<std::byte> q5_payload(q5_bytes);
+    // 第 0 层：q4_k + q5_k 混合 gate/up，加载时会转成 q8_0（比源字节大）。
+    w.add_tensor("blk.0.ffn_gate_exps.weight", up_ne, k_ggml_q4_k, q4_payload);
+    w.add_tensor("blk.0.ffn_up_exps.weight", up_ne, k_ggml_q5_k, q5_payload);
+    w.add_tensor("blk.0.ffn_down_exps.weight", down_ne, k_ggml_q4_k, q4_payload);
+    // 第 1 层：统一 q4_k，不走转码，footprint 应保持源字节。
+    w.add_tensor("blk.1.ffn_gate_exps.weight", up_ne, k_ggml_q4_k, q4_payload);
+    w.add_tensor("blk.1.ffn_up_exps.weight", up_ne, k_ggml_q4_k, q4_payload);
+    w.add_tensor("blk.1.ffn_down_exps.weight", down_ne, k_ggml_q4_k, q4_payload);
+    w.emit_tensors(32);
+    const test::TempDir tmp("seppia_qwen4_footprint");
+    const auto path = tmp.child("mixed_gate_up.gguf");
+    w.write_to(path);
+    const models::DetectedModel det = models::detect_model(path);
+    SEPPIA_TEST_CHECK(det.family == models::ArchFamily::qwen4);
+    models::FootprintProbeInput in{};
+    in.model_path = path;
+    in.config = det.config;
+    in.use_pruned_unembed = false;
+    const gpu::ModelFootprint fp = models::probe_footprint(det, in);
+    SEPPIA_TEST_EQ(fp.moe_layers.size(), 2u);
+    const std::size_t half_target = static_cast<std::size_t>(hidden * inter / 32 * 34);
+    const std::size_t w13_target = 2u * half_target;
+    const std::size_t w2_stride = q4_bytes / experts;
+    const std::size_t mixed_slab = (experts * w13_target + q4_bytes + 255u) / 256u * 256u / experts;
+    const std::size_t uniform_w13 = 2u * (q4_bytes / experts);
+    const std::size_t uniform_slab = (experts * uniform_w13 + q4_bytes + 255u) / 256u * 256u / experts;
+    for (const gpu::LayerExpertFootprint& layer : fp.moe_layers) {
+        if (layer.layer == 0) {
+            SEPPIA_TEST_EQ(layer.expert_slab_bytes, mixed_slab);
+            SEPPIA_TEST_EQ(layer.plane_strides[0], w13_target);
+            SEPPIA_TEST_EQ(layer.plane_strides[3], w2_stride);
+        } else {
+            SEPPIA_TEST_EQ(layer.layer, 1);
+            SEPPIA_TEST_EQ(layer.expert_slab_bytes, uniform_slab);
+            SEPPIA_TEST_EQ(layer.plane_strides[0], uniform_w13);
+            SEPPIA_TEST_EQ(layer.plane_strides[3], w2_stride);
+        }
+    }
+}
+
 void test_layer_pattern() {
     int n_full = 0;
     int n_gdn = 0;
@@ -1836,6 +1904,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
 int main() {
     return seppia::test::run("models_qwen4", [] {
         test_classify_and_detect();
+        test_probe_mixed_gate_up_footprint();
         test_layer_pattern();
         test_ple_hash_parity();
         test_ple_params_split_gguf_reads_shard0_metadata();

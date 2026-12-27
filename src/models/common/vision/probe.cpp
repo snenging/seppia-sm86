@@ -73,7 +73,9 @@ vision_host::Layout probe_merger(const checkpoint::Bundle& bundle, const Footpri
     if (fmt == gpu::VisionFormat::auto_pick) {
         fmt = in.facts.has_fp8 ? gpu::VisionFormat::fp8 : gpu::VisionFormat::int8;
     }
-    return plan_vision_weights(fmt).footprint();
+    return plan_vision_weights(fmt, in.config.hidden > 0 ? in.config.hidden
+                                                        : vision_kernels::k_llm_hidden)
+        .footprint();
 }
 
 int mmproj_out_hidden_size(const gguf::File& file) noexcept {

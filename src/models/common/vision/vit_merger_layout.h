@@ -86,9 +86,12 @@ constexpr std::size_t group_scale_bytes(std::size_t rows, std::size_t cols, gpu:
     return 0;
 }
 
-inline VitMergerLayout plan_vision_weights(gpu::VisionFormat format) {
+inline VitMergerLayout plan_vision_weights(gpu::VisionFormat format,
+                                            int llm_hidden = vision_kernels::k_llm_hidden) {
     VitMergerLayout w{};
     w.format = format;
+    const std::size_t out_hidden = static_cast<std::size_t>(
+        llm_hidden > 0 ? llm_hidden : vision_kernels::k_llm_hidden);
     const bool has_scales = fmt_has_group_scales(w.format);
     const bool has_row_scales = fmt_has_row_scales(w.format);
     const bool has_inv_row_scales = fmt_has_inv_row_scales(w.format);
@@ -139,10 +142,10 @@ inline VitMergerLayout plan_vision_weights(gpu::VisionFormat format) {
         plan_mat_fields(b, vision_kernels::k_merged, vision_kernels::k_merged, w.epilogue.proj_in, w.epilogue.proj_in_scale,
                         w.epilogue.proj_in_row_scale, w.epilogue.proj_in_inv_row_scale);
         w.epilogue.proj_in_bias = f32(vision_kernels::k_merged);
-        plan_mat_fields(b, vision_kernels::k_llm_hidden, vision_kernels::k_merged, w.epilogue.proj_out,
+        plan_mat_fields(b, out_hidden, vision_kernels::k_merged, w.epilogue.proj_out,
                         w.epilogue.proj_out_scale, w.epilogue.proj_out_row_scale,
                         w.epilogue.proj_out_inv_row_scale);
-        w.epilogue.proj_out_bias = f32(vision_kernels::k_llm_hidden);
+        w.epilogue.proj_out_bias = f32(out_hidden);
         w.epilogue_bytes = b.used_bytes(vision_host::k_align_bytes);
     }
 
@@ -151,7 +154,7 @@ inline VitMergerLayout plan_vision_weights(gpu::VisionFormat format) {
 }
 
 inline bool has_merger(const checkpoint::Bundle& bundle, int hidden) {
-    return hidden == vision_kernels::k_llm_hidden &&
+    return hidden > 0 && (hidden % 128) == 0 &&
            vision_host::find_first(bundle, {"model.visual.patch_embed.proj.weight",
                                             "visual.patch_embed.proj.weight", "v.patch_embd.weight"}) &&
            vision_host::has_projection(bundle, {"model.visual.merger.linear_fc2.weight",

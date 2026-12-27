@@ -1560,7 +1560,7 @@ struct AsyncServer::Impl {
                         mark_peer_read_eof(shard, c);
                         if (!shard.conns.contains(ev.tag)) continue;
                     }
-                    if (!c.peer_read_eof && os::has_mask(ev.mask, os::NetEventMask::readable)) {
+if (!c.peer_read_eof && os::has_mask(ev.mask, os::NetEventMask::readable)) {
                         handle_readable(shard, c);
                         if (!shard.conns.contains(ev.tag)) continue;
                     }

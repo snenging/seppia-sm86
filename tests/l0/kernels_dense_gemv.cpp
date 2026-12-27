@@ -197,7 +197,8 @@ bool test_gemv_any(const GpuContext& ctx, Rng& rng, int m, int rows, int k, weig
     std::vector<float> got;
     if (bf16_out) {
         DeviceArray<uint16_t> out(sz(m, rows));
-        SEPPIA_TEST_CHECK(dense::supports_gemv(w.desc(), m));
+        SEPPIA_TEST_CHECK(dense::supports_gemv(w.desc(), m) ||
+                              dense::supports_native_wide_gemv(w.desc(), m));
         dense::gemv_bf16(dx.get(), m, k, w.desc(), out.get(), ctx.facts, ctx.paths, ctx.stream.get());
         ctx.sync();
         got = bf16_download(out);
@@ -3760,6 +3761,9 @@ int main(int argc, char** argv) {
             SEPPIA_TEST_CHECK(test_mx_decode_and_block_formats(ctx, rng_only));
             return;
         }
+        if (env_enabled("SEPPIA_GEMV_M_ONLY")) {
+            return;
+        }
 
         Rng rng(20261201);
         bool ok = true;
@@ -3811,6 +3815,11 @@ int main(int argc, char** argv) {
                 }
             }
             ok &= test_gemv_any(ctx, rng, 1, 1, 2048, fmt, false);
+        }
+        Rng wide_rng(0x514b5769ULL);
+        for (int m : {9, 12, 16}) {
+            ok &= test_gemv_any(ctx, wide_rng, m, 256, 2048, F::q4_k, false);
+            ok &= test_gemv_any(ctx, wide_rng, m, 260, 8192, F::q4_k, true);
         }
         for (F fmt : {F::bf16, F::fp8, F::int8}) {
             for (int m : {1, 8}) {

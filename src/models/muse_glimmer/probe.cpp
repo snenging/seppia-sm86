@@ -145,8 +145,11 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
 
     FootprintProbeInput eff = in;
     eff.config = arch.to_model_config();
-    auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
-                     const checkpoint::Bundle& bundle) {
+bool raw_q4k_checked = false;
+    bool prefer_raw_q4k = false;
+    auto select = [&](DenseTensor& tensor, const FootprintProbeInput& input,
+                      const checkpoint::Bundle& bundle) {
+        if (tensor.role == DenseRole::embed) return tensor.encoded();
         if (f32_vector(tensor.src.name)) return model::vector_planes<float>(tensor.src.numel());
         if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
             FootprintProbeInput native_in = input;
@@ -164,7 +167,25 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         if (tensor.floating() && tensor.role == DenseRole::dense) {
             return tensor.row_quant(input.profile.precision.dense);
         }
-        return tensor.encoded(input.facts.cc_major >= 8, true);
+        if (!raw_q4k_checked) {
+            raw_q4k_checked = true;
+            bool saw_quantized = false;
+            prefer_raw_q4k = true;
+            for (std::string_view name : bundle.names()) {
+                const checkpoint::TensorInfo* ti = bundle.find(name);
+                if (ti == nullptr || weights::is_float_storage(ti->storage)) continue;
+                saw_quantized = true;
+                if (ti->storage != weights::Storage::q4_k) {
+                    prefer_raw_q4k = false;
+                    break;
+                }
+            }
+            prefer_raw_q4k = prefer_raw_q4k && saw_quantized;
+        }
+        const bool allow_tiles =
+            input.facts.cc_major >= 8 &&
+            !(prefer_raw_q4k && tensor.weight.format == weights::DenseFormat::q4_k);
+        return tensor.encoded(allow_tiles, true);
     };
     const auto adapters = [&](const checkpoint::Bundle& bundle) {
         return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
@@ -172,6 +193,9 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp =
         probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
+    // token_embd is lookup-only (not a hot GEMM weight): keep it in host shared RAM by
+    // default for every Muse quantization variant, matching the INT4-Q4_K policy.
+    fp.prefers_embed_host = true;
 
     const bool has_fp8 =
         in.facts.cc_major > 0
@@ -451,6 +475,8 @@ const Family& family() noexcept {
                 .max_verify_nodes = 16,
                 .batch = {.max_slots = 32, .recommended_max_slots = 32,
                           .checkpoint_slots = 16, .max_spec_verify_rows = 128},
+                .default_use_pruned_unembed = false,
+                .default_dflash2_host_codebooks = true,
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

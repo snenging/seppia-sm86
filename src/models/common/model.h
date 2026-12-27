@@ -51,6 +51,7 @@ enum class ArchFamily : uint8_t {
     deepseek,
     nemochonk,
     muse_glimmer,
+    qwen38,
 };
 
 inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_view, ArchFamily>>({
@@ -64,6 +65,7 @@ inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_
     {"deepseek", ArchFamily::deepseek},
     {"nemochonk", ArchFamily::nemochonk},
     {"muse_glimmer", ArchFamily::muse_glimmer},
+    {"qwen38", ArchFamily::qwen38},
 });
 
 constexpr std::string_view name_of(ArchFamily family) noexcept {
