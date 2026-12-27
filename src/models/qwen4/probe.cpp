@@ -186,6 +186,50 @@ bool is_qwen4_excluded_fp8_repack(std::string_view name) noexcept {
            name.find("hyper_connection_mixer") != std::string_view::npos;
 }
 
+bool is_uniform_separate_gate_up(const checkpoint::TensorInfo& wg,
+                                 const checkpoint::TensorInfo& wu) noexcept {
+    return wg.storage == wu.storage && wg.bytes == wu.bytes &&
+           model::storage_to_expert(wg.storage).has_value();
+}
+
+// Qwen4 GGUF 的混合 gate/up 层加载时会一起转码成 q8_0（任一浮点格式则 bf16），
+// footprint 默认只统计源文件字节；这里按 loader 的实际分配尺寸补上差额，避免主机专家预算低估。
+void account_mixed_gate_up_footprint(const checkpoint::Bundle& bundle, const ModelConfig& cfg,
+                                     gpu::ModelFootprint& fp) {
+    if (cfg.experts <= 0 || cfg.hidden <= 0) return;
+    const int inter = cfg.inter_size > 0 ? cfg.inter_size : k_moe_inter;
+    if (inter <= 0) return;
+    for (gpu::LayerExpertFootprint& layer : fp.moe_layers) {
+        if (layer.layer < 0 || layer.layer >= cfg.num_layers || layer.experts <= 0) continue;
+        const std::string pfx = "blk." + std::to_string(layer.layer) + ".";
+        if (bundle.contains(pfx + "ffn_gate_up_exps.weight")) continue;
+        const checkpoint::TensorInfo* wg = bundle.find(pfx + "ffn_gate_exps.weight");
+        const checkpoint::TensorInfo* wu = bundle.find(pfx + "ffn_up_exps.weight");
+        const checkpoint::TensorInfo* w2 = bundle.find(pfx + "ffn_down_exps.weight");
+        if (!wg || !wu || !w2) continue;
+        if (wg->storage == weights::Storage::nvfp4_ggml ||
+            wu->storage == weights::Storage::nvfp4_ggml) {
+            continue;
+        }
+        if (is_uniform_separate_gate_up(*wg, *wu)) continue;
+        const weights::Storage target =
+            (weights::is_float_storage(wg->storage) || weights::is_float_storage(wu->storage))
+                ? weights::Storage::bf16
+                : weights::Storage::q8_0;
+        const auto half = weights::storage_bytes(target, static_cast<std::size_t>(cfg.hidden),
+                                                 static_cast<std::size_t>(inter));
+        if (!half || *half == 0) continue;
+        const std::size_t experts = static_cast<std::size_t>(layer.experts);
+        if (w2->bytes % experts != 0) continue;
+        const std::size_t w13_stride = checked::mul(2u, *half);
+        const std::size_t w2_stride = w2->bytes / experts;
+        const std::size_t payload = checked::align_up(
+            checked::add(checked::mul(experts, w13_stride), w2->bytes), model::k_align_bytes);
+        layer.expert_slab_bytes = checked::ceil_div(payload, experts);
+        layer.plane_strides = {w13_stride, 0, 0, w2_stride, 0, 0};
+    }
+}
+
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
@@ -242,9 +286,11 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         return open_adapters(bundle, cfg, eff.loras,
                              eff.weight_policy && eff.weight_policy->is_embed_host);
     };
+    checkpoint::Bundle bundle;
     gpu::ModelFootprint fp = probe_standard_footprint(
-        eff, k_qwen4_schema, nullptr, select,
+        eff, k_qwen4_schema, &bundle, select,
         {.reload_tied_head = true, .native_host_only = true, .host_table = measure_ple}, adapters);
+    account_mixed_gate_up_footprint(bundle, cfg, fp);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     const std::size_t full_prefill_bytes =
