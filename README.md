@@ -37,27 +37,26 @@ bin\seppia.exe serve <Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf> ^
 - `--prefill-chunk` 是上限：默认 2048，手动设 512/1024/4096 都按你的值执行；4096 更快但峰值显存多约 187 MiB。
 - 所有 Muse 量化档位（INT4-Q4_K / UD-Q4_K_XL / UD-IQ4_XS / UD-IQ3_M / UD-IQ3_XXS / UD-Q3_K_XL / GSQ-RCO-IQ3_S）默认自动启用主机 embedding，无需再传 `--embed-host on`；冷门场景可显式 `--embed-host off` 关闭。
 
-### Qwen3.8-27B dense · 64K + MTP
+### Qwen3.8-27B dense · 2K 上下文 + MTP
 
 ```bat
 bin\seppia.exe serve <Qwen3.8-27B-CRACK-IQ4_XS.gguf> ^
-  --quant kv=seal4 --drafter mtp --draft-tokens 7 ^
-  --ctx 65536 --prefill-chunk 2048 --embed-host on --no-vision ^
-  --default-effort low --vram-reserve 512mb --port 8100
+  --quant kv=bf16 --drafter mtp --draft-tokens 7 ^
+  --ctx 2048 --embed-host --max-batch 1 --port 8099
 ```
 
-### Qwen3.8-27B dense · 8K + DFlash2 GGUF
+### Qwen3.8-27B dense · 2K 上下文 + DFlash2 GGUF
 
 ```bat
 bin\seppia.exe serve <Qwen3.8-27B-CRACK-Q4_K_M.gguf> ^
-  --quant kv=seal4 --drafter dflash2 ^
+  --quant kv=bf16 --drafter dflash2 ^
   --drafter-path <Qwen3.8-27B-DFlash2-Q4_K_M.gguf> ^
-  --draft-tokens 7 --ctx 8192 --prefill-chunk 2048 --embed-host on --no-vision ^
-  --default-effort low --vram-reserve 512mb --port 8100
+  --draft-tokens 7 --ctx 2048 --embed-host --max-batch 1 --port 8099
 ```
 
 - DFlash2 也支持 `<Qwen3.8-27B-DFlash2-BF16>` 目录和 `Q8_0.gguf`；非 `dflash-*.gguf` 命名请显式传 `--drafter-path`。
-- 48K 上下文用 `--ctx 49152 --prefill-chunk 1024`；三值模型（`PQ2_0 / PTQ1_0 / Q2_0`）跳过 DFlash2；多模态去掉 `--no-vision` 并加 `--vision-path <mmproj-BF16.gguf>`。
+- 三值模型（`PQ2_0 / PTQ1_0 / Q2_0`）跳过 DFlash2；多模态加 `--vision-path <mmproj-BF16.gguf>`（不需要时加 `--no-vision`）。
+- 长上下文自行调大 `--ctx`；Q4_K_M + DFlash2 在 2048 ctx 下峰值显存已到约 19.2 GiB，贴近 20G 上限。
 
 ### Qwen4-35B-A3B · IQ4_XS + DFlash2
 
@@ -90,20 +89,22 @@ bin\seppia.exe serve <IQ4_XS.gguf> ^
 - Argus：GPU 100%，active 平均功率 191–300 W，CPU 峰值约 10%，主机内存约 13.6 GiB。
 - KV 选择（`code_lru` / `repeat` 512 token，DFlash2）：`code_lru` bf16 约 103–109 tok/s 最快；`repeat` fp8 147.8、seal4 144.2、bf16 109.7 tok/s。
 
-### Qwen3.8 / Qwen4 参考
+### Qwen3.8 实测（sm86-v0.8.4，RTX 3080 20G）
 
-沿用 `sm86-v0.8.2-r1` 实测（512-token 代码纯生成，`kv=seal4`、`effort low`、`temperature 0`，括号内为 `tok/verify`）：
+口径：21-token Python 提示词生成 96 token、greedy、`--quant kv=bf16 --ctx 2048 --embed-host --max-batch 1`，`QWEN38_STATS=1` 记录 decode 速度；DFlash2 使用 `Qwen3.8-27B-DFlash2-Q4_K_M.gguf`，MTP/DFlash2 默认 7 个草稿 token（单位 tok/s）：
 
-| 模型权重 | ctx | 无草稿 | MTP+suffix | DFlash2+suffix |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen3.8 `Q4_K_M` | 8192 | 37.7 | 68.1 (3.36) | 83.0 (4.29) |
-| Qwen3.8 `IQ4_XS` | 65536 | 42.6 | 79.5 (3.12) | 100.9 (4.19) |
-| Qwen3.8 `IQ3_S` | 65536 | 49.5 | 60.5 (3.12) | 71.8 (4.41) |
-| Qwen3.8 `IQ3_XXS` | 65536 | 53.4 | 62.6 (3.32) | 70.9 (4.48) |
-| Qwen3.8 `Q4_K_M` | 65536 | 36.3 | 49.4 (2.82) | 显存不足 |
-| Ternary `PQ2_0` / `PTQ1_0` / `Q2_0` | 65536 | 66.3 / 55.4 / 65.7 | 69.7 / 58.5 / 69.9 | 跳过 |
+| 模型权重 | 无草稿 | MTP+suffix | DFlash2+suffix |
+| --- | ---: | ---: | ---: |
+| Qwen3.8 `IQ4_XS` | 42.0 | 101.5–102.7 | **158.1–160.0** |
+| Qwen3.8 `Q4_K_M` | 37.5 | 112.0–112.5 | **146.9–148.2** |
+| Qwen3.8 `IQ3_S` | 48.9 | 93.8–94.0 | **112.5–115.5** |
+| Qwen3.8 `IQ3_XXS` | 52.9 | 100.5–100.7 | **115.9–117.9** |
+| Ternary `PTQ1_0` | 55.9 | **80.5–81.2** | 15.8（不适用） |
 
-- `Q4_K_M` 在 64K + chunk 2048 下 DFlash2 显存不足；48K + chunk 1024 可运行。
+- 原生 MTP 在四个非三值模型上 18–19 轮接受 76–77；DFlash2 14–15 轮接受 80–81。
+- 三值 `PTQ1_0` 挂 DFlash2 只有 15.8 tok/s（92 轮仅接受 3 个草稿），跳过 DFlash2，走 MTP。
+- `IQ4_XS` 的 DFlash2 两轮输出均为 260 字符，与无草稿/MTP（255 字符）不同，属于已知分叉现象；其余模型输出与无草稿/MTP 逐字一致。
+- 显存峰值：IQ4_XS + DFlash2 约 17.8 GiB，Q4_K_M + DFlash2 约 19.2 GiB，IQ3_S 约 15.1 GiB，IQ3_XXS 约 13.4 GiB。
 - Qwen4-35B-A3B 回归（IQ4_XS + PLE-Q4，`ctx=4096`）：smoke 无草稿 chat/code 137.1/141.9、DFlash2 172.9/190.0 tok/s。
 
 ## 当前边界
