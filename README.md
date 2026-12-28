@@ -4,7 +4,7 @@ Seppia 的 `sm_86` 分支，面向 RTX 3080 20G。当前主线基于上游 **v0.
 
 | 项目 | 说明 |
 | --- | --- |
-| 最新发布 | [`sm86-v0.8.4`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.4)（Windows 预编译包；v0.8.6 迁移构建见 `../docs/seppia_v086_sm86_migration_20261227.md`） |
+| 最新发布 | [`sm86-v0.8.4`](https://github.com/snenging/seppia-sm86/releases/tag/sm86-v0.8.4)（Windows 预编译包；v0.8.6 迁移记录 `seppia_v086_sm86_migration_20261227.md` 存于外层工作区 `Xengines/docs/`） |
 | 平台 | Windows x64 · CUDA 13.3 · `sm_86` |
 | 实机环境 | RTX 3080 20G（20479 MiB）/ 32 GB RAM / Windows 11 |
 | 许可证 | BUSL-1.1，见 [LICENSE](LICENSE)；预编译包附带 `THIRD_PARTY_NOTICES.txt` |
