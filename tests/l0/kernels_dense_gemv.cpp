@@ -3761,9 +3761,6 @@ int main(int argc, char** argv) {
             SEPPIA_TEST_CHECK(test_mx_decode_and_block_formats(ctx, rng_only));
             return;
         }
-        if (env_enabled("SEPPIA_GEMV_M_ONLY")) {
-            return;
-        }
 
         Rng rng(20261201);
         bool ok = true;
